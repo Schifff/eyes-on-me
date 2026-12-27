@@ -3,6 +3,8 @@
 //! endings of Ukrainian, Russian and German. It runs on this PC only.
 //! Train it with: cargo test --release train_brain -- --ignored --nocapture
 
+use std::collections::HashMap;
+
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Topic {
@@ -94,15 +96,55 @@ fn features(text: &str) -> Vec<(usize, f32)> {
     out
 }
 
-pub fn read(text: &str) -> Guess {
+/// What you taught her on top of the trained model. Things that sound alike are judged alike.
+#[derive(Default)]
+pub struct Lessons {
+    weights: HashMap<usize, [f32; 3]>,
+}
+
+impl Lessons {
+    /// Changes just enough that this text is judged the way you said, with a little margin
+    /// (a passive-aggressive step). A text with nothing in common stays as it was.
+    pub fn teach(&mut self, text: &str, for_work: bool) {
+        const MARGIN: f32 = 1.5;
+        const LARGEST: f32 = 6.0;
+        let found = features(text);
+        let s = self.scores(&found);
+        let (right, wrong) = if for_work { (0, s[1].max(s[2])) } else { (2, s[0].max(s[1])) };
+        // The features have length 1, so this moves the difference by exactly `step`.
+        let step = (wrong + MARGIN - s[right]).clamp(0.0, LARGEST);
+        for (bucket, amount) in found {
+            let w = self.weights.entry(bucket).or_default();
+            for (t, w) in w.iter_mut().enumerate() {
+                *w += amount * step * if t == right { 0.5 } else { -0.5 };
+            }
+        }
+    }
+
+    fn scores(&self, found: &[(usize, f32)]) -> [f32; 3] {
+        let mut s = model_scores(found);
+        for (bucket, amount) in found {
+            if let Some(w) = self.weights.get(bucket) {
+                (0..3).for_each(|t| s[t] += amount * w[t]);
+            }
+        }
+        s
+    }
+
+    pub fn read(&self, text: &str) -> Guess {
+        Guess::from_scores(self.scores(&features(text)))
+    }
+}
+
+fn model_scores(found: &[(usize, f32)]) -> [f32; 3] {
     let scale = f32::from_le_bytes([MODEL[0], MODEL[1], MODEL[2], MODEL[3]]);
     let mut scores = [0.0; 3];
-    for (bucket, amount) in features(text) {
+    for (bucket, amount) in found {
         for (t, score) in scores.iter_mut().enumerate() {
             *score += amount * scale * MODEL[4 + bucket * 3 + t] as i8 as f32;
         }
     }
-    Guess::from_scores(scores)
+    scores
 }
 
 #[cfg(test)]
@@ -119,7 +161,7 @@ mod tests {
 
     fn examples() -> Vec<Example> {
         let mut all = Vec::new();
-        for file in ["videos", "apps"] {
+        for file in ["videos", "apps", "pages"] {
             let Ok(text) = std::fs::read_to_string(format!("tools/brain/data/{file}.jsonl")) else { continue };
             for line in text.lines() {
                 let v: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -205,6 +247,52 @@ mod tests {
         let mut out = scale.to_le_bytes().to_vec();
         out.extend(w.iter().map(|v| (v / scale).round() as i8 as u8));
         std::fs::write("model/brain.bin", out).unwrap();
+    }
+
+    #[test]
+    fn lessons_reach_similar_things_only() {
+        let plain = Lessons::default();
+        let mut taught = Lessons::default();
+        let lesson = "Sicilian Defense best opening traps ChessDojo";
+        assert!(plain.read(lesson).learn < 0.5);
+        taught.teach(lesson, true);
+        println!("before {:?}\nafter {:?}", plain.read(lesson), taught.read(lesson));
+        assert!(taught.read(lesson).learn > 0.6);
+        let alike = "Caro-Kann Defense best opening traps ChessDojo";
+        println!("alike before {:?}\nafter {:?}", plain.read(alike), taught.read(alike));
+        assert!(taught.read(alike).learn > plain.read(alike).learn + 0.15);
+        for other in ["Funny cats compilation", "Рецепт борщу", "Linux networking tutorial", "Netflix watch series"] {
+            assert!((taught.read(other).learn - plain.read(other).learn).abs() < 0.1, "{other}");
+        }
+        // The other way round, and changing your mind
+        taught.teach(lesson, false);
+        assert!(taught.read(lesson).fun > 0.6);
+        // Teaching what she already knows changes nothing.
+        let mut same = Lessons::default();
+        same.teach("Python tutorial for beginners programming course", true);
+        assert!(same.weights.values().flatten().all(|w| *w == 0.0));
+        taught.teach("", true);
+        assert!(taught.read("").learn.is_finite());
+    }
+
+    /// How often would harmless pages be closed, at different levels of certainty?
+    #[test]
+    #[ignore = "measures the trained model"]
+    fn measure_pages() {
+        let text = std::fs::read_to_string("tools/brain/data/pages.jsonl").unwrap();
+        let rows: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).filter(|v: &serde_json::Value| v["test"] == true).collect();
+        for sure in [0.6, 0.7, 0.8, 0.9] {
+            let mut groups: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+            for v in &rows {
+                let closed = Lessons::default().read(v["title"].as_str().unwrap()).fun >= sure;
+                let g = groups.entry(format!("{} {}", v["label"].as_str().unwrap(), v["topic"].as_str().unwrap())).or_default();
+                *g = (g.0 + closed as u32, g.1 + 1);
+                if closed && v["label"] != "fun" && sure == 0.8 {
+                    println!("   would close: {}", v["title"]);
+                }
+            }
+            println!("sure {sure}: closed {groups:?}");
+        }
     }
 
     #[test]

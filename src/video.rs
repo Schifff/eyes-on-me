@@ -1,13 +1,13 @@
 //! Finds out what a YouTube video is about: reads its address from the browser, then its category,
 //! tags and description from YouTube. All of it is slow, so it happens on a thread of its own.
 
-use crate::brain::{self, Guess};
+use crate::{brain::{Guess, Lessons}, mood};
 use serde_json::Value;
 use std::{ptr::{null, null_mut}, sync::mpsc::{channel, Receiver, Sender}};
 use windows::Win32::{
     Foundation::HWND,
     System::{Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED}, Variant::VARIANT},
-    UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationValuePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ValuePatternId},
+    UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationValuePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId, UIA_ValuePatternId},
 };
 use windows_sys::{core::w, Win32::Networking::WinHttp::*};
 
@@ -24,21 +24,26 @@ pub struct Video {
 }
 
 impl Video {
+    /// The words that say most about it.
+    pub fn words(&self) -> String {
+        format!("{} {}", self.title, self.channel)
+    }
+
     pub fn hashtags(&self) -> Vec<&str> {
         let text = [self.title.as_str(), self.description.as_str()];
         text.into_iter().flat_map(|t| t.split_whitespace()).filter(|w| w.len() > 1 && w.starts_with('#')).take(20).collect()
     }
 
     /// What it is about, from its words and from the category its author chose.
-    pub fn guess(&self) -> Guess {
+    pub fn guess(&self, lessons: &Lessons) -> Guess {
         let start: String = self.description.chars().take(300).collect();
-        let title = brain::read(&format!("{} {}", self.title, self.channel));
+        let title = lessons.read(&self.words());
         let more = format!("{} {} {}", self.tags.join(" "), self.hashtags().join(" "), start);
         let log = |g: Guess| [g.learn, g.plain, g.fun].map(|p| p.max(1e-4).ln());
         let mut evidence = category_evidence(&self.category);
         if more.trim().chars().count() > 20 {
             // The rest says less than the title: descriptions are full of links and advertising.
-            for (e, more) in evidence.iter_mut().zip(log(brain::read(&more))) {
+            for (e, more) in evidence.iter_mut().zip(log(lessons.read(&more))) {
                 *e += more * 0.6;
             }
         }
@@ -101,8 +106,53 @@ impl Drop for Handle {
     }
 }
 
-/// Asks YouTube about a video. Your browser cookies are not used, so it is not linked to your account.
+/// Asks YouTube about a video.
 pub fn fetch(id: &str) -> Option<Video> {
+    read_page(&download("www.youtube.com", &format!("/watch?v={id}"), MAX_PAGE)?)
+}
+
+/// How a site describes itself on its start page.
+pub fn about(host: &str) -> Option<String> {
+    let page = download(host, "/", 1 << 20)?;
+    let words = describe(&page);
+    // Sites that check for robots first say nothing about themselves.
+    if words.starts_with("Just a moment") || words.starts_with("Access denied") || words.starts_with("Attention Required") {
+        return None;
+    }
+    (words.chars().filter(|c| c.is_alphabetic()).count() >= 8).then_some(words)
+}
+
+/// The title and the description that a page has for search engines.
+fn describe(page: &str) -> String {
+    let lower = page.to_ascii_lowercase(); // keeps every position as it is
+    let title = lower.find("<title").and_then(|a| {
+        let start = a + lower[a..].find('>')? + 1;
+        Some(&page[start..start + lower[start..].find("</title")?])
+    });
+    let mut found: Vec<&str> = title.into_iter().collect();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("<meta") {
+        let start = from + at;
+        let Some(end) = lower[start..].find('>').map(|e| start + e) else { break };
+        let tag = &lower[start..end];
+        if ["description\"", "description'", "keywords\"", "og:site_name"].iter().any(|k| tag.contains(k)) {
+            let content = tag.find("content=").and_then(|c| {
+                let open = start + c + "content=".len();
+                let quote = page[open..].chars().next().filter(|q| *q == '"' || *q == '\'')?;
+                let text = &page[open + 1..];
+                Some(&text[..text.find(quote)?])
+            });
+            found.extend(content);
+        }
+        from = end;
+    }
+    found.dedup();
+    let text = found.join(" ").replace("&amp;", "&").replace("&#39;", "'").replace("&quot;", "\"");
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(500).collect()
+}
+
+/// Downloads a page. Your browser cookies are not used, so it is not linked to your accounts.
+fn download(host: &str, path: &str, limit: usize) -> Option<String> {
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     unsafe {
         let session = Handle(WinHttpOpen(w!("Mozilla/5.0"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0));
@@ -112,11 +162,11 @@ pub fn fetch(id: &str) -> Option<Video> {
         WinHttpSetTimeouts(session.0, 4_000, 4_000, 4_000, 6_000);
         let unpack = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
         WinHttpSetOption(session.0, WINHTTP_OPTION_DECOMPRESSION, &unpack as *const _ as _, 4);
-        let server = Handle(WinHttpConnect(session.0, w!("www.youtube.com"), INTERNET_DEFAULT_HTTPS_PORT, 0));
+        let server = Handle(WinHttpConnect(session.0, wide(host).as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0));
         if server.0.is_null() {
             return None;
         }
-        let path = wide(&format!("/watch?v={id}"));
+        let path = wide(path);
         let request = Handle(WinHttpOpenRequest(server.0, w!("GET"), path.as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE));
         // SOCS=CAI declines optional cookies. Without it Europeans get a question instead of the page.
         let headers = w!("Cookie: SOCS=CAI\r\nAccept-Language: en\r\n");
@@ -130,27 +180,32 @@ pub fn fetch(id: &str) -> Option<Video> {
             if WinHttpReadData(request.0, part.as_mut_ptr() as _, part.len() as u32, &mut got) == 0 || page.len() > MAX_PAGE {
                 return None;
             }
-            if got == 0 {
-                return read_page(&String::from_utf8_lossy(&page));
+            // The beginning of a page is enough to see how it describes itself.
+            if got == 0 || page.len() > limit {
+                return Some(String::from_utf8_lossy(&page).into_owned());
             }
             page.extend_from_slice(&part[..got as usize]);
         }
     }
 }
 
-/// The address in the address bar of a Firefox window.
+/// The address in the address bar of a browser window.
 fn address(tools: &IUIAutomation, window: isize) -> Option<String> {
     unsafe {
         let root = tools.ElementFromHandle(HWND(window as _)).ok()?;
-        let bar = tools.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from("urlbar-input")).ok()?;
-        let field = root.FindFirst(TreeScope_Descendants, &bar).ok()?;
+        // Firefox, then Edge and its relatives
+        let bars = [(UIA_AutomationIdPropertyId, "urlbar-input"), (UIA_ClassNamePropertyId, "OmniboxViewViews")];
+        let field = bars.into_iter().find_map(|(property, name)| {
+            let bar = tools.CreatePropertyCondition(property, &VARIANT::from(name)).ok()?;
+            root.FindFirst(TreeScope_Descendants, &bar).ok()
+        })?;
         let value: IUIAutomationValuePattern = field.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
         Some(value.CurrentValue().ok()?.to_string())
     }
 }
 
 /// She keeps a video when it is at least this likely to be about studying.
-pub const KEEP: f32 = 0.4;
+const KEEP: f32 = 0.4;
 /// With only the title to go by, she closes it when it is this likely to be entertainment.
 const CLEARLY_FUN: f32 = 0.6;
 
@@ -158,27 +213,59 @@ const CLEARLY_FUN: f32 = 0.6;
 pub struct Question {
     pub window: isize,
     pub title: String,
+    /// The title sounds like entertainment, so the site itself should be asked as well.
+    pub doubtful: bool,
+}
+
+/// What she found out about a page.
+pub enum Page {
+    Video(Box<Video>),
+    /// Any other page, with the name of its site, and how the site describes itself if that was asked.
+    Site(String, Option<String>),
+    /// Offline, in full screen, or no address: only the title is known.
+    Unknown,
 }
 
 pub struct Answer {
-    pub question: Question,
-    /// None if the page is not a video after all, for example a search.
-    pub verdict: Option<Verdict>,
+    pub title: String,
+    pub page: Page,
 }
 
-#[derive(Clone, Debug)]
-pub struct Verdict {
-    pub keep: bool,
-    /// Empty if only the title was known.
-    pub channel: String,
-}
-
-fn judge(video: Option<Video>, title: &str) -> Verdict {
-    match video {
-        Some(v) => Verdict { keep: v.guess().learn >= KEEP, channel: v.channel },
-        // Offline or in full screen: the title has to be enough.
-        None => Verdict { keep: brain::read(title).fun < CLEARLY_FUN, channel: String::new() },
+/// Whether a video may stay. `title` is used if nothing else is known.
+pub fn may_stay(page: &Page, title: &str, lessons: &Lessons) -> bool {
+    match page {
+        Page::Video(v) => v.guess(lessons).learn >= KEEP,
+        _ => lessons.read(title).fun < CLEARLY_FUN,
     }
+}
+
+/// Whether a page is entertainment, from its title and from how its site describes itself.
+/// One article with a funny title is not enough: closing the wrong page is worse than missing one.
+pub fn is_fun(title: f32, about: Option<f32>) -> bool {
+    match about {
+        Some(about) => title >= DOUBT && about >= 0.7 && title + about >= 1.6,
+        None => title >= 0.93,
+    }
+}
+
+/// Pages whose title is this likely to be entertainment are looked at more closely.
+pub const DOUBT: f32 = 0.6;
+
+/// The name of the site in an address.
+fn host(address: &str) -> Option<&str> {
+    let rest = address.trim_start_matches("https://").trim_start_matches("http://");
+    let host = rest.split(['/', '?', '#', ':']).next()?.trim_start_matches("www.");
+    // Not for addresses inside a network, like 192.168.0.1 or printer.local
+    let ending = host.rsplit('.').next()?;
+    let public = host.contains('.') && !host.contains(' ') && ending.len() >= 2 && ending.chars().all(char::is_alphabetic) && !["local", "lan", "internal", "home"].contains(&ending);
+    public.then_some(host)
+}
+
+fn window_title(window: isize) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    let mut text = [0u16; 1024];
+    let len = unsafe { GetWindowTextW(window as _, text.as_mut_ptr(), text.len() as i32) };
+    String::from_utf16_lossy(&text[..len.max(0) as usize])
 }
 
 /// Works through questions one by one, in the background.
@@ -202,9 +289,19 @@ impl Scout {
                     question = newer;
                 }
                 let address = tools.as_ref().and_then(|t| address(t, question.window));
-                let id = address.as_deref().map(video_id);
-                let verdict = if id == Some(None) { None } else { Some(judge(id.flatten().and_then(fetch), &question.title)) };
-                if reply.send(Answer { question, verdict }).is_err() {
+                // You may have gone to another page meanwhile. Then this address belongs to that one.
+                if mood::page_title(&window_title(question.window)) != mood::page_title(&question.title) {
+                    continue;
+                }
+                let page = match address.as_deref() {
+                    None => Page::Unknown,
+                    Some(a) => match (video_id(a), host(a)) {
+                        (Some(id), _) => fetch(id).map_or(Page::Unknown, |v| Page::Video(Box::new(v))),
+                        (None, Some(host)) => Page::Site(host.to_string(), if question.doubtful { about(host) } else { None }),
+                        (None, None) => Page::Unknown,
+                    },
+                };
+                if reply.send(Answer { title: question.title, page }).is_err() {
                     return;
                 }
             }
@@ -244,15 +341,60 @@ mod tests {
 
     #[test]
     fn judges_with_whatever_it_knows() {
-        let video = |title: &str, category: &str| Some(Video { title: title.into(), category: category.into(), channel: "C".into(), ..Video::default() });
-        assert!(judge(video("Linux networking tutorial for beginners", "Education"), "").keep);
-        assert!(judge(video("Лекція: алгоритми та структури даних", "People & Blogs"), "").keep);
-        assert!(!judge(video("Funny cats compilation, try not to laugh", "Entertainment"), "").keep);
-        assert!(!judge(video("Official Music Video", "Music"), "").keep);
+        let lessons = Lessons::default();
+        let video = |title: &str, category: &str| may_stay(&Page::Video(Box::new(Video { title: title.into(), category: category.into(), channel: "C".into(), ..Video::default() })), "", &lessons);
+        assert!(video("Linux networking tutorial for beginners", "Education"));
+        assert!(video("Лекція: алгоритми та структури даних", "People & Blogs"));
+        assert!(!video("Funny cats compilation, try not to laugh", "Entertainment"));
+        assert!(!video("Official Music Video", "Music"));
         // Only the title
-        assert!(judge(None, "Python tutorial: functions").keep);
-        assert!(!judge(None, "Minecraft funny moments compilation").keep);
-        assert!(judge(None, "").keep, "knowing nothing is no reason to close");
+        assert!(may_stay(&Page::Unknown, "Python tutorial: functions", &lessons));
+        assert!(!may_stay(&Page::Unknown, "Minecraft funny moments compilation", &lessons));
+        assert!(may_stay(&Page::Unknown, "", &lessons), "knowing nothing is no reason to close");
+        assert_eq!((host("https://www.netflix.com/browse?x"), host("uni-x.de"), host("about:config"), host("python tutorial"), host("192.168.0.1/admin"), host("nas.local"), host("")), (Some("netflix.com"), Some("uni-x.de"), None, None, None, None, None));
+    }
+
+    #[test]
+    fn reads_how_a_site_describes_itself() {
+        let page = "<html><head><TITLE data-x=1>Epoch &amp; AI</TITLE><meta name='description' content='Research on \"trends\" in AI'><meta property=\"og:description\" content=\"Статті про ШІ\"><meta charset=utf-8><meta name=\"description\"></head>";
+        assert_eq!(describe(page), "Epoch & AI Research on \"trends\" in AI Статті про ШІ");
+        for broken in ["", "<title>", "<title>x", "<meta description\" content=", "<meta name=\"description\" content=\"no end>", "<meta"] {
+            describe(broken); // must not panic
+        }
+        assert!(is_fun(0.75, Some(0.9)) && !is_fun(0.7, Some(0.75)) && !is_fun(0.99, Some(0.2)) && !is_fun(0.5, Some(1.0)) && !is_fun(0.9, None) && is_fun(0.95, None));
+    }
+
+    /// The whole judgement on real sites: they are asked how they describe themselves.
+    #[test]
+    #[ignore = "asks about 60 sites"]
+    fn judges_real_sites() {
+        let fun = "netflix.com|Home - Netflix;tiktok.com|For You | TikTok;twitch.tv|Just Chatting - Twitch;9gag.com|9GAG - Go Fun The World;reddit.com|r/memes - Reddit;pinterest.com|Pinterest;facebook.com|Facebook;disneyplus.com|Disney+ Stream movies;crunchyroll.com|Watch anime online - Crunchyroll;poki.com|Free Online Games on Poki;crazygames.com|Free games online;roblox.com|Roblox;store.steampowered.com|Welcome to Steam;spotify.com|Spotify – Web Player;vk.com|Новости;pikabu.ru|Горячее – Пикабу;megogo.net|Фільми онлайн;sweet.tv|Дивитися кіно онлайн;tinder.com|Tinder Match Chat Date;tmz.com|Celebrity gossip - TMZ;webtoons.com|WEBTOON read comics;kick.com|Watch live streams - Kick;joyn.de|Serien streamen - Joyn;fandom.com|Characters - anime Wiki - Fandom;soundcloud.com|SoundCloud Hear the world's sounds";
+        let lessons = Lessons::default();
+        let check = |host: &str, title: &str| {
+            let t = lessons.read(title).fun;
+            let a = if t >= DOUBT { about(host).map(|a| (lessons.read(&a).fun, a)) } else { None };
+            (is_fun(t, a.as_ref().map(|a| a.0)), t, a)
+        };
+        let text = std::fs::read_to_string("tools/brain/data/pages.jsonl").unwrap();
+        let mut jobs: Vec<(bool, String, String)> = fun.split(';').filter_map(|f| f.split_once('|')).map(|(h, t)| (true, h.to_string(), t.to_string())).collect();
+        for v in text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).filter(|v| v["topic"] == "hacker news") {
+            let (title, host) = v["title"].as_str().unwrap().rsplit_once(" | ").unwrap();
+            if lessons.read(title).fun >= DOUBT && super::host(host).is_some() {
+                jobs.push((false, host.to_string(), title.to_string()));
+            }
+        }
+        let results: Vec<_> = std::thread::scope(|s| {
+            let running: Vec<_> = jobs.iter().map(|(fun, host, title)| s.spawn(move || (*fun, host, title, check(host, title)))).collect();
+            running.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+        let mut table = [[0; 2]; 2];
+        for (fun, host, title, (closed, t, a)) in results {
+            table[fun as usize][closed as usize] += 1;
+            if closed != fun {
+                println!("{} {host} | {title} | title {t:.2} site {}", if fun { "MISSED" } else { "WRONG" }, a.map_or("?".into(), |a| format!("{:.2} {}", a.0, a.1.chars().take(110).collect::<String>())));
+            }
+        }
+        println!("harmless but doubtful [kept, closed] {:?}, entertainment [missed, closed] {:?}", table[0], table[1]);
     }
 
     #[test]
@@ -261,7 +403,7 @@ mod tests {
         for (id, category) in [("aircAruvnKk", "Education"), ("dQw4w9WgXcQ", "Music")] {
             let start = std::time::Instant::now();
             let v = fetch(id).expect("a page");
-            println!("{} | {} | {} | {} tags | {:?} | {:.0?}", v.title, v.channel, v.category, v.tags.len(), v.guess(), start.elapsed());
+            println!("{} | {} | {} | {} tags | {:?} | {:.0?}", v.title, v.channel, v.category, v.tags.len(), v.guess(&Lessons::default()), start.elapsed());
             assert_eq!(v.category, category);
         }
         assert!(fetch("AAAAAAAAAAA").is_none(), "a video that does not exist");
@@ -282,7 +424,7 @@ mod tests {
         let (mut table, mut missing) = ([[0; 2]; 3], 0);
         for (row, video) in results {
             let Some(v) = video else { missing += 1; continue };
-            let g = v.guess();
+            let g = v.guess(&Lessons::default());
             let label = ["learn", "plain", "fun"].iter().position(|l| row["label"] == *l).unwrap();
             let kept = g.learn >= KEEP;
             table[label][kept as usize] += 1;

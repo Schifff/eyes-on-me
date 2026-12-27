@@ -20,6 +20,7 @@ mod voice_clips;
 mod vrm;
 
 use apps::{Apps, Clue, Verdict};
+use brain::Lessons;
 use body::{Act, Body, DANCES};
 use breaks::{Breaks, Due};
 use exercise::{Kind, Moment, Next, Session, Show, You};
@@ -29,9 +30,9 @@ use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
 use night::{Event, Night};
 use rules::Rules;
 use sprint::{Coach, Feed, News};
-use video::{Question, Scout};
+use video::{Page, Question, Scout};
 use voice::Speech;
-use std::{cell::RefCell, collections::HashMap, fs, io, path::PathBuf, mem::{size_of, zeroed}, ptr::{null, null_mut}};
+use std::{cell::RefCell, collections::HashMap, fs, io, path::PathBuf, rc::Rc, mem::{size_of, zeroed}, ptr::{null, null_mut}};
 use tiny_skia::Pixmap;
 use windows_sys::{
     core::w,
@@ -103,9 +104,24 @@ impl Front {
         self.path.rsplit('\\').next().unwrap_or_default()
     }
 
+    fn is_browser(&self) -> bool {
+        mood::is_browser(self.exe())
+    }
+
     fn is(&self, exe: &str) -> bool {
         self.exe().eq_ignore_ascii_case(exe)
     }
+}
+
+/// Something she had to judge by herself.
+#[derive(Clone)]
+struct Guessed {
+    /// How it is called in your rules.
+    rule: String,
+    /// How it is called in her menu.
+    name: String,
+    /// What she knows about it, to learn from.
+    words: String,
 }
 
 /// A break that is happening now.
@@ -133,13 +149,15 @@ struct App {
     breaks_taken: usize,
     next_guard: u64,
     scout: Scout,
-    /// Verdicts on videos by title. None for pages that turned out not to be videos.
-    videos: HashMap<String, Option<video::Verdict>>,
+    /// What she found out about pages, by title.
+    pages: HashMap<String, Rc<Page>>,
     asked: String,
     apps: Apps,
     rules: Rules,
-    /// The last thing she had to guess about, as a rule and as a name, so that you can correct her.
-    guessed: Option<(String, String)>,
+    /// What she learned from your corrections.
+    lessons: Lessons,
+    /// The last thing she had to guess about, so that you can correct her.
+    guessed: Option<Guessed>,
     leaving: Leaving,
     coach: Coach,
     feed: Feed,
@@ -247,6 +265,7 @@ fn run() {
         let breaks = std::env::var("TEST_BREAK").ok().and_then(|n| n.parse().ok()).map_or_else(Breaks::default, Breaks::due);
         #[cfg(not(debug_assertions))]
         let breaks = Breaks::default();
+        let rules = Rules::load(&rules_path());
         let app = App {
             curtain,
             breaks,
@@ -255,10 +274,11 @@ fn run() {
             breaks_taken: 0,
             next_guard: 0,
             scout: Scout::start(),
-            videos: HashMap::new(),
+            pages: HashMap::new(),
             asked: String::new(),
             apps: Apps::default(),
-            rules: Rules::load(&rules_path()),
+            lessons: rules.lessons(),
+            rules,
             guessed: None,
             leaving: Leaving::default(),
             coach: Coach::default(),
@@ -466,7 +486,7 @@ unsafe fn tray_menu(hwnd: HWND) {
             add(menu, flags, first + i, format!("{title} {} ({} coins)", reward.name, reward.price));
         }
     }
-    if let Some((_, name)) = guessed {
+    if let Some(Guessed { name, .. }) = guessed {
         // A single & would underline the next letter.
         let name: String = name.replace('&', "&&").chars().take(50).collect();
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -743,10 +763,10 @@ impl App {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         while let Ok(answer) = self.scout.answers.try_recv() {
-            if self.videos.len() > 500 {
-                self.videos.clear();
+            if self.pages.len() > 500 {
+                self.pages.clear();
             }
-            self.videos.insert(answer.question.title, answer.verdict);
+            self.pages.insert(answer.title, Rc::new(answer.page));
         }
         if self.rest.is_none() && self.now >= self.next_guard {
             self.next_guard = self.now + GUARD_MS;
@@ -1036,6 +1056,17 @@ impl App {
         }
     }
 
+    /// What is known about the page in front. Asks for it the first time, and only in working hours:
+    /// in the evening it is nobody's business what you look at.
+    fn look_up(&mut self, front: &Front, doubtful: bool) -> Option<Rc<Page>> {
+        let title = mood::page_title(&front.title);
+        if !self.pages.contains_key(&title) && self.asked != title && mood::is_working_hour(unsafe { local_time() }.wHour) {
+            self.asked = title.clone();
+            self.scout.ask(Question { window: front.window as isize, title: title.clone(), doubtful });
+        }
+        self.pages.get(&title).cloned()
+    }
+
     /// What you are doing. Things that are on no list are looked at more closely.
     fn judge(&mut self, front: &Front) -> Activity {
         let activity = mood::classify(front.exe(), &front.title);
@@ -1049,38 +1080,50 @@ impl App {
                     // The start page is fine for a short search, but not to live there.
                     return if self.feed.is_full() || self.coach.progress().is_some() { Activity::Fun } else { activity };
                 };
-                match self.videos.get(name) {
-                    Some(Some(verdict)) => {
-                        let rule = rules::channel(&verdict.channel);
-                        let keep = self.rules.get(&rule).unwrap_or(verdict.keep);
-                        if !verdict.channel.is_empty() {
-                            self.guessed = Some((rule, verdict.channel.clone()));
-                        }
-                        if keep { Activity::Work } else { Activity::Fun }
+                let Some(page) = self.look_up(front, false) else { return activity };
+                let keep = match &*page {
+                    Page::Video(v) => {
+                        let rule = rules::channel(&v.channel);
+                        let said = self.rules.get(&rule);
+                        self.guessed = Some(Guessed { rule, name: v.channel.clone(), words: v.words() });
+                        said.unwrap_or_else(|| video::may_stay(&page, &name, &self.lessons))
                     }
-                    Some(None) => activity,
-                    None => {
-                        // Outside working hours it is nobody's business what you watch.
-                        if self.asked != name && mood::forbidden(Activity::Fun, unsafe { local_time() }.wHour) {
-                            self.asked = name.to_string();
-                            self.scout.ask(Question { window: front.window as isize, title: name.to_string() });
-                        }
-                        activity
-                    }
+                    // A search or a channel, not a video
+                    Page::Site(..) => return activity,
+                    Page::Unknown => video::may_stay(&page, &name, &self.lessons),
+                };
+                if keep { Activity::Work } else { Activity::Fun }
+            }
+            Activity::Work if front.is_browser() => {
+                // Most pages are clearly harmless. The others are looked at more closely.
+                let title = mood::page_title(&front.title);
+                let fun = self.lessons.read(&title).fun;
+                if fun < video::DOUBT {
+                    return activity;
+                }
+                let Some(page) = self.look_up(front, true) else { return activity };
+                let Page::Site(site, about) = &*page else { return activity };
+                let rule = rules::site(site);
+                let said = self.rules.get(&rule);
+                self.guessed = Some(Guessed { rule, name: site.clone(), words: title });
+                match said {
+                    Some(true) => activity,
+                    Some(false) => Activity::Fun,
+                    None if video::is_fun(fun, about.as_ref().map(|a| self.lessons.read(a).fun)) => Activity::Fun,
+                    None => activity,
                 }
             }
-            // A web app describes itself in its title, and so do Store apps, which all share one program.
-            Activity::Work if front.is("firefox.exe") && brain::read(&front.title).fun >= apps::SURE && is_web_app(front.window) => Activity::Fun,
-            Activity::Unknown if front.is("ApplicationFrameHost.exe") && brain::read(&front.title).fun >= apps::SURE => Activity::Fun,
+            // Store apps all share one program, so only the title says what they are.
+            Activity::Unknown if front.is("ApplicationFrameHost.exe") && self.lessons.read(&front.title).fun >= apps::SURE => Activity::Fun,
             Activity::Unknown if !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\") => {
                 let rule = rules::app(&front.path);
                 let known = self.rules.get(&rule);
                 let name = front.exe().trim_end_matches(".exe").to_string();
-                self.guessed = Some((rule, name));
+                self.guessed = Some(Guessed { rule, name, words: apps::describe(&front.path) });
                 match known {
                     Some(true) => Activity::Work,
                     Some(false) => Activity::Fun,
-                    None => match self.apps.judge(&front.path) {
+                    None => match self.apps.judge(&front.path, &self.lessons) {
                         Verdict::Fun(_) => Activity::Fun,
                         Verdict::Work => Activity::Work,
                         Verdict::Fine => activity,
@@ -1096,7 +1139,7 @@ impl App {
         let front = front();
         let hour = local_time().wHour;
         let activity = self.judge(&front);
-        let browser = front.is("firefox.exe");
+        let browser = front.is_browser();
         // In a sprint everything that is not work is put away. That loses nothing.
         let puts_away = activity == Activity::Unknown && self.coach.progress().is_some() && !front.is("focus-companion.exe") && !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\");
         if puts_away {
@@ -1114,7 +1157,7 @@ impl App {
                 return; // not a safe moment, try again in an instant
             }
             true
-        } else if !browser && matches!(self.apps.judge(&front.path), Verdict::Fun(Clue::WindowsSaysGame | Clue::GameFiles)) {
+        } else if !browser && matches!(self.apps.judge(&front.path, &self.lessons), Verdict::Fun(Clue::WindowsSaysGame | Clue::GameFiles)) {
             close_program(front.exe())
         } else {
             // Only words gave it away, so be gentle: the program may still ask you to save.
@@ -1253,9 +1296,12 @@ impl App {
                 self.show_in_call = self.in_call;
             }
             MENU_FOR_WORK | MENU_DISTRACTS => {
-                if let Some((rule, _)) = self.guessed.clone() {
+                if let Some(Guessed { rule, name, words }) = self.guessed.clone() {
+                    journal::note(&format!("you said: {name} {}", if item == MENU_FOR_WORK { "is for work" } else { "distracts me" }));
                     // If the file cannot be written, the rule still counts until she quits.
-                    let _ = self.rules.set(rule, item == MENU_FOR_WORK, &rules_path());
+                    let _ = self.rules.set(&rule, &words, item == MENU_FOR_WORK, &rules_path());
+                    self.lessons = self.rules.lessons();
+                    self.apps.forget();
                     if item == MENU_FOR_WORK {
                         self.coach.forgive();
                     }

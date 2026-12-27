@@ -69,7 +69,7 @@ pub fn classify(exe: &str, title: &str) -> Activity {
     let exe = exe.to_lowercase();
     let exe = exe.strip_suffix(".exe").unwrap_or(&exe);
     match exe {
-        "firefox" => classify_page(title),
+        _ if is_browser(exe) => classify_page(title),
         "code" | "claude" | "pycharm" | "pycharm64" | "windowsterminal" | "soffice" | "soffice.bin" | "xournalpp" | "mspaint" | "telegram" | "explorer" => Activity::Work,
         _ if exe.starts_with("whatsapp") || exe.starts_with("virtualbox") => Activity::Work,
         _ if exe.starts_with("discord") => Activity::Social,
@@ -78,40 +78,59 @@ pub fn classify(exe: &str, title: &str) -> Activity {
     }
 }
 
-// shortcut: guesses the site from the tab title, replace with real URLs once the Firefox extension exists.
-fn classify_page(title: &str) -> Activity {
-    let title = title.to_lowercase();
-    let (page, short) = page_names(&title);
-    known_page(page).or_else(|| known_page(short)).unwrap_or(Activity::Work)
+/// Programs that show pages in tabs. Firefox is the one that is used and tested here.
+pub fn is_browser(exe: &str) -> bool {
+    let exe = exe.to_lowercase();
+    ["firefox", "msedge", "chrome", "brave", "opera", "vivaldi"].contains(&exe.strip_suffix(".exe").unwrap_or(&exe))
 }
 
-/// The page in a browser title, with and without the name of a profile or web app after it.
-fn page_names(title: &str) -> (&str, &str) {
+fn classify_page(title: &str) -> Activity {
+    page_names(title).iter().find_map(|name| known_page(&name.to_lowercase())).unwrap_or(Activity::Work)
+}
+
+/// The title of the page in a window, without the name of the browser and without a counter of unread things.
+pub fn page_title(title: &str) -> String {
+    page_names(title).swap_remove(0)
+}
+
+/// The page in a browser title. The first name is complete, the others leave out what browsers add after it:
+/// the name of a profile or web app, and in Edge the number of other tabs.
+fn page_names(title: &str) -> Vec<String> {
+    let title = title.replace('\u{200b}', ""); // hidden in "Microsoft Edge"
     // "Page — Mozilla Firefox" in English, "Page – Mozilla Firefox" in German.
-    let page = title.rfind("mozilla firefox").or_else(|| title.rfind("Mozilla Firefox")).map_or(title, |end| &title[..end]).trim_end_matches([' ', '—', '–', '-']);
-    // The name of a profile or web app may follow the page: "Instagram — Instagram in My profile".
-    let short = page.rsplit_once(" — ").map_or(page, |p| p.0);
-    (page, short)
+    let end = ["Mozilla Firefox", "Microsoft Edge", "Google Chrome", "Brave", "Opera", "Vivaldi"].iter().filter_map(|name| title.rfind(name)).max();
+    let cut = |s: &str| without_counter(s.trim_end_matches([' ', '—', '–', '-'])).to_string();
+    let page = cut(end.map_or(title.as_str(), |end| &title[..end]));
+    let mut names = vec![page.clone()];
+    names.extend([" — ", " - "].iter().filter_map(|gap| page.rsplit_once(gap)).map(|p| cut(p.0)));
+    let more: Vec<_> = names.iter().filter_map(|n| without_other_tabs(n)).map(cut).collect();
+    names.extend(more);
+    names
+}
+
+/// "Page and 3 more pages" is only "Page".
+fn without_other_tabs(name: &str) -> Option<&str> {
+    [" and ", " und ", " и еще ", " и ещё ", " та ще ", " і ще "].iter().find_map(|and| {
+        let (page, rest) = name.rsplit_once(and)?;
+        (rest.starts_with(|c: char| c.is_ascii_digit()) && rest.contains(' ') && rest.len() < 40).then_some(page)
+    })
+}
+
+/// "(3) Page" is only "Page". The number changes while you read.
+fn without_counter(name: &str) -> &str {
+    match name.strip_prefix('(').and_then(|p| p.split_once(") ")) {
+        Some((n, rest)) if n.chars().all(|c| c.is_ascii_digit() || c == '+') => rest,
+        _ => name,
+    }
 }
 
 /// The name of the video in the title of a YouTube window. None on its other pages.
-pub fn video_title(title: &str) -> Option<&str> {
-    let (page, short) = page_names(title);
-    let name = [page, short].into_iter().find_map(|p| p.strip_suffix("- YouTube"))?.trim();
-    // Drop the counter of notifications, which changes while you watch.
-    let name = match name.strip_prefix('(').and_then(|p| p.split_once(") ")) {
-        Some((n, rest)) if n.chars().all(|c| c.is_ascii_digit() || c == '+') => rest,
-        _ => name,
-    };
+pub fn video_title(title: &str) -> Option<String> {
+    let name = page_names(title).iter().find_map(|p| p.strip_suffix("- YouTube").map(|n| n.trim().to_string()))?;
     (!name.is_empty()).then_some(name)
 }
 
 fn known_page(page: &str) -> Option<Activity> {
-    // Drop an unread counter such as "(3) ".
-    let page = match page.strip_prefix('(').and_then(|p| p.split_once(") ")) {
-        Some((n, rest)) if n.chars().all(|c| c.is_ascii_digit() || c == '+') => rest,
-        _ => page,
-    };
     let twitter = page == "x" || page.ends_with(" / x") || page.ends_with(" / twitter");
     let instagram = page == "instagram" || page.contains("• instagram");
     let discord = page == "discord" || page.starts_with("discord |") || page.starts_with("• discord |");
@@ -408,6 +427,16 @@ mod tests {
         ] {
             assert_eq!(classify("firefox.exe", title), expected, "{title}");
         }
+        for (title, expected) in [
+            ("(1) Home / X - Personal - Microsoft\u{200b} Edge", Activity::Social),
+            ("Instagram and 2 more pages - Personal - Microsoft\u{200b} Edge", Activity::Social),
+            ("Steps 1 and 2 of the report - Personal - Microsoft\u{200b} Edge", Activity::Work),
+            ("New tab - Microsoft\u{200b} Edge", Activity::Work),
+        ] {
+            assert_eq!(classify("msedge.exe", title), expected, "{title}");
+        }
+        assert_eq!(page_title("(3) Netflix — Originalprofil — Mozilla Firefox"), "Netflix — Originalprofil");
+        assert_eq!(page_title(""), "");
     }
 
     #[test]
@@ -425,9 +454,12 @@ mod tests {
             ("Лекція: мережі — частина 2 - YouTube – Mozilla Firefox", Some("Лекція: мережі — частина 2")),
             ("YouTube — Originalprofil — Mozilla Firefox", None),
             ("(3) YouTube – Mozilla Firefox", None),
+            ("Lecture 1 - YouTube and 3 more pages - Personal - Microsoft\u{200b} Edge", Some("Lecture 1")),
+            ("(5) Lecture 1 - YouTube und 1 weitere Seite - Persönlich – Microsoft\u{200b} Edge", Some("Lecture 1")),
+            ("YouTube - Personal - Microsoft\u{200b} Edge", None),
             ("How YouTube works - Wikipedia — Mozilla Firefox", None),
         ] {
-            assert_eq!(video_title(title), name, "{title}");
+            assert_eq!(video_title(title).as_deref(), name, "{title}");
         }
     }
 

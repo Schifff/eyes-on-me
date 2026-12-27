@@ -1,7 +1,7 @@
 //! Works out what an unknown program is for, without a list of names: what Windows knows about it,
 //! where it is installed, which files lie beside it, and how it describes itself.
 
-use crate::brain;
+use crate::brain::Lessons;
 use std::{collections::HashMap, fs, path::Path, ptr::{null, null_mut}};
 use windows_sys::{core::w, Win32::{Foundation::ERROR_SUCCESS, Storage::FileSystem::*, System::Registry::*}};
 
@@ -43,24 +43,29 @@ pub struct Apps {
 }
 
 impl Apps {
+    /// After a correction everything is looked at again.
+    pub fn forget(&mut self) {
+        self.known.clear();
+    }
+
     /// `path` is the full path of the program.
-    pub fn judge(&mut self, path: &str) -> Verdict {
+    pub fn judge(&mut self, path: &str, lessons: &Lessons) -> Verdict {
         let key = path.to_lowercase();
         if let Some(&verdict) = self.known.get(&key) {
             return verdict;
         }
-        let verdict = examine(&key, windows_says_game(&key), &files_beside(path), &describe(path));
+        let verdict = examine(&key, windows_says_game(&key), &files_beside(path), &describe(path), lessons);
         self.known.insert(key, verdict);
         verdict
     }
 }
 
-fn examine(path: &str, listed: bool, beside: &[String], words: &str) -> Verdict {
+fn examine(path: &str, listed: bool, beside: &[String], words: &str, lessons: &Lessons) -> Verdict {
     // Windows itself, and its Store apps for settings and the like
     if path.is_empty() || path.contains("\\windows\\") {
         return Verdict::Fine;
     }
-    let guess = brain::read(words);
+    let guess = lessons.read(words);
     if listed && guess.learn < 0.6 {
         return Verdict::Fun(Clue::WindowsSaysGame);
     }
@@ -113,7 +118,7 @@ fn windows_says_game(path: &str) -> bool {
 }
 
 /// The name, description and maker that a program states in its file, with its own name if it says nothing.
-fn describe(path: &str) -> String {
+pub fn describe(path: &str) -> String {
     let name = Path::new(path).file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     unsafe {
         let file = wide(path);
@@ -144,10 +149,10 @@ fn describe(path: &str) -> String {
 
 /// For measuring: everything the decision is based on.
 #[cfg(test)]
-pub fn explain(path: &str) -> (Verdict, brain::Guess, String) {
+pub fn explain(path: &str) -> (Verdict, crate::brain::Guess, String) {
     let words = describe(path);
     let low = path.to_lowercase();
-    (examine(&low, windows_says_game(&low), &files_beside(path), &words), brain::read(&words), words)
+    (examine(&low, windows_says_game(&low), &files_beside(path), &words, &Lessons::default()), Lessons::default().read(&words), words)
 }
 
 #[cfg(test)]
@@ -155,7 +160,7 @@ mod tests {
     use super::*;
 
     fn see(path: &str, listed: bool, beside: &[&str], words: &str) -> Verdict {
-        examine(path, listed, &beside.iter().map(|s| s.to_string()).collect::<Vec<_>>(), words)
+        examine(path, listed, &beside.iter().map(|s| s.to_string()).collect::<Vec<_>>(), words, &Lessons::default())
     }
 
     #[test]
@@ -173,7 +178,7 @@ mod tests {
     fn never_calls_your_work_programs_fun() {
         for words in ["Code Visual Studio Code Microsoft Corporation", "pycharm64 PyCharm JetBrains s.r.o.", "VirtualBox Oracle VirtualBox Manager", "soffice LibreOffice The Document Foundation", "xournalpp Xournal++", "Telegram Telegram Desktop Telegram FZ-LLC",
             "WhatsApp WhatsApp Inc.", "claude Claude Anthropic", "mspaint Paint Microsoft Corporation", "firefox Firefox Mozilla Corporation", "Wireshark Wireshark Foundation", "x"] {
-            assert!(!matches!(see("c:\\program files\\some\\app.exe", false, &[], words), Verdict::Fun(_)), "{words}: {:?}", brain::read(words));
+            assert!(!matches!(see("c:\\program files\\some\\app.exe", false, &[], words), Verdict::Fun(_)), "{words}: {:?}", Lessons::default().read(words));
         }
     }
 
