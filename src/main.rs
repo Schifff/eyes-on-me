@@ -4,6 +4,8 @@ mod apps;
 mod body;
 mod brain;
 mod breaks;
+#[cfg(test)]
+mod chaos;
 mod draw;
 mod exercise;
 mod gpu;

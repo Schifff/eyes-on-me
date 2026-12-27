@@ -35,7 +35,7 @@ impl Rules {
     }
 
     /// One rule per line: + or -, what it is about, and after a tab its words. Other lines are skipped.
-    fn read(text: &str) -> Rules {
+    pub fn read(text: &str) -> Rules {
         let line = |l: &str| {
             let for_work = match l.chars().next()? {
                 '+' => true,
@@ -48,7 +48,7 @@ impl Rules {
         Rules { known: text.lines().filter_map(line).filter(|r| r.0.contains(':')).collect() }
     }
 
-    fn write(&self) -> String {
+    pub fn write(&self) -> String {
         self.known.iter().map(|(what, r)| format!("{}{what}\t{}\n", if r.for_work { '+' } else { '-' }, r.words)).collect()
     }
 

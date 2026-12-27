@@ -80,7 +80,7 @@ pub fn video_id(address: &str) -> Option<&str> {
 }
 
 /// Reads the facts about a video out of its page.
-fn read_page(page: &str) -> Option<Video> {
+pub fn read_page(page: &str) -> Option<Video> {
     let start = page.find("ytInitialPlayerResponse = {")? + "ytInitialPlayerResponse = ".len();
     let data = serde_json::Deserializer::from_str(&page[start..]).into_iter::<Value>().next()?.ok()?;
     let details = &data["videoDetails"];
@@ -123,7 +123,7 @@ pub fn about(host: &str) -> Option<String> {
 }
 
 /// The title and the description that a page has for search engines.
-fn describe(page: &str) -> String {
+pub fn describe(page: &str) -> String {
     let lower = page.to_ascii_lowercase(); // keeps every position as it is
     let title = lower.find("<title").and_then(|a| {
         let start = a + lower[a..].find('>')? + 1;
@@ -252,7 +252,7 @@ pub fn is_fun(title: f32, about: Option<f32>) -> bool {
 pub const DOUBT: f32 = 0.6;
 
 /// The name of the site in an address.
-fn host(address: &str) -> Option<&str> {
+pub fn host(address: &str) -> Option<&str> {
     let rest = address.trim_start_matches("https://").trim_start_matches("http://");
     let host = rest.split(['/', '?', '#', ':']).next()?.trim_start_matches("www.");
     // Not for addresses inside a network, like 192.168.0.1 or printer.local
