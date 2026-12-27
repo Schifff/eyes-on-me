@@ -19,12 +19,17 @@ pub enum Clue {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Verdict {
     Fun(Clue),
+    /// Clearly a tool for work or studying.
+    Work,
     /// Neutral, useful, or not clear enough to act.
     Fine,
 }
 
 /// Closing the wrong program is worse than missing one, so words alone must be very clear.
 pub const SURE: f32 = 0.9;
+
+/// This likely to be about studying or technology makes it work.
+const WORK: f32 = 0.6;
 
 /// Folders in which game shops install their games.
 const GAME_FOLDERS: [&str; 8] = ["\\steamapps\\common\\", "\\epic games\\", "\\gog galaxy\\games\\", "\\gog games\\", "\\riot games\\", "\\xboxgames\\", "\\ea games\\", "\\ubisoft game launcher\\games\\"];
@@ -68,7 +73,7 @@ fn examine(path: &str, listed: bool, beside: &[String], words: &str) -> Verdict 
     if words.chars().filter(|c| c.is_alphabetic()).count() >= 4 && guess.fun >= SURE {
         return Verdict::Fun(Clue::Words);
     }
-    Verdict::Fine
+    if guess.learn >= WORK { Verdict::Work } else { Verdict::Fine }
 }
 
 fn files_beside(path: &str) -> Vec<String> {
@@ -168,7 +173,7 @@ mod tests {
     fn never_calls_your_work_programs_fun() {
         for words in ["Code Visual Studio Code Microsoft Corporation", "pycharm64 PyCharm JetBrains s.r.o.", "VirtualBox Oracle VirtualBox Manager", "soffice LibreOffice The Document Foundation", "xournalpp Xournal++", "Telegram Telegram Desktop Telegram FZ-LLC",
             "WhatsApp WhatsApp Inc.", "claude Claude Anthropic", "mspaint Paint Microsoft Corporation", "firefox Firefox Mozilla Corporation", "Wireshark Wireshark Foundation", "x"] {
-            assert_eq!(see("c:\\program files\\some\\app.exe", false, &[], words), Verdict::Fine, "{words}: {:?}", brain::read(words));
+            assert!(!matches!(see("c:\\program files\\some\\app.exe", false, &[], words), Verdict::Fun(_)), "{words}: {:?}", brain::read(words));
         }
     }
 
@@ -179,7 +184,7 @@ mod tests {
         let list = std::fs::read_to_string("target/programs.txt").expect("a list of program paths");
         for path in list.lines().filter(|l| !l.trim().is_empty()) {
             let (verdict, g, words) = explain(path);
-            println!("{} learn {:.2} plain {:.2} fun {:.2} | {}", match verdict { Verdict::Fun(c) => format!("CLOSE {c:?}"), Verdict::Fine => "ok".into() }, g.learn, g.plain, g.fun, words);
+            println!("{} learn {:.2} plain {:.2} fun {:.2} | {}", match verdict { Verdict::Fun(c) => format!("CLOSE {c:?}"), Verdict::Work => "work".into(), Verdict::Fine => "ok".into() }, g.learn, g.plain, g.fun, words);
         }
     }
 }

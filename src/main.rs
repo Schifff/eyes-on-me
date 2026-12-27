@@ -10,7 +10,9 @@ mod gpu;
 mod journal;
 mod keeper;
 mod mood;
+mod night;
 mod rules;
+mod sprint;
 mod video;
 mod voice;
 #[rustfmt::skip]
@@ -24,7 +26,9 @@ use exercise::{Kind, Moment, Next, Session, Show, You};
 use gpu::Gpu;
 use keeper::{Leaving, Reply};
 use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
+use night::{Event, Night};
 use rules::Rules;
+use sprint::{Coach, Feed, News};
 use video::{Question, Scout};
 use voice::Speech;
 use std::{cell::RefCell, collections::HashMap, fs, io, path::PathBuf, mem::{size_of, zeroed}, ptr::{null, null_mut}};
@@ -34,7 +38,8 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64}, Threading::*},
+        Security::*,
+        System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, Power::{IsPwrHibernateAllowed, SetSuspendState}, Shutdown::{InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED}, SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64}, Threading::*},
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
@@ -80,6 +85,7 @@ const MENU_FOR_WORK: usize = 4;
 const MENU_DISTRACTS: usize = 5;
 const MENU_START: usize = 6;
 const MENU_DIARY: usize = 7;
+const MENU_LATER: usize = 8;
 const MENU_DANCE: usize = 100;
 const MENU_GIFT: usize = 200;
 const MENU_TREAT: usize = 300;
@@ -135,6 +141,12 @@ struct App {
     /// The last thing she had to guess about, as a rule and as a name, so that you can correct her.
     guessed: Option<(String, String)>,
     leaving: Leaving,
+    coach: Coach,
+    feed: Feed,
+    night: Night,
+    next_second: u64,
+    /// The last window in which you worked.
+    last_work: HWND,
     escape_since: Option<u64>,
     anger_until: u64,
     scale: f32,
@@ -249,6 +261,11 @@ fn run() {
             rules: Rules::load(&rules_path()),
             guessed: None,
             leaving: Leaving::default(),
+            coach: Coach::default(),
+            feed: Feed::default(),
+            night: Night::default(),
+            next_second: 0,
+            last_work: null_mut(),
             escape_since: None,
             anger_until: 0,
             scale,
@@ -422,7 +439,7 @@ unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) {
 }
 
 unsafe fn tray_menu(hwnd: HWND) {
-    let Some((her, visible, guessed, waiting)) = APP.with_borrow(|a| a.as_ref().map(|a| (a.companion.clone(), a.visible, a.guessed.clone(), a.leaving.waiting(a.now)))) else { return };
+    let Some((her, visible, guessed, waiting, may_ask)) = APP.with_borrow(|a| a.as_ref().map(|a| (a.companion.clone(), a.visible, a.guessed.clone(), a.leaving.waiting(a.now), a.night.may_ask()))) else { return };
     let add = |menu, flags, id, text: String| {
         let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
         AppendMenuW(menu, flags, id, wide.as_ptr());
@@ -461,6 +478,9 @@ unsafe fn tray_menu(hwnd: HWND) {
         AppendMenuW(menu, MF_STRING, MENU_HIDE, w!("Hide her for 1 hour"));
     } else {
         AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Show her now"));
+    }
+    if may_ask {
+        AppendMenuW(menu, MF_STRING, MENU_LATER, w!("15 more minutes, please"));
     }
     AppendMenuW(menu, if keeper::starts_with_windows() { MF_CHECKED } else { MF_STRING }, MENU_START, w!("Start with Windows"));
     AppendMenuW(menu, MF_STRING, MENU_DIARY, w!("Open her diary"));
@@ -649,6 +669,31 @@ unsafe fn still_secs() -> f32 {
     (GetTickCount().wrapping_sub(last.dwTime) as i32).max(0) as f32 / 1000.0
 }
 
+/// Turns the PC off without losing anything: everything that is open comes back when it is switched on.
+/// Where Windows cannot do that, it is a normal shutdown with a minute's notice, and unsaved work can stop it.
+unsafe fn power_off() {
+    if cfg!(debug_assertions) {
+        journal::note("(a test build never turns the PC off)");
+        return;
+    }
+    // Every user may turn the PC off, but a program has to ask for that right.
+    let mut token = null_mut();
+    if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) != 0 {
+        let mut right = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: zeroed(), Attributes: SE_PRIVILEGE_ENABLED }] };
+        if LookupPrivilegeValueW(null(), w!("SeShutdownPrivilege"), &mut right.Privileges[0].Luid) != 0 {
+            AdjustTokenPrivileges(token, 0, &right, 0, null_mut(), null_mut());
+        }
+        CloseHandle(token);
+    }
+    if IsPwrHibernateAllowed() && SetSuspendState(true, false, false) {
+        return;
+    }
+    let done = InitiateSystemShutdownExW(null(), w!("It is bedtime. Good night."), 60, 0, 0, SHTDN_REASON_FLAG_PLANNED);
+    if done == 0 {
+        journal::note(&format!("turning off failed: error {}", GetLastError()));
+    }
+}
+
 /// Her size, so that all of her fits on the screen.
 unsafe fn fitting_scale(area: &RECT) -> f32 {
     (GetDpiForSystem() as f32 / 96.0 * SIZE).min((area.bottom - area.top) as f32 / draw::FULL_HEIGHT).max(0.3)
@@ -667,7 +712,11 @@ impl App {
             self.show_in_call &= self.in_call;
             self.silent = voice::is_silent(); // you may switch the sound off while she talks
         }
-        let visible = self.now >= self.hidden_until && (!self.in_call || self.show_in_call);
+        if self.now >= self.next_second {
+            self.next_second = self.now + 1000;
+            self.watch_the_clock();
+        }
+        let visible = !self.is_hidden();
         if visible != self.visible {
             self.visible = visible;
             ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -679,7 +728,12 @@ impl App {
             if self.speech.take().is_some() {
                 voice::silence();
             }
-            return; // no watching, coins or scolding while she is away
+            // Hidden by hand she still keeps the rules, but silently. In a call she touches nothing.
+            if !self.in_call && self.now >= self.next_guard {
+                self.next_guard = self.now + GUARD_MS;
+                self.guard();
+            }
+            return;
         }
         let holding = self.leaving.waiting(self.now).is_some_and(|left| left > 0) && self.rest.is_none() && GetAsyncKeyState(VK_ESCAPE as i32) < 0;
         self.escape_since = if holding { self.escape_since.or(Some(self.now)) } else { None };
@@ -835,8 +889,13 @@ impl App {
         if joyful {
             draw::hearts(&mut self.map, self.scale, (JOY_MS - (self.joy_until - self.now)) as f32 / 1000.0);
         }
-        if self.rise == 0.0 && self.companion.worked % SESSION >= 60 {
-            draw::progress(&mut self.map, self.scale, (self.companion.worked % SESSION) as f32 / SESSION as f32);
+        if self.rise == 0.0 {
+            let session = self.companion.worked % SESSION;
+            if let Some(part) = self.coach.progress() {
+                draw::progress(&mut self.map, self.scale, part, true);
+            } else if session >= 60 {
+                draw::progress(&mut self.map, self.scale, session as f32 / SESSION as f32, false);
+            }
         }
         self.draw_light(&area);
         let bubble = (self.now < self.quiet_at || exercise.is_some()) && self.silent;
@@ -887,6 +946,42 @@ impl App {
         }
     }
 
+    /// By hand, or because of a call.
+    fn is_hidden(&self) -> bool {
+        self.now < self.hidden_until || (self.in_call && !self.show_in_call)
+    }
+
+    /// Bedtime. Also works while she is hidden.
+    unsafe fn watch_the_clock(&mut self) {
+        let now = local_time();
+        let second = (now.wHour as u32 * 60 + now.wMinute as u32) * 60 + now.wSecond as u32;
+        match self.night.tick(second, self.in_call) {
+            Some(Event::Say(line)) => {
+                self.hidden_until = 0; // this you should hear
+                self.end_rest();
+                journal::note(line);
+                self.say(line);
+            }
+            Some(Event::PowerOff) => {
+                journal::note("bedtime: turning the PC off");
+                let _ = write_save(&self.companion);
+                power_off();
+            }
+            None => {}
+        }
+    }
+
+    /// Puts the window in which you last worked in front of you.
+    unsafe fn return_to_work(&self) {
+        if IsWindow(self.last_work) == 0 {
+            return;
+        }
+        if IsIconic(self.last_work) != 0 {
+            ShowWindowAsync(self.last_work, SW_RESTORE);
+        }
+        take_keyboard(self.last_work);
+    }
+
     unsafe fn watch(&mut self) {
         let front = front();
         let activity = self.judge(&front);
@@ -894,6 +989,24 @@ impl App {
         let activity = std::env::var("TEST_APP").map_or(activity, |exe| mood::classify(&exe, ""));
         let now = local_time();
         let idle = idle_secs();
+        let working_hour = mood::is_working_hour(now.wHour);
+        let working = activity == Activity::Work && idle < 60;
+        if working && !front.is("explorer.exe") {
+            self.last_work = front.window;
+        }
+        self.feed.tick(working_hour && activity == Activity::YouTube && mood::video_title(&front.title).is_none());
+        if !working_hour {
+            self.coach.stop();
+        }
+        match self.coach.tick(self.now / 1000, working) {
+            Some(News::Halfway) => self.say(sprint::HALFWAY),
+            Some(News::Finished) => {
+                journal::note("sprint finished");
+                self.pet_until = self.now + PET_MS;
+                self.say(sprint::FINISHED);
+            }
+            None => {}
+        }
         // Outside the ban, a chess game may finish before the break.
         // shortcut: any open chess page counts as a game, until the Firefox extension can see the clocks.
         let hold = full_screen() || activity == Activity::Chess && !mood::forbidden(activity, now.wHour);
@@ -932,7 +1045,10 @@ impl App {
         }
         match activity {
             Activity::YouTube => {
-                let Some(name) = mood::video_title(&front.title) else { return activity };
+                let Some(name) = mood::video_title(&front.title) else {
+                    // The start page is fine for a short search, but not to live there.
+                    return if self.feed.is_full() || self.coach.progress().is_some() { Activity::Fun } else { activity };
+                };
                 match self.videos.get(name) {
                     Some(Some(verdict)) => {
                         let rule = rules::channel(&verdict.channel);
@@ -964,8 +1080,11 @@ impl App {
                 match known {
                     Some(true) => Activity::Work,
                     Some(false) => Activity::Fun,
-                    None if matches!(self.apps.judge(&front.path), Verdict::Fun(_)) => Activity::Fun,
-                    None => activity,
+                    None => match self.apps.judge(&front.path) {
+                        Verdict::Fun(_) => Activity::Fun,
+                        Verdict::Work => Activity::Work,
+                        Verdict::Fine => activity,
+                    },
                 }
             }
             _ => activity,
@@ -978,6 +1097,14 @@ impl App {
         let hour = local_time().wHour;
         let activity = self.judge(&front);
         let browser = front.is("firefox.exe");
+        // In a sprint everything that is not work is put away. That loses nothing.
+        let puts_away = activity == Activity::Unknown && self.coach.progress().is_some() && !front.is("focus-companion.exe") && !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\");
+        if puts_away {
+            self.next_guard = self.now + CLOSE_PAUSE_MS;
+            journal::note(&format!("put away during a sprint: {}", front.exe()));
+            ShowWindowAsync(front.window, SW_MINIMIZE);
+            return;
+        }
         let closed = if mood::must_close(front.exe(), hour) {
             close_program(front.exe())
         } else if !mood::forbidden(activity, hour) {
@@ -999,9 +1126,15 @@ impl App {
         self.anger_until = self.now + ANGER_MS;
         (self.joy_until, self.pet_until) = (0, 0);
         self.companion.caught();
-        if !speaking {
+        journal::note(&format!("{} {activity:?}: {} | {}", if closed { "closed" } else { "could not close" }, front.exe(), front.title));
+        if self.coach.strike(self.now / 1000) {
+            journal::note("a sprint begins");
+            self.say(sprint::START);
+            self.return_to_work();
+        } else if !speaking {
             let lines: &[&str] = match activity {
                 _ if !closed => &[mood::CANNOT_CLOSE],
+                Activity::Fun if mood::classify(front.exe(), &front.title) == Activity::YouTube && mood::video_title(&front.title).is_none() => &mood::ENOUGH_FEED,
                 Activity::Fun if browser => &mood::NOT_LEARNING[..2],
                 Activity::Fun => &mood::NOT_LEARNING[2..],
                 _ => &mood::CLOSED,
@@ -1103,6 +1236,12 @@ impl App {
     fn picked(&mut self, item: usize) {
         match item {
             MENU_QUIT => {} // she has already answered
+            MENU_LATER => {
+                if self.night.extend() {
+                    journal::note("15 more minutes");
+                    self.say(night::GRANTED);
+                }
+            }
             MENU_START => keeper::start_with_windows(!keeper::starts_with_windows()),
             MENU_DIARY => unsafe {
                 let path: Vec<u16> = journal::path().to_string_lossy().encode_utf16().chain([0]).collect();
@@ -1117,6 +1256,9 @@ impl App {
                 if let Some((rule, _)) = self.guessed.clone() {
                     // If the file cannot be written, the rule still counts until she quits.
                     let _ = self.rules.set(rule, item == MENU_FOR_WORK, &rules_path());
+                    if item == MENU_FOR_WORK {
+                        self.coach.forgive();
+                    }
                     self.say(mood::RULE_LEARNED);
                 }
             }
@@ -1173,6 +1315,9 @@ impl App {
     }
 
     fn speak(&mut self, text: &str) {
+        if self.is_hidden() {
+            return;
+        }
         self.speech = voice::say(text, self.now);
         self.silent = voice::is_silent();
     }

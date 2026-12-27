@@ -156,6 +156,8 @@ pub const NOT_LEARNING: [&str; 3] = [
     "Watch something that makes you smarter.",
     "Entertainment? Not in my working hours.",
 ];
+/// Said when you scroll on the YouTube start page for too long.
+pub const ENOUGH_FEED: [&str; 1] = ["Enough scrolling. Search for what you need, or go back to work."];
 pub const CANNOT_CLOSE: &str = "I can't close this one. So you will. Now.";
 pub const RULE_LEARNED: &str = "Understood. I'll remember that.";
 pub const THINK_ABOUT_IT: &str = "Leaving me? Think for 5 minutes. Then ask me again.";
@@ -342,6 +344,10 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
         (BREAK_ESCAPED, Tone::Sad),
     ]);
     all.extend(crate::exercise::LINES.map(|(l, annoyed)| (l, if annoyed { Tone::Annoyed } else if [crate::exercise::PERFECT, crate::exercise::DONE].contains(&l) { Tone::Proud } else { Tone::Calm })));
+    use crate::{night, sprint};
+    all.extend(night::LINES.map(|l| (l, Tone::Calm)));
+    all.extend([(sprint::START, Tone::Angry), (sprint::HALFWAY, Tone::Proud), (sprint::FINISHED, Tone::Proud)]);
+    all.extend(ENOUGH_FEED.map(|l| (l, Tone::Annoyed)));
     let mut seen = std::collections::HashSet::new();
     all.retain(|l| seen.insert(l.0));
     all

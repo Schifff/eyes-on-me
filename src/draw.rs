@@ -135,8 +135,8 @@ pub fn light(map: &mut Pixmap, scale: f32, done: f32, with_you: bool, seconds: f
     }
 }
 
-/// `part` of the focus session is done, 0 to 1.
-pub fn progress(map: &mut Pixmap, scale: f32, part: f32) {
+/// `part` of the focus session or sprint is done, 0 to 1.
+pub fn progress(map: &mut Pixmap, scale: f32, part: f32, sprint: bool) {
     let y = map.height() as f32 / scale - 8.0;
     let mut bar = |rgb, width, to: f32| {
         let mut b = PathBuilder::new();
@@ -148,7 +148,7 @@ pub fn progress(map: &mut Pixmap, scale: f32, part: f32) {
     };
     bar(LINE, 7.0, 260.0);
     bar(0x6a6480, 4.5, 260.0);
-    bar(0xdc9f45, 4.5, 140.0 + 120.0 * part);
+    bar(if sprint { 0xe5486b } else { 0xdc9f45 }, 4.5, 140.0 + 120.0 * part);
 }
 
 #[cfg(test)]
@@ -161,7 +161,7 @@ mod tests {
             let mut map = Pixmap::new((WIDTH * scale) as u32, (height * scale) as u32).unwrap();
             bubble(&mut map, scale);
             hearts(&mut map, scale, 3.0);
-            progress(&mut map, scale, 0.4);
+            progress(&mut map, scale, 0.4, scale > 1.0);
             assert_eq!(map.pixel(1, 1).unwrap().alpha(), 0);
             let [left, top, right, bottom] = TEXT_BOX.map(|v| (v * scale) as u32);
             for (x, y) in [(left, top), (right - 1, top), (left, bottom - 1), (right - 1, bottom - 1)] {
