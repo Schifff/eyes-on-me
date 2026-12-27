@@ -122,6 +122,10 @@ fn known_page(page: &str) -> Option<Activity> {
     }
 }
 
+pub fn is_working_hour(hour: u16) -> bool {
+    WORK_HOURS.contains(&hour)
+}
+
 pub fn forbidden(activity: Activity, hour: u16) -> bool {
     match activity {
         Activity::Social | Activity::Fun => WORK_HOURS.contains(&hour),
@@ -150,6 +154,7 @@ pub const NOT_LEARNING: [&str; 3] = [
 ];
 pub const CANNOT_CLOSE: &str = "I can't close this one. So you will. Now.";
 pub const RULE_LEARNED: &str = "Understood. I'll remember that.";
+pub const THINK_ABOUT_IT: &str = "Leaving me? Think for 5 minutes. Then ask me again.";
 pub const NOT_PRIVATE: &str = "Careful: this PC lets screen shares see me!";
 pub const HELLO: &str = "I'm watching you now. Let's get to work.";
 pub const NEW_DANCE: &str = "A new dance, for me? Watch closely.";
@@ -319,6 +324,7 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
         (CANNOT_CLOSE, Tone::Annoyed),
         (RULE_LEARNED, Tone::Calm),
         (HELLO, Tone::Calm),
+        (THINK_ABOUT_IT, Tone::Disappointed),
         (NOT_PRIVATE, Tone::Calm),
         (NEW_DANCE, Tone::Happy),
         (BREAK_DONE, Tone::Proud),

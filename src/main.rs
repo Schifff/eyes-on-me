@@ -6,6 +6,8 @@ mod brain;
 mod breaks;
 mod draw;
 mod gpu;
+mod journal;
+mod keeper;
 mod mood;
 mod rules;
 mod video;
@@ -18,6 +20,7 @@ use apps::{Apps, Clue, Verdict};
 use body::{Act, Body, DANCES};
 use breaks::{Breaks, Exercise};
 use gpu::Gpu;
+use keeper::{Leaving, Reply};
 use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
 use rules::Rules;
 use video::{Question, Scout};
@@ -40,11 +43,11 @@ const BUBBLE_MS: u64 = 6_000;
 /// Her size compared to normal text size, unless the screen is too small for her full height.
 const SIZE: f32 = 1.35;
 const JOY_MS: u64 = 10_000;
-/// How long she waits before trying the graphics card again, after it failed.
 /// How long she pets your mouse, with the walk there.
 const PET_MS: u64 = 9_000;
 /// How far beside her the hand strokes, in metres.
 const PET_REACH: f32 = 0.36;
+/// How long she waits before trying the graphics card again, after it failed.
 const GPU_RETRY_MS: u64 = 3_000;
 /// Walking speed in metres per second.
 const WALK: f32 = 1.1;
@@ -61,7 +64,7 @@ const GUARD_MS: u64 = 200;
 const CLOSE_PAUSE_MS: u64 = 1_500;
 /// How long she stays angry after she had to close something.
 const ANGER_MS: u64 = 6_000;
-/// Hold Esc this long to end a break early.
+/// Hold Esc this long to end a break early, or to quit at once.
 const ESCAPE_MS: u64 = 10_000;
 const BREAK_COINS: u32 = 5;
 /// How dark the screen gets during a break, out of 255.
@@ -73,6 +76,8 @@ const MENU_HIDE: usize = 2;
 const MENU_SHOW: usize = 3;
 const MENU_FOR_WORK: usize = 4;
 const MENU_DISTRACTS: usize = 5;
+const MENU_START: usize = 6;
+const MENU_DIARY: usize = 7;
 const MENU_DANCE: usize = 100;
 const MENU_GIFT: usize = 200;
 const MENU_TREAT: usize = 300;
@@ -120,6 +125,8 @@ struct App {
     rules: Rules,
     /// The last thing she had to guess about, as a rule and as a name, so that you can correct her.
     guessed: Option<(String, String)>,
+    leaving: Leaving,
+    escape_since: Option<u64>,
     anger_until: u64,
     scale: f32,
     map: Pixmap,
@@ -163,6 +170,23 @@ struct App {
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
 fn main() {
+    // The reason of a crash goes into the diary, because there is no window to show it.
+    std::panic::set_hook(Box::new(|info| journal::note(&format!("crashed: {info}"))));
+    if cfg!(debug_assertions) || std::env::args().any(|a| a == keeper::HER) {
+        run();
+        return;
+    }
+    unsafe {
+        CreateMutexW(null(), 0, w!("Local\\focus-companion-keeper"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+    }
+    keeper::set_up_start();
+    keeper::keep();
+}
+
+fn run() {
     unsafe {
         // A test build may run beside the real one.
         CreateMutexW(null(), 0, if cfg!(debug_assertions) { w!("Local\\focus-companion-test") } else { w!("Local\\focus-companion") });
@@ -204,6 +228,8 @@ fn main() {
             apps: Apps::default(),
             rules: Rules::load(&rules_path()),
             guessed: None,
+            leaving: Leaving::default(),
+            escape_since: None,
             anger_until: 0,
             scale,
             map: Pixmap::new((draw::WIDTH * scale) as u32, (draw::HEIGHT * scale) as u32).expect("window size"),
@@ -302,13 +328,12 @@ unsafe extern "system" fn on_curtain_message(hwnd: HWND, msg: u32, wp: WPARAM, l
     }
 }
 
-// In the home folder rather than AppData, so a copy started from a packaged app sees the same file.
 fn save_path() -> PathBuf {
-    std::env::home_dir().unwrap_or_default().join(".focus-companion.txt")
+    journal::file("")
 }
 
 fn rules_path() -> PathBuf {
-    std::env::home_dir().unwrap_or_default().join(".focus-companion-rules.txt")
+    journal::file("-rules")
 }
 
 fn load() -> Companion {
@@ -317,6 +342,7 @@ fn load() -> Companion {
     Companion::load(&text, DANCES.len()).unwrap_or_else(|| {
         // Keep the damaged file so coins can be recovered by hand.
         let _ = fs::rename(&path, path.with_extension("damaged.txt"));
+        journal::note("the save was damaged and has been set aside");
         Companion::default()
     })
 }
@@ -354,7 +380,7 @@ unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) {
 }
 
 unsafe fn tray_menu(hwnd: HWND) {
-    let Some((her, visible, guessed)) = APP.with_borrow(|a| a.as_ref().map(|a| (a.companion.clone(), a.visible, a.guessed.clone()))) else { return };
+    let Some((her, visible, guessed, waiting)) = APP.with_borrow(|a| a.as_ref().map(|a| (a.companion.clone(), a.visible, a.guessed.clone(), a.leaving.waiting(a.now)))) else { return };
     let add = |menu, flags, id, text: String| {
         let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
         AppendMenuW(menu, flags, id, wide.as_ptr());
@@ -392,7 +418,13 @@ unsafe fn tray_menu(hwnd: HWND) {
     } else {
         AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Show her now"));
     }
-    AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
+    AppendMenuW(menu, if keeper::starts_with_windows() { MF_CHECKED } else { MF_STRING }, MENU_START, w!("Start with Windows"));
+    AppendMenuW(menu, MF_STRING, MENU_DIARY, w!("Open her diary"));
+    let quit = match waiting {
+        Some(left) if left > 0 => format!("Quit (in {} min, or hold Esc for 10 seconds)", left.div_ceil(60_000)),
+        _ => "Quit".to_string(),
+    };
+    add(menu, MF_STRING, MENU_QUIT, quit);
 
     let mut at: POINT = zeroed();
     GetCursorPos(&mut at);
@@ -400,7 +432,8 @@ unsafe fn tray_menu(hwnd: HWND) {
     // Timers keep running while the menu is open, so APP must not be borrowed here.
     let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, hwnd, null()) as usize;
     DestroyMenu(menu);
-    if picked == MENU_QUIT {
+    let leave = picked == MENU_QUIT && APP.with_borrow_mut(|app| app.as_mut().is_none_or(|app| app.wants_to_leave()));
+    if leave {
         DestroyWindow(hwnd);
     } else if picked != 0 {
         APP.with_borrow_mut(|app| {
@@ -598,6 +631,13 @@ impl App {
                 voice::silence();
             }
             return; // no watching, coins or scolding while she is away
+        }
+        let holding = self.leaving.waiting(self.now).is_some_and(|left| left > 0) && self.rest.is_none() && GetAsyncKeyState(VK_ESCAPE as i32) < 0;
+        self.escape_since = if holding { self.escape_since.or(Some(self.now)) } else { None };
+        if self.escape_since.is_some_and(|since| self.now - since >= ESCAPE_MS) {
+            self.escape_since = None;
+            journal::note("you quit at once by holding Esc");
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         while let Ok(answer) = self.scout.answers.try_recv() {
             if self.videos.len() > 500 {
@@ -939,6 +979,12 @@ impl App {
 
     fn picked(&mut self, item: usize) {
         match item {
+            MENU_QUIT => {} // she has already answered
+            MENU_START => keeper::start_with_windows(!keeper::starts_with_windows()),
+            MENU_DIARY => unsafe {
+                let path: Vec<u16> = journal::path().to_string_lossy().encode_utf16().chain([0]).collect();
+                ShellExecuteW(null_mut(), w!("open"), path.as_ptr(), null(), null(), SW_SHOWNORMAL);
+            },
             MENU_HIDE => self.hidden_until = self.now + HIDE_MS,
             MENU_SHOW => {
                 self.hidden_until = 0;
@@ -963,6 +1009,24 @@ impl App {
                         self.joy_until = self.now + JOY_MS; // show it
                     }
                 }
+            }
+        }
+    }
+
+    /// Whether you may quit now. In working hours she wants you to think about it first.
+    fn wants_to_leave(&mut self) -> bool {
+        let working = mood::is_working_hour(unsafe { local_time() }.wHour);
+        match self.leaving.ask(self.now, working) {
+            Reply::Go => {
+                journal::note("you quit");
+                true
+            }
+            Reply::Wait(left) => {
+                if left == keeper::THINK_MS {
+                    journal::note("you asked to quit in working hours");
+                    self.say(mood::THINK_ABOUT_IT);
+                }
+                false
             }
         }
     }
