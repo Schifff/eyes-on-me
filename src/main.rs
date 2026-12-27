@@ -5,6 +5,7 @@ mod body;
 mod brain;
 mod breaks;
 mod draw;
+mod exercise;
 mod gpu;
 mod journal;
 mod keeper;
@@ -18,7 +19,8 @@ mod vrm;
 
 use apps::{Apps, Clue, Verdict};
 use body::{Act, Body, DANCES};
-use breaks::{Breaks, Exercise};
+use breaks::{Breaks, Due};
+use exercise::{Kind, Moment, Next, Session, Show, You};
 use gpu::Gpu;
 use keeper::{Leaving, Reply};
 use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
@@ -102,11 +104,14 @@ impl Front {
 
 /// A break that is happening now.
 struct Rest {
-    exercises: &'static [(Exercise, u32)],
-    current: usize,
+    session: Session,
+    /// What she shows at the moment. None until the first tick.
+    moment: Option<Moment>,
     started: u64,
-    ends: u64,
+    last: u64,
     escape_since: Option<u64>,
+    /// The space bar or mouse button was down in the last tick.
+    tapping: bool,
     /// The window you were using, to give it back afterwards.
     before: HWND,
 }
@@ -116,6 +121,10 @@ struct App {
     curtain: HWND,
     breaks: Breaks,
     rest: Option<Rest>,
+    /// Shows the light to follow during a break.
+    light: HWND,
+    /// Short breaks so far, so that they take turns.
+    breaks_taken: usize,
     next_guard: u64,
     scout: Scout,
     /// Verdicts on videos by title. None for pages that turned out not to be videos.
@@ -167,7 +176,11 @@ struct App {
     visible: bool,
 }
 
-thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// What is written on the dark screen: what to do, and how much is left.
+    static NOTICE: RefCell<(String, String)> = const { RefCell::new((String::new(), String::new())) };
+}
 
 fn main() {
     // The reason of a crash goes into the diary, because there is no window to show it.
@@ -205,13 +218,18 @@ fn run() {
         let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let hwnd = CreateWindowExW(style, class.lpszClassName, w!("Focus Companion"), WS_POPUP, 0, 0, 0, 0, curtain, null_mut(), instance, null());
         assert!(!hwnd.is_null(), "could not create the window");
+        // It has a class of its own, so that it never answers messages meant for her.
+        let light_class = WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), lpszClassName: w!("FocusCompanionLight"), ..class };
+        RegisterClassW(&light_class);
+        let light = CreateWindowExW(style, light_class.lpszClassName, w!("Light"), WS_POPUP, 0, 0, 0, 0, curtain, null_mut(), instance, null());
+        assert!(!light.is_null(), "could not create the light");
 
         let scale = fitting_scale(&work_area());
         let companion = load();
         let body = vrm::load(HER).and_then(Body::new).expect("the model is built in and tested");
         // You see her, but screen shares, recordings and screenshots do not. Debug builds stay
         // capturable, so the drawing can be checked with a screenshot.
-        let private = cfg!(debug_assertions) || [hwnd, curtain].iter().all(|&w| SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE) != 0);
+        let private = cfg!(debug_assertions) || [hwnd, curtain, light].iter().all(|&w| SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE) != 0);
         let now = GetTickCount64();
         #[cfg(debug_assertions)]
         let breaks = std::env::var("TEST_BREAK").ok().and_then(|n| n.parse().ok()).map_or_else(Breaks::default, Breaks::due);
@@ -221,6 +239,8 @@ fn run() {
             curtain,
             breaks,
             rest: None,
+            light,
+            breaks_taken: 0,
             next_guard: 0,
             scout: Scout::start(),
             videos: HashMap::new(),
@@ -321,11 +341,33 @@ unsafe extern "system" fn on_curtain_message(hwnd: HWND, msg: u32, wp: WPARAM, l
             DrawTextW(dc, w!("Emergency? Hold Esc for 10 seconds."), -1, &mut area, DT_LEFT | DT_TOP | DT_SINGLELINE);
             SelectObject(dc, old);
             DeleteObject(font);
+            NOTICE.with_borrow(|(what, left)| {
+                let mut area = notice_area(hwnd);
+                for (text, size, color) in [(what, size * 7 / 4, 0x00f5ecf0), (left, size * 4, 0x0066c0f5)] {
+                    let font = CreateFontW(-size, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, CLEARTYPE_QUALITY as _, 0, w!("Segoe UI"));
+                    let old = SelectObject(dc, font);
+                    SetTextColor(dc, color);
+                    let wide: Vec<u16> = text.encode_utf16().collect();
+                    area.top += DrawTextW(dc, wide.as_ptr(), wide.len() as i32, &mut area, DT_LEFT | DT_WORDBREAK) + size / 2;
+                    SelectObject(dc, old);
+                    DeleteObject(font);
+                }
+            });
             EndPaint(hwnd, &paint);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+/// Where the notice is on the dark screen: on the left, beside her.
+unsafe fn notice_area(curtain: HWND) -> RECT {
+    let mut window: RECT = zeroed();
+    GetWindowRect(curtain, &mut window);
+    let mut area = work_area();
+    OffsetRect(&mut area, -window.left, -window.top);
+    let (w, h) = (area.right - area.left, area.bottom - area.top);
+    RECT { left: area.left + w / 20, top: area.top + h / 3, right: area.left + w * 3 / 10, bottom: area.top + h * 4 / 5 }
 }
 
 fn save_path() -> PathBuf {
@@ -387,7 +429,8 @@ unsafe fn tray_menu(hwnd: HWND) {
     };
     let menu = CreatePopupMenu();
     let minutes = her.worked / 60;
-    add(menu, MF_GRAYED, 0, format!("{}: {} coins, {}h {}m worked", her.rank(), her.coins, minutes / 60, minutes % 60));
+    let coins = if mood::COINS { format!("{} coins, ", her.coins) } else { String::new() };
+    add(menu, MF_GRAYED, 0, format!("{}: {coins}{}h {}m worked", her.rank(), minutes / 60, minutes % 60));
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     for (i, (name, price)) in DANCES.iter().enumerate() {
         let id = MENU_DANCE + i;
@@ -398,7 +441,8 @@ unsafe fn tray_menu(hwnd: HWND) {
             add(menu, flags, id, format!("Buy dance: {name} ({price} coins)"));
         }
     }
-    for (title, first, rewards) in [("Give her", MENU_GIFT, &GIFTS), ("Treat yourself to", MENU_TREAT, &TREATS)] {
+    let shop = [("Give her", MENU_GIFT, &GIFTS), ("Treat yourself to", MENU_TREAT, &TREATS)];
+    for (title, first, rewards) in shop.into_iter().filter(|_| mood::COINS) {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         for (i, reward) in rewards.iter().enumerate() {
             let flags = if her.coins >= reward.price { MF_STRING } else { MF_GRAYED };
@@ -597,16 +641,21 @@ unsafe fn work_area() -> RECT {
     area
 }
 
+/// Seconds since you touched the mouse or the keyboard.
+unsafe fn still_secs() -> f32 {
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    GetLastInputInfo(&mut last);
+    // An input that arrives right now can seem to be in the future.
+    (GetTickCount().wrapping_sub(last.dwTime) as i32).max(0) as f32 / 1000.0
+}
+
 /// Her size, so that all of her fits on the screen.
 unsafe fn fitting_scale(area: &RECT) -> f32 {
     (GetDpiForSystem() as f32 / 96.0 * SIZE).min((area.bottom - area.top) as f32 / draw::FULL_HEIGHT).max(0.3)
 }
 
 unsafe fn idle_secs() -> u32 {
-    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-    GetLastInputInfo(&mut last);
-    // An input that arrives right now can seem to be in the future.
-    (GetTickCount().wrapping_sub(last.dwTime) as i32).max(0) as u32 / 1000
+    still_secs() as u32
 }
 
 impl App {
@@ -663,11 +712,11 @@ impl App {
         let mut mouse: POINT = zeroed();
         GetCursorPos(&mut mouse);
         // Joy never hides that you are breaking the rules.
-        let exercise = self.rest.as_ref().map(|rest| rest.exercises[rest.current].0);
+        let exercise = self.rest.as_ref().map(|rest| rest.moment.as_ref().map_or(Show::Standing, |m| m.show));
         let joyful = self.now < self.joy_until && self.mood != Mood::Angry && exercise.is_none();
         let petting = self.now < self.pet_until && self.mood != Mood::Angry && exercise.is_none() && !joyful;
         let mood = match exercise {
-            Some(Exercise::StandUp) => Mood::Proud,
+            Some(Show::Standing) => Mood::Proud,
             Some(_) => Mood::Happy,
             None if self.now < self.anger_until => Mood::Angry,
             None if joyful => Mood::Delighted,
@@ -719,7 +768,25 @@ impl App {
         // How far the mouse is from her eyes, as an angle
         let (eye_x, eye_y) = (pos.0 as f32 + draw::EYES.0 * self.scale, pos.1 as f32 + draw::EYES.1 * self.scale);
         let look = |distance: f32| (distance / (900.0 * self.scale)).atan();
-        let look_goal = (look(mouse.x as f32 - eye_x).clamp(-0.6, 0.6), look(mouse.y as f32 - eye_y).clamp(-0.25, 0.4));
+        // During exercises she shows where to look. Otherwise she looks at your mouse.
+        let (mut target, mut point) = ((mouse.x as f32, mouse.y as f32), None);
+        let place = |x: f32, y: f32| Some(((x - eye_x) / pixels_per_metre, draw::height_at((y - pos.1 as f32) / self.scale)));
+        match exercise {
+            Some(Show::Light { at, .. }) => {
+                target = (area.left as f32 + at.0 * (area.right - area.left) as f32, area.top as f32 + at.1 * (area.bottom - area.top) as f32);
+                point = place(target.0, target.1);
+            }
+            Some(Show::Finger) => {
+                target = (eye_x + 0.02 * pixels_per_metre, eye_y + 0.04 * pixels_per_metre);
+                point = place(target.0, target.1);
+            }
+            Some(Show::Distance) => {
+                target = (eye_x + 1.2 * pixels_per_metre, eye_y - 0.3 * pixels_per_metre);
+                point = place(target.0, target.1);
+            }
+            _ => {}
+        }
+        let look_goal = (look(target.0 - eye_x).clamp(-0.6, 0.6), look(target.1 - eye_y).clamp(-0.25, 0.4));
         let calm = 1.0 - (-5.0 * dt).exp();
         self.look = (self.look.0 + (look_goal.0 - self.look.0) * calm, self.look.1 + (look_goal.1 - self.look.1) * calm);
 
@@ -739,8 +806,7 @@ impl App {
             self.speech = None;
         }
         let closed = match exercise {
-            Some(Exercise::Blink) => self.now % 1_500 < 600, // slowly, for you to follow
-            Some(Exercise::CloseEyes) => true,
+            Some(Show::Eyes { shut }) => shut,
             _ => self.now % 4_300 < 130,
         };
         let act = Act {
@@ -750,6 +816,8 @@ impl App {
             lips: self.speech.as_ref().map(|s| s.mouth(self.now)).unwrap_or_default(),
             talking: self.speech.is_some(),
             pet,
+            point,
+            eyes_only: matches!(exercise, Some(Show::Light { .. })),
             blush,
             look: self.look,
             speed: -self.speed / pixels_per_metre,
@@ -770,11 +838,31 @@ impl App {
         if self.rise == 0.0 && self.companion.worked % SESSION >= 60 {
             draw::progress(&mut self.map, self.scale, (self.companion.worked % SESSION) as f32 / SESSION as f32);
         }
+        self.draw_light(&area);
         let bubble = (self.now < self.quiet_at || exercise.is_some()) && self.silent;
         if bubble {
             draw::bubble(&mut self.map, self.scale);
         }
         show(hwnd, &self.map, pos, self.scale, bubble.then_some(self.text.as_str()));
+    }
+
+    /// The light is a small window of its own, so that moving it costs almost nothing.
+    unsafe fn draw_light(&mut self, area: &RECT) {
+        let Some(Moment { show: Show::Light { at, with_you }, done, .. }) = self.rest.as_ref().and_then(|r| r.moment.as_ref()) else {
+            if IsWindowVisible(self.light) != 0 {
+                ShowWindow(self.light, SW_HIDE);
+            }
+            return;
+        };
+        let size = (draw::LIGHT_SIZE * self.scale) as u32;
+        let Some(mut map) = Pixmap::new(size, size) else { return };
+        draw::light(&mut map, self.scale, *done, *with_you, (self.now % 3_600_000) as f32 / 1000.0);
+        let x = area.left + (at.0 * (area.right - area.left) as f32) as i32 - size as i32 / 2;
+        let y = area.top + (at.1 * (area.bottom - area.top) as f32) as i32 - size as i32 / 2;
+        show(self.light, &map, (x, y), self.scale, None);
+        if IsWindowVisible(self.light) == 0 {
+            SetWindowPos(self.light, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
     }
 
     /// Draws the model. Graphics cards can vanish for a moment, for example during a driver update.
@@ -809,8 +897,8 @@ impl App {
         // Outside the ban, a chess game may finish before the break.
         // shortcut: any open chess page counts as a game, until the Firefox extension can see the clocks.
         let hold = full_screen() || activity == Activity::Chess && !mood::forbidden(activity, now.wHour);
-        if let Some(exercises) = self.breaks.tick(idle, hold) {
-            self.start_rest(exercises);
+        if let Some(due) = self.breaks.tick(idle, hold) {
+            self.start_rest(due);
             return;
         }
         let before = self.companion.worked;
@@ -924,18 +1012,26 @@ impl App {
         self.spoken_mood = Mood::Angry;
     }
 
-    unsafe fn start_rest(&mut self, exercises: &'static [(Exercise, u32)]) {
-        self.rest = Some(Rest { exercises, current: 0, started: self.now, ends: self.now + exercise_ms(exercises[0].1), escape_since: None, before: GetForegroundWindow() });
+    unsafe fn start_rest(&mut self, due: Due) {
+        let steps = match due {
+            Due::Short => {
+                self.breaks_taken += 1;
+                exercise::SHORT[(self.breaks_taken - 1) % exercise::SHORT.len()]
+            }
+            Due::Long => exercise::LONG,
+        };
+        journal::note(if due == Due::Short { "break: eye exercises" } else { "break: stand up" });
+        self.rest = Some(Rest { session: Session::new(steps), moment: None, started: self.now, last: self.now, escape_since: None, tapping: true, before: GetForegroundWindow() });
         let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
         let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
         SetLayeredWindowAttributes(self.curtain, 0, 0, LWA_ALPHA);
         SetWindowPos(self.curtain, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
         take_keyboard(self.curtain);
-        self.speak(breaks::instruction(exercises[0].0));
     }
 
     /// Runs every frame during a break.
     unsafe fn guide_rest(&mut self) {
+        let listening = self.speech.as_ref().is_some_and(|s| self.now < s.ends());
         let Some(rest) = &mut self.rest else { return };
         let darkness = ((self.now - rest.started) * DARKNESS / 1_000).min(DARKNESS);
         SetLayeredWindowAttributes(self.curtain, 0, darkness as u8, LWA_ALPHA);
@@ -943,28 +1039,55 @@ impl App {
         let escape = GetAsyncKeyState(VK_ESCAPE as i32) < 0;
         rest.escape_since = if escape { rest.escape_since.or(Some(self.now)) } else { None };
         if rest.escape_since.is_some_and(|since| self.now - since >= ESCAPE_MS) {
+            journal::note("break ended by holding Esc");
             self.end_rest();
             self.breaks.postpone();
             self.say(mood::BREAK_ESCAPED);
             return;
         }
-        if self.now >= rest.ends {
-            rest.current += 1;
-            let Some(next) = rest.exercises.get(rest.current) else {
+
+        let area = work_area();
+        let (w, h) = ((area.right - area.left) as f32, (area.bottom - area.top) as f32);
+        let mut mouse: POINT = zeroed();
+        GetCursorPos(&mut mouse);
+        let down = [VK_SPACE, VK_LBUTTON].iter().any(|&k| GetAsyncKeyState(k as i32) < 0);
+        let you = You {
+            mouse: ((mouse.x - area.left) as f32 / w, (mouse.y - area.top) as f32 / h),
+            aspect: w / h,
+            still: still_secs(),
+            tapped: down && !rest.tapping,
+            listening,
+        };
+        rest.tapping = down;
+        let dt = ((self.now - rest.last) as f32 / 1000.0).min(0.2) * test_speed();
+        rest.last = self.now;
+        match rest.session.tick(dt, &you) {
+            Next::Go(moment) => {
+                let say = moment.say;
+                let left = match rest.session.kind() {
+                    Some(Kind::Blink) => format!("{:.0}", moment.left),
+                    _ => format!("{}:{:02}", moment.left.ceil() as u32 / 60, moment.left.ceil() as u32 % 60),
+                };
+                rest.moment = Some(moment);
+                if let Some(line) = say {
+                    self.text = line.to_string();
+                    self.speak(line);
+                }
+                let news = (say.map(String::from).unwrap_or_else(|| self.text.clone()), left);
+                if NOTICE.with_borrow(|n| *n != news) {
+                    NOTICE.set(news);
+                    InvalidateRect(self.curtain, &notice_area(self.curtain), 1);
+                }
+            }
+            Next::Over(perfect) => {
+                journal::note(if perfect { "break done, every step followed" } else { "break done, with reminders" });
                 self.end_rest();
-                self.companion.coins += BREAK_COINS;
+                self.companion.earn(BREAK_COINS);
                 let _ = write_save(&self.companion);
                 self.pet_until = self.now + PET_MS;
-                self.say(mood::BREAK_DONE);
-                return;
-            };
-            rest.ends = self.now + exercise_ms(next.1);
-            let exercise = next.0;
-            self.speak(breaks::instruction(exercise));
-            return;
+                self.say(if perfect { exercise::PERFECT } else { exercise::DONE });
+            }
         }
-        let left = (rest.ends - self.now).div_ceil(1000);
-        self.text = format!("{} {}:{:02}", breaks::instruction(rest.exercises[rest.current].0), left / 60, left % 60);
     }
 
     unsafe fn end_rest(&mut self) {
@@ -1055,12 +1178,13 @@ impl App {
     }
 }
 
-fn exercise_ms(secs: u32) -> u64 {
+/// Makes exercises shorter, to try a whole break in seconds.
+fn test_speed() -> f32 {
     #[cfg(debug_assertions)]
-    if let Some(ms) = std::env::var("TEST_EXERCISE_MS").ok().and_then(|ms| ms.parse().ok()) {
-        return ms;
+    if let Some(speed) = std::env::var("TEST_SPEED").ok().and_then(|s| s.parse().ok()) {
+        return speed;
     }
-    secs as u64 * 1000
+    1.0
 }
 
 /// Puts the picture on screen with real transparency.

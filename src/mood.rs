@@ -18,6 +18,10 @@ const CAUGHT: i32 = 60;
 pub const SESSION: u32 = 25 * 60;
 const IDLE_SECS: u32 = 60;
 
+/// Switch this on to bring back coins: earning them, and the shop in her menu. Nothing else has to change.
+/// The tests always use them, so that the switched-off code keeps working.
+pub const COINS: bool = cfg!(test);
+
 pub struct Reward {
     pub name: &'static str,
     pub price: u32,
@@ -158,13 +162,12 @@ pub const THINK_ABOUT_IT: &str = "Leaving me? Think for 5 minutes. Then ask me a
 pub const NOT_PRIVATE: &str = "Careful: this PC lets screen shares see me!";
 pub const HELLO: &str = "I'm watching you now. Let's get to work.";
 pub const NEW_DANCE: &str = "A new dance, for me? Watch closely.";
-pub const BREAK_DONE: &str = "Open your eyes. Good boy. That's 5 coins for you.";
 pub const BREAK_ESCAPED: &str = "Fine. Urgent things first. I'll be back in 5 minutes.";
 /// Upper limit of luck out of 100, praise, and the bonus coins.
 const SESSION_PRAISE: [(u32, &str, u32); 3] = [
-    (70, "Session done! 10 coins for you. Now rest your eyes a little.", 10),
-    (95, "Beautiful focus! 25 coins. You're becoming a real provider.", 25),
-    (100, "Jackpot! 100 coins! That's my breadwinner!", 100),
+    (70, "Session done. Good boy. Now rest your eyes a little.", 10),
+    (95, "Beautiful focus! You're becoming a real provider.", 25),
+    (100, "Wow. I'm so proud of you. That's my breadwinner!", 100),
 ];
 
 /// Everything that survives a restart.
@@ -192,7 +195,7 @@ impl Companion {
                 self.worked += 1;
                 // One coin per minute, but not while you still owe her an apology.
                 if self.worked % 60 == 0 && self.trust >= 0 {
-                    self.coins += 1;
+                    self.earn(1);
                 }
             }
             self.trust = self.trust.clamp(MIN_TRUST, MAX_TRUST);
@@ -210,6 +213,12 @@ impl Companion {
         }
     }
 
+    pub fn earn(&mut self, coins: u32) {
+        if COINS {
+            self.coins += coins;
+        }
+    }
+
     /// She had to close something. That costs trust, however quickly it was gone.
     pub fn caught(&mut self) {
         self.trust = (self.trust - CAUGHT).max(MIN_TRUST);
@@ -222,7 +231,7 @@ impl Companion {
             return None;
         }
         let &(_, praise, bonus) = SESSION_PRAISE.iter().find(|p| luck % 100 < p.0)?;
-        self.coins += bonus;
+        self.earn(bonus);
         Some(praise)
     }
 
@@ -234,7 +243,7 @@ impl Companion {
     }
 
     pub fn owns(&self, dance: usize) -> bool {
-        dance == 0 || self.owned & (1 << dance) != 0
+        !COINS || dance == 0 || self.owned & (1 << dance) != 0
     }
 
     /// Chooses a dance, buying it first if needed. False if you cannot afford it.
@@ -318,8 +327,11 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
     all.extend(CLOSED.map(|l| (l, Tone::Angry)));
     all.extend(NOT_LEARNING.map(|l| (l, Tone::Annoyed)));
     all.extend(SESSION_PRAISE.map(|p| (p.1, Tone::Happy)));
-    all.extend(GIFTS.iter().map(|g| (g.thanks, Tone::Happy)));
-    all.extend(TREATS.iter().map(|t| (t.thanks, Tone::Proud)));
+    // The shop is not recorded while it is closed.
+    if COINS && !cfg!(test) {
+        all.extend(GIFTS.iter().map(|g| (g.thanks, Tone::Happy)));
+        all.extend(TREATS.iter().map(|t| (t.thanks, Tone::Proud)));
+    }
     all.extend([
         (CANNOT_CLOSE, Tone::Annoyed),
         (RULE_LEARNED, Tone::Calm),
@@ -327,10 +339,9 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
         (THINK_ABOUT_IT, Tone::Disappointed),
         (NOT_PRIVATE, Tone::Calm),
         (NEW_DANCE, Tone::Happy),
-        (BREAK_DONE, Tone::Proud),
         (BREAK_ESCAPED, Tone::Sad),
     ]);
-    all.extend(crate::breaks::INSTRUCTIONS.map(|l| (l, Tone::Calm)));
+    all.extend(crate::exercise::LINES.map(|(l, annoyed)| (l, if annoyed { Tone::Annoyed } else if [crate::exercise::PERFECT, crate::exercise::DONE].contains(&l) { Tone::Proud } else { Tone::Calm })));
     let mut seen = std::collections::HashSet::new();
     all.retain(|l| seen.insert(l.0));
     all
@@ -347,7 +358,7 @@ fn lines(mood: Mood, activity: Activity) -> &'static [&'static str] {
         (Mood::Angry, Activity::Chess) => &["Chess, before six? I don't think so. Close it.", "Your next move is back to work. Go."],
         (Mood::Angry, _) => &["Pathetic. Other men are building their future right now.", "Close that. I won't ask twice.", "Did I say you could open that?", "Eyes on your work. Now.", "Look up at me. Is this the man you want to be?"],
         (Mood::Suspicious, _) => &["Is this video for work? Look at me. Be honest.", "YouTube? It had better be a lecture."],
-        (Mood::Disappointed, _) => &["No coins until you earn my trust back.", "I expect more from you, because you can do more."],
+        (Mood::Disappointed, _) => &["You'll have to earn my trust back.", "I expect more from you, because you can do more."],
         (Mood::Delighted, _) => &["You make me so happy!"],
         (Mood::Proud, _) => &["Good boy. Exactly what I expect of you.", "That's my breadwinner.", "You keep your word. I like that in a man.", "Our family can count on you."],
         (Mood::Happy, _) => &[

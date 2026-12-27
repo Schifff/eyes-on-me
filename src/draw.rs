@@ -99,6 +99,42 @@ pub fn hearts(map: &mut Pixmap, scale: f32, seconds: f32) {
     }
 }
 
+/// Size of the picture of the light.
+pub const LIGHT_SIZE: f32 = 120.0;
+
+/// The light to follow, with a ring that fills up. It is grey and breathes while it waits for you.
+pub fn light(map: &mut Pixmap, scale: f32, done: f32, with_you: bool, seconds: f32) {
+    map.fill(Color::TRANSPARENT);
+    let at = Transform::from_scale(scale, scale).pre_translate(LIGHT_SIZE / 2.0, LIGHT_SIZE / 2.0);
+    let (bright, deep) = if with_you { (0xfff3c4, 0xf5b740) } else { (0xe9e6f2, 0x9a94b0) };
+    let size = if with_you { 1.0 } else { 1.0 + 0.12 * (seconds * 5.0).sin() };
+    let circle = |r: f32| PathBuilder::from_circle(0.0, 0.0, r);
+    let mut glow = Paint { anti_alias: true, ..Paint::default() };
+    let fade = |alpha: f32| { let mut c = color(deep); c.set_alpha(alpha); c };
+    if let Some(shine) = RadialGradient::new(Point::zero(), Point::zero(), 50.0 * size, vec![GradientStop::new(0.0, fade(0.55)), GradientStop::new(1.0, fade(0.0))], SpreadMode::Pad, Transform::identity()) {
+        glow.shader = shine;
+        if let Some(path) = circle(50.0 * size) {
+            map.fill_path(&path, &glow, FillRule::Winding, at, None);
+        }
+    }
+    if let Some(path) = circle(15.0 * size) {
+        fill(map, &path, bright, deep, at);
+    }
+    // The ring starts at the top and goes clockwise.
+    let steps = (done.clamp(0.0, 1.0) * 60.0).round() as i32;
+    if steps > 0 {
+        let mut b = PathBuilder::new();
+        for i in 0..=steps {
+            let angle = i as f32 / 60.0 * std::f32::consts::TAU;
+            let (x, y) = (26.0 * angle.sin(), -26.0 * angle.cos());
+            if i == 0 { b.move_to(x, y) } else { b.line_to(x, y) }
+        }
+        if let Some(path) = b.finish() {
+            stroke(map, &path, bright, 4.0, at);
+        }
+    }
+}
+
 /// `part` of the focus session is done, 0 to 1.
 pub fn progress(map: &mut Pixmap, scale: f32, part: f32) {
     let y = map.height() as f32 / scale - 8.0;
@@ -131,6 +167,16 @@ mod tests {
             for (x, y) in [(left, top), (right - 1, top), (left, bottom - 1), (right - 1, bottom - 1)] {
                 assert_eq!(map.pixel(x, y).unwrap().alpha(), 255, "text must be inside the bubble");
             }
+        }
+    }
+
+    #[test]
+    fn light_fits_its_picture() {
+        let mut map = Pixmap::new(240, 240).unwrap();
+        for (done, with_you, seconds) in [(0.0, true, 0.0), (0.4, false, 0.3), (1.0, true, 9.0), (7.0, false, 1.0)] {
+            light(&mut map, 2.0, done, with_you, seconds);
+            assert_eq!(map.pixel(120, 120).unwrap().alpha(), 255);
+            assert!((0..240).all(|i| map.pixel(i, 0).unwrap().alpha() == 0 && map.pixel(0, i).unwrap().alpha() == 0), "cut off at the edge");
         }
     }
 

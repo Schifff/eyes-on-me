@@ -15,27 +15,11 @@ const MAX_HOLD: u32 = 15 * 60;
 const POSTPONED: u32 = 5 * 60;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Exercise {
-    LookFar,
-    Blink,
-    CloseEyes,
-    StandUp,
-}
-
-/// The exercises of a break and how many seconds each takes.
-pub const SHORT: &[(Exercise, u32)] = &[(Exercise::LookFar, 20), (Exercise::Blink, 15), (Exercise::CloseEyes, 15)];
-pub const LONG: &[(Exercise, u32)] = &[(Exercise::StandUp, 5 * 60)];
-
-/// In the order of `Exercise`.
-pub const INSTRUCTIONS: [&str; 4] = [
-    "Look at something far away, out of the window if you can.",
-    "Blink slowly, together with me.",
-    "Close your eyes and relax, until I tell you to open them.",
-    "Stand up, walk around, drink some water. That's an order.",
-];
-
-pub fn instruction(exercise: Exercise) -> &'static str {
-    INSTRUCTIONS[exercise as usize]
+pub enum Due {
+    /// Exercises for the eyes.
+    Short,
+    /// Standing up.
+    Long,
 }
 
 #[derive(Default)]
@@ -49,7 +33,7 @@ pub struct Breaks {
 impl Breaks {
     /// Call once per second. `hold` means something should not be interrupted, like a game.
     /// Returns the break to start now.
-    pub fn tick(&mut self, idle_secs: u32, hold: bool) -> Option<&'static [(Exercise, u32)]> {
+    pub fn tick(&mut self, idle_secs: u32, hold: bool) -> Option<Due> {
         if idle_secs >= AWAY && !hold {
             self.away(idle_secs);
             return None;
@@ -70,10 +54,10 @@ impl Breaks {
         self.waited = 0;
         if self.short >= 2 {
             self.short = 0;
-            Some(LONG)
+            Some(Due::Long)
         } else {
             self.short += 1;
-            Some(SHORT)
+            Some(Due::Short)
         }
     }
 
@@ -103,7 +87,7 @@ mod tests {
     use super::*;
 
     /// Runs until a break starts and says after how many seconds.
-    fn run(b: &mut Breaks, idle: u32, hold: bool) -> (u32, &'static [(Exercise, u32)]) {
+    fn run(b: &mut Breaks, idle: u32, hold: bool) -> (u32, Due) {
         (1..).find_map(|s| b.tick(idle, hold).map(|kind| (s, kind))).unwrap()
     }
 
@@ -111,7 +95,7 @@ mod tests {
     fn every_third_break_is_long() {
         let mut b = Breaks::default();
         let kinds: Vec<_> = (0..4).map(|_| run(&mut b, 5, false)).collect();
-        assert_eq!(kinds, [(1200, SHORT), (1200, SHORT), (1200, LONG), (1200, SHORT)]);
+        assert_eq!(kinds, [(1200, Due::Short), (1200, Due::Short), (1200, Due::Long), (1200, Due::Short)]);
     }
 
     #[test]
@@ -136,7 +120,7 @@ mod tests {
         assert_eq!(run(&mut b, 5, false).0, 1200);
         run(&mut b, 5, false);
         b.tick(300, false); // long enough to replace the long break
-        assert_eq!(run(&mut b, 5, false).1, SHORT);
+        assert_eq!(run(&mut b, 5, false).1, Due::Short);
         // Reading for a minute without input pauses the clock.
         let mut b = Breaks::default();
         for _ in 0..5000 {

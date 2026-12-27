@@ -23,6 +23,10 @@ pub struct Act {
     pub talking: bool,
     /// Her hand strokes this place: metres to the right of her on the screen, and above the floor.
     pub pet: Option<(f32, f32)>,
+    /// Her finger points at this place, measured in the same way.
+    pub point: Option<(f32, f32)>,
+    /// She looks with her eyes only and keeps her head still, as you should.
+    pub eyes_only: bool,
     /// 0 to 1.
     pub blush: f32,
     /// Where she looks, in radians: to the right of the screen, and down.
@@ -267,6 +271,8 @@ pub struct Body {
     blush: f32,
     /// Where the cheeks are in the model: x and y.
     cheek: (f32, f32),
+    /// The arm that points: 0 is her left.
+    pointing: usize,
 }
 
 impl Body {
@@ -313,6 +319,7 @@ impl Body {
             sink: 0.0,
             blush: 0.0,
             cheek: (0.0, 0.0),
+            pointing: 0,
             model,
         };
         body.place_bones(false, 0.0);
@@ -344,7 +351,12 @@ impl Body {
         self.hop += (bounce - self.hop) * ease(18.0);
 
         let mut goal = vec![Quat::IDENTITY; self.turns.len()];
-        let goals = pose(act, self.step, self.walking);
+        let mut goals = pose(act, self.step, self.walking);
+        if let Some((x, _)) = act.point {
+            // Change arms only when the place is clearly on the other side.
+            self.pointing = if x > 0.15 { 0 } else if x < -0.15 { 1 } else { self.pointing };
+            arm(&mut goals, self.pointing, Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY, Hand::Point);
+        }
         for (bone, q) in &goals {
             if let Some(&node) = self.model.bones.get(*bone) {
                 goal[node] = *q;
@@ -353,13 +365,17 @@ impl Body {
         // The neck and head share the look, and the eyes go a little further.
         let (side, down) = act.look;
         let side = side - self.facing * 0.55;
-        for (bone, part) in [("neck", 0.35), ("head", 0.5), ("leftEye", 0.12), ("rightEye", 0.12)] {
+        let parts = if act.eyes_only { [0.05, 0.08, 0.4, 0.4] } else { [0.35, 0.5, 0.12, 0.12] };
+        for (bone, part) in ["neck", "head", "leftEye", "rightEye"].into_iter().zip(parts) {
             if let Some(&node) = self.model.bones.get(bone) {
                 goal[node] *= Quat::from_euler(EulerRot::YXZ, side * part, -down * part, 0.0);
             }
         }
         if let Some(place) = act.pet.filter(|_| self.walking < 0.4) {
-            self.reach(&mut goal, place, act.time);
+            self.reach(&mut goal, 0, place, Some(act.time));
+        }
+        if let Some(place) = act.point.filter(|_| self.walking < 0.4) {
+            self.reach(&mut goal, self.pointing, place, None);
         }
         self.blush += (act.blush - self.blush) * ease(2.0);
         for (now, goal) in self.turns.iter_mut().zip(goal) {
@@ -381,29 +397,39 @@ impl Body {
         self.move_face(act, dt);
     }
 
-    /// Bends her left arm so that the hand strokes a place.
-    fn reach(&self, goal: &mut [Quat], (x, y): (f32, f32), time: f32) {
+    /// Bends an arm so that the hand points at a place, or strokes it if there is a time.
+    fn reach(&self, goal: &mut [Quat], side: usize, (x, y): (f32, f32), stroking: Option<f32>) {
         let bone = |name: &str| self.model.bones.get(name).copied();
-        let (Some(upper), Some(lower), Some(hand)) = (bone("leftUpperArm"), bone("leftLowerArm"), bone("leftHand")) else { return };
+        let (Some(upper), Some(lower), Some(hand)) = (bone(ARMS[side][1]), bone(ARMS[side][2]), bone(ARMS[side][3])) else { return };
         let Some(shoulder) = self.model.nodes[upper].parent else { return };
         let (long, short) = (self.model.nodes[lower].position.length(), self.model.nodes[hand].position.length());
         let start = self.world[upper].w_axis.truncate();
         // Slow strokes from side to side, over the top
-        let stroke = (time * 4.2).sin();
-        let mut way = Vec3::new(self.place - x + 0.1 + stroke * 0.05, y + 0.05 + (1.0 - stroke * stroke) * 0.025, -0.3) - start;
+        let stroke = stroking.map_or(0.0, |time| (time * 4.2).sin());
+        let target = match stroking {
+            Some(_) => Vec3::new(self.place - x + 0.1 + stroke * 0.05, y + 0.05 + (1.0 - stroke * stroke) * 0.025, -0.3),
+            // Far places are pointed at from here, so that the hand stays inside her window.
+            None => {
+                const CHEST: f32 = 1.25;
+                let fits = (0.33 / x.abs()).min(if y > CHEST { 0.38 / (y - CHEST) } else { 0.6 / (CHEST - y) }).min(1.0);
+                Vec3::new(self.place - x * fits, CHEST + (y - CHEST) * fits, -0.3)
+            }
+        };
+        let mut way = target - start;
         way = way.clamp_length(0.12, (long + short) * 0.97);
         let distance = way.length();
         let ahead = way / distance;
         let along = ((long * long + distance * distance - short * short) / (2.0 * long * distance)).clamp(-1.0, 1.0);
         // The elbow hangs down and out.
-        let out = Vec3::new(-0.5, -1.0, 0.1);
-        let aside = (out - ahead * out.dot(ahead)).try_normalize().unwrap_or(Vec3::NEG_X);
+        let rest = if side == 0 { Vec3::NEG_X } else { Vec3::X }; // how the arm lies in the model
+        let out = Vec3::new(rest.x * 0.5, -1.0, 0.1);
+        let aside = (out - ahead * out.dot(ahead)).try_normalize().unwrap_or(rest);
         let elbow = (ahead * along + aside * (1.0 - along * along).sqrt()) * long;
-        let aim = |to: Vec3| Quat::from_rotation_arc(Vec3::NEG_X, to.normalize_or(Vec3::NEG_X));
+        let aim = |to: Vec3| Quat::from_rotation_arc(rest, to.normalize_or(rest));
         let (first, second) = (aim(elbow), aim(way - elbow));
         goal[upper] = self.world[shoulder].to_scale_rotation_translation().1.inverse() * first;
         goal[lower] = first.inverse() * second;
-        goal[hand] = turn(0.0, 0.0, 12.0 - stroke * 10.0);
+        goal[hand] = if stroking.is_some() { turn(0.0, 0.0, 12.0 - stroke * 10.0) } else { Quat::IDENTITY };
     }
 
     /// For the renderer: where the cheeks are, and how red.
@@ -531,7 +557,7 @@ mod tests {
     use crate::gpu::Gpu;
     use tiny_skia::*;
 
-    const ACT: Act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Lips { open: 0.0, wide: 0.0 }, talking: false, pet: None, blush: 0.0, look: (0.0, 0.15), speed: 0.0, time: 0.0 };
+    const ACT: Act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Lips { open: 0.0, wide: 0.0 }, talking: false, pet: None, point: None, eyes_only: false, blush: 0.0, look: (0.0, 0.15), speed: 0.0, time: 0.0 };
 
     fn her() -> Body {
         Body::new(crate::vrm::load(include_bytes!("../model/companion.vrm")).unwrap()).unwrap()
@@ -571,6 +597,8 @@ mod tests {
         let say = |open, wide| Act { talking: true, lips: Lips { open, wide }, mood: Mood::Proud, ..ACT };
         sheet("talk", vec![(say(0.0, 0.3), 1.5), (say(1.0, 0.0), 1.5), (say(1.0, 0.4), 1.5), (say(1.0, 1.0), 1.5), (Act { mood: Mood::Delighted, blush: 1.0, ..ACT }, 2.0)]);
         sheet("pet", [(0.35, 1.5), (0.4, 1.1), (0.35, 0.6), (0.1, 1.2), (0.9, 0.2)].into_iter().map(|p| (Act { mood: Mood::Proud, pet: Some(p), blush: 1.0, look: (0.3, 0.2), ..ACT }, 2.0)).collect());
+        let exercise = |point, look, eyes_closed| Act { point: Some(point), eyes_only: true, look, eyes_closed, ..ACT };
+        sheet("exercise", vec![(exercise((1.2, 1.0), (0.6, 0.1), 0.0), 2.0), (exercise((-1.2, 1.0), (-0.6, 0.1), 0.0), 2.0), (exercise((-0.3, 1.9), (-0.2, -0.4), 0.0), 2.0), (exercise((0.03, 1.42), (0.0, 0.1), 0.0), 2.0), (Act { point: Some((0.8, 1.7)), look: (0.5, -0.15), ..ACT }, 2.0)]);
         sheet("dances", (0..DANCES.len()).map(|d| (Act { mood: Mood::Delighted, dance: Some(d), ..ACT }, 1.45)).collect());
     }
 
@@ -597,6 +625,18 @@ mod tests {
             let hand = body.world[body.model.bones["leftHand"]].w_axis;
             let off = ((body.place - hand.x - x).powi(2) + (hand.y - y).powi(2)).sqrt();
             assert!(off < 0.2, "hand is {off} m from ({x}, {y})");
+        }
+        for (x, y, arm) in [(0.3, 1.3, "leftHand"), (-0.3, 1.3, "rightHand"), (-0.1, 1.4, "rightHand"), (0.3, 1.5, "leftHand")] {
+            run(&mut body, Act { point: Some((x, y)), ..ACT }, 2.0);
+            let hand = body.world[body.model.bones[arm]].w_axis;
+            let off = ((body.place - hand.x - x).powi(2) + (hand.y - y).powi(2)).sqrt();
+            assert!(off < 0.16, "{arm} is {off} m from ({x}, {y})");
+        }
+        // Wherever she points, her hand must be visible: the window ends 0.44 m beside her, and at 1.8 m.
+        for (x, y) in [(3.0, 1.2), (-3.0, 1.2), (0.0, 5.0), (2.0, 4.0), (-2.0, -1.0), (0.0, 1.25)] {
+            run(&mut body, Act { point: Some((x, y)), ..ACT }, 2.0);
+            let hand = body.world[body.model.bones[ARMS[body.pointing][3]]].w_axis;
+            assert!((hand.x - body.place).abs() < 0.37 && hand.y < 1.69, "pointing at ({x}, {y}) puts the hand at ({}, {})", body.place - hand.x, hand.y);
         }
         // Far away she only stretches towards it.
         run(&mut body, Act { pet: Some((5.0, -3.0)), ..ACT }, 1.0);
