@@ -643,6 +643,39 @@ mod tests {
         assert!(body.is_healthy());
     }
 
+    /// Run with: cargo test --release body_speed -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn body_speed() {
+        let mut body = her();
+        let mut gpu = Gpu::new(&body.model, include_bytes!("../model/companion.vrm")).unwrap();
+        let (w, h) = (744, 857);
+        let mut map = Pixmap::new(w, h).unwrap();
+        for (name, act) in [("calm", ACT), ("talking", Act { talking: true, lips: Lips { open: 0.7, wide: 0.4 }, ..ACT }), ("blinking", Act { eyes_closed: 1.0, ..ACT })] {
+            let (mut update, mut face, mut draw) = (0.0, 0.0, 0.0);
+            let frames = 200;
+            for i in 0..frames {
+                let mut act = Act { time: i as f32 * 0.03, ..act };
+                act.lips.open *= (i as f32).sin().abs(); // keeps the face moving
+                act.eyes_closed *= (i % 2) as f32;
+                let t = std::time::Instant::now();
+                body.update(&act, 0.03);
+                update += t.elapsed().as_secs_f64();
+                let t = std::time::Instant::now();
+                for (mesh, points) in body.new_faces() {
+                    gpu.reshape(mesh, points);
+                }
+                face += t.elapsed().as_secs_f64();
+                let t = std::time::Instant::now();
+                let camera = crate::draw::camera(w as f32, 1525.0, body.place);
+                gpu.draw(&body.model, camera, crate::draw::LIGHT, body.cheek(), &body.bones, &mut map, 1525.0).unwrap();
+                draw += t.elapsed().as_secs_f64();
+            }
+            let ms = |s: f64| s * 1000.0 / frames as f64;
+            println!("{name}: skeleton and face {:.2} ms, sending the face {:.2} ms, drawing {:.2} ms", ms(update), ms(face), ms(draw));
+        }
+    }
+
     #[test]
     fn feet_do_not_slide() {
         // While a foot is on the ground it must stay in place, although she moves.

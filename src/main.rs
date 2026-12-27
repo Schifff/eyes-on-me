@@ -47,6 +47,8 @@ use windows_sys::{
 
 /// How often she moves. Everything that takes time uses the clock, because timers run late.
 const TICK_MS: u32 = 30;
+/// Time between two pictures while nothing happens.
+const CALM_FRAME_MS: u64 = 85;
 const BUBBLE_MS: u64 = 6_000;
 /// Her size compared to normal text size, unless the screen is too small for her full height.
 const SIZE: f32 = 1.35;
@@ -188,6 +190,8 @@ struct App {
     speed: f32,
     look: (f32, f32),
     last_tick: u64,
+    mouse: (i32, i32),
+    lively_until: u64,
     companion: Companion,
     mood: Mood,
     /// Milliseconds since Windows started, read once per tick.
@@ -311,6 +315,8 @@ fn run() {
             speed: 0.0,
             look: (0.0, 0.0),
             last_tick: now,
+            mouse: (0, 0),
+            lively_until: 0,
             mood: Mood::Happy,
             now,
             next_watch: now + 1000,
@@ -820,6 +826,15 @@ impl App {
             None if petting => Mood::Proud,
             None => self.mood,
         };
+        // Standing quietly in her corner she needs few pictures. That saves the battery.
+        if (mouse.x, mouse.y) != self.mouse {
+            self.mouse = (mouse.x, mouse.y);
+            self.lively_until = self.now + 1_500;
+        }
+        let acts = exercise.is_some() || joyful || petting || mood == Mood::Angry || self.speech.is_some() || self.rise > 0.0 || self.walked > 0.0;
+        if !acts && self.now >= self.lively_until && self.now - self.last_tick < CALM_FRAME_MS {
+            return;
+        }
         let area = work_area();
         self.scale = fitting_scale(&area); // the screen may have changed
 
