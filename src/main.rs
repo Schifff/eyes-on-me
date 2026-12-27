@@ -220,7 +220,9 @@ thread_local! {
 fn main() {
     // The reason of a crash goes into the diary, because there is no window to show it.
     std::panic::set_hook(Box::new(|info| journal::note(&format!("crashed: {info}"))));
-    if cfg!(debug_assertions) || std::env::args().any(|a| a == keeper::HER) {
+    let asked = |word: &str| std::env::args().any(|a| a == word);
+    // A test build has a keeper only when it is asked for.
+    if asked(keeper::HER) || cfg!(debug_assertions) && !asked("--keep") {
         run();
         return;
     }
@@ -230,7 +232,9 @@ fn main() {
             return;
         }
     }
-    keeper::set_up_start();
+    if !cfg!(debug_assertions) {
+        keeper::set_up_start();
+    }
     keeper::keep();
 }
 
@@ -394,8 +398,7 @@ unsafe extern "system" fn on_curtain_message(hwnd: HWND, msg: u32, wp: WPARAM, l
                     let font = CreateFontW(-size, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, CLEARTYPE_QUALITY as _, 0, w!("Segoe UI"));
                     let old = SelectObject(dc, font);
                     SetTextColor(dc, color);
-                    let wide: Vec<u16> = text.encode_utf16().collect();
-                    area.top += DrawTextW(dc, wide.as_ptr(), wide.len() as i32, &mut area, DT_LEFT | DT_WORDBREAK) + size / 2;
+                    area.top += write(dc, text, &mut area, DT_LEFT | DT_WORDBREAK) + size / 2;
                     SelectObject(dc, old);
                     DeleteObject(font);
                 }
@@ -405,6 +408,16 @@ unsafe extern "system" fn on_curtain_message(hwnd: HWND, msg: u32, wp: WPARAM, l
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+/// Writes a text and returns its height. An empty one must never reach Windows: its address points nowhere,
+/// and Windows reads it anyway.
+unsafe fn write(dc: HDC, text: &str, area: &mut RECT, how: u32) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    DrawTextW(dc, wide.as_ptr(), wide.len() as i32, area, how)
 }
 
 /// Where the notice is on the dark screen: on the left, beside her.
@@ -817,7 +830,8 @@ impl App {
         let width = (draw::WIDTH * self.scale) as i32;
         let room = ((area.right - area.left - width) as f32).max(0.0);
         let goal = match mood {
-            _ if exercise.is_some() => room / 2.0,
+            // Beside the middle, where the light begins
+            _ if exercise.is_some() => room * 0.2,
             Mood::Angry => ((area.right - width / 2 - mouse.x) as f32).clamp(0.0, room),
             Mood::Delighted => room * 0.4,
             // Beside your mouse, so that it is under her hand
@@ -1217,6 +1231,7 @@ impl App {
             Due::Long => exercise::LONG,
         };
         journal::note(if due == Due::Short { "break: eye exercises" } else { "break: stand up" });
+        NOTICE.set((String::new(), String::new())); // nothing left over from the last break
         self.rest = Some(Rest { session: Session::new(steps), moment: None, started: self.now, last: self.now, escape_since: None, tapping: true, next_keyboard: self.now + 500, before: GetForegroundWindow() });
         let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
         let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
@@ -1434,12 +1449,11 @@ unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, text: Opti
         let old_font = SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT as _);
         SetTextColor(dc, 0x004d2a3a);
-        let wide: Vec<u16> = text.encode_utf16().collect();
         let mut area = RECT { left, top, right, bottom };
-        let height = DrawTextW(dc, wide.as_ptr(), wide.len() as i32, &mut area, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+        let height = write(dc, text, &mut area, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
         let top_pad = ((bottom - top - height) / 2).max(0);
         let mut area = RECT { left, top: top + top_pad, right, bottom };
-        DrawTextW(dc, wide.as_ptr(), wide.len() as i32, &mut area, DT_CENTER | DT_WORDBREAK);
+        write(dc, text, &mut area, DT_CENTER | DT_WORDBREAK);
         GdiFlush();
         SelectObject(dc, old_font);
         DeleteObject(font);
@@ -1459,4 +1473,20 @@ unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, text: Opti
     SelectObject(dc, old_bitmap);
     DeleteObject(bitmap);
     DeleteDC(dc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_any_text() {
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let mut area = RECT { left: 0, top: 0, right: 200, bottom: 200 };
+            assert_eq!(write(dc, "", &mut area, DT_LEFT | DT_WORDBREAK), 0);
+            assert!(write(dc, "Світло — 0:12", &mut area, DT_LEFT | DT_WORDBREAK) > 0);
+            DeleteDC(dc);
+        }
+    }
 }

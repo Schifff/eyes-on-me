@@ -30,6 +30,8 @@ pub const SURE: f32 = 0.9;
 
 /// This likely to be about studying or technology makes it work.
 const WORK: f32 = 0.6;
+/// Tools for making games carry the same signs as games. Only a clear description saves them.
+const SURE_TOOL: f32 = 0.7;
 
 /// Folders in which game shops install their games.
 const GAME_FOLDERS: [&str; 8] = ["\\steamapps\\common\\", "\\epic games\\", "\\gog galaxy\\games\\", "\\gog games\\", "\\riot games\\", "\\xboxgames\\", "\\ea games\\", "\\ubisoft game launcher\\games\\"];
@@ -66,19 +68,23 @@ fn examine(path: &str, listed: bool, beside: &[String], words: &str, lessons: &L
         return Verdict::Fine;
     }
     let guess = lessons.read(words);
-    if listed && guess.learn < 0.6 {
+    // A short name says nothing, whatever the model makes of it.
+    let letters = words.chars().filter(|c| c.is_alphabetic()).count();
+    let says_enough = letters >= 10 && words.split_whitespace().count() >= 2;
+    let surely_a_tool = says_enough && guess.learn >= SURE_TOOL;
+    if listed && !surely_a_tool {
         return Verdict::Fun(Clue::WindowsSaysGame);
     }
     // Tools for making games carry the same files, but describe themselves as tools.
     let in_shop = GAME_FOLDERS.iter().any(|f| path.contains(f));
     let engine = beside.iter().any(|f| GAME_FILES.iter().any(|g| f.starts_with(g)));
-    if (in_shop || engine) && guess.learn < 0.6 {
+    if (in_shop || engine) && !surely_a_tool {
         return Verdict::Fun(Clue::GameFiles);
     }
-    if words.chars().filter(|c| c.is_alphabetic()).count() >= 4 && guess.fun >= SURE {
+    if letters >= 4 && guess.fun >= SURE {
         return Verdict::Fun(Clue::Words);
     }
-    if guess.learn >= WORK { Verdict::Work } else { Verdict::Fine }
+    if says_enough && guess.learn >= WORK { Verdict::Work } else { Verdict::Fine }
 }
 
 fn files_beside(path: &str) -> Vec<String> {
@@ -172,6 +178,25 @@ mod tests {
         assert_eq!(see("d:\\stuff\\qwx.exe", false, &["qt6core.dll"], nothing), Verdict::Fine);
         assert_eq!(see("c:\\windows\\explorer.exe", true, &["steam_api.dll"], "steam games"), Verdict::Fine);
         assert_eq!(see("", false, &[], ""), Verdict::Fine);
+    }
+
+    #[test]
+    fn a_name_alone_does_not_excuse_a_game() {
+        // Short and meaningless names, like those of many games
+        let mut dice = 7u32;
+        let mut letter = || {
+            dice = dice.wrapping_mul(1664525).wrapping_add(1013904223);
+            (b'a' + (dice >> 24) as u8 % 26) as char
+        };
+        for i in 0..600 {
+            let name: String = (0..2 + i % 9).map(|_| letter()).collect();
+            let path = format!("d:\\steam\\steamapps\\common\\{name}\\{name}.exe");
+            assert_eq!(see(&path, false, &[], &name), Verdict::Fun(Clue::GameFiles), "{name}");
+            assert_ne!(see(&format!("d:\\{name}.exe"), false, &[], &name), Verdict::Work, "{name}");
+        }
+        // But a real tool from the same shop is fine.
+        let tool = "blender Blender 3D modelling software for artists and developers Blender Foundation";
+        assert!(!matches!(see("d:\\steam\\steamapps\\common\\blender\\blender.exe", false, &[], tool), Verdict::Fun(_)), "{:?}", Lessons::default().read(tool));
     }
 
     #[test]
