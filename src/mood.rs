@@ -93,6 +93,12 @@ pub fn page_title(title: &str) -> String {
     page_names(title).swap_remove(0)
 }
 
+/// What may be written into the diary. Pages in private windows stay private.
+pub fn title_for_diary(title: &str) -> &str {
+    let private = title.rfind("Mozilla Firefox").is_some_and(|at| title[at..].len() > "Mozilla Firefox".len()) || title.contains("InPrivate");
+    if private { "(a private window)" } else { title }
+}
+
 /// The page in a browser title. The first name is complete, the others leave out what browsers add after it:
 /// the name of a profile or web app, and in Edge the number of other tabs.
 fn page_names(title: &str) -> Vec<String> {
@@ -437,6 +443,10 @@ mod tests {
         }
         assert_eq!(page_title("(3) Netflix — Originalprofil — Mozilla Firefox"), "Netflix — Originalprofil");
         assert_eq!(page_title(""), "");
+        assert_eq!(title_for_diary("X — Mozilla Firefox Privater Modus"), "(a private window)");
+        assert_eq!(title_for_diary("X — Mozilla Firefox Private Browsing"), "(a private window)");
+        assert_eq!(title_for_diary("X — Originalprofil — Mozilla Firefox"), "X — Originalprofil — Mozilla Firefox");
+        assert_eq!(classify("firefox.exe", "Instagram — Mozilla Firefox Privater Modus"), Activity::Social);
     }
 
     #[test]

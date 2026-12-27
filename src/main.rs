@@ -11,6 +11,7 @@ mod exercise;
 mod gpu;
 mod journal;
 mod keeper;
+mod media;
 mod mood;
 mod night;
 mod rules;
@@ -72,6 +73,9 @@ const CALL_CHECK_MS: u64 = 2_000;
 
 /// Looking up a page takes up to about ten seconds on a bad line.
 const ASK_AGAIN_MS: u64 = 15_000;
+const RETRY_MS: u64 = 60_000;
+/// Seconds without touching anything during a video, after which she no longer believes that you are watching.
+const LONGEST_VIDEO: u32 = 45 * 60;
 /// How often she looks for something banned in front.
 const GUARD_MS: u64 = 200;
 /// Pause after closing something, so that a slow browser is not told twice and loses another tab.
@@ -150,6 +154,8 @@ struct App {
     curtain: HWND,
     breaks: Breaks,
     rest: Option<Rest>,
+    /// A video is playing in front of you.
+    watching_video: bool,
     /// Shows the light to follow during a break.
     light: HWND,
     /// Short breaks so far, so that they take turns.
@@ -157,7 +163,7 @@ struct App {
     next_guard: u64,
     scout: Scout,
     /// What she found out about pages, by title.
-    pages: HashMap<String, Rc<Page>>,
+    pages: HashMap<String, (Rc<Page>, u64)>,
     /// The page she is finding out about, and since when.
     asked: (String, u64),
     offences: Offences,
@@ -285,6 +291,7 @@ fn run() {
             curtain,
             breaks,
             rest: None,
+            watching_video: false,
             light,
             breaks_taken: 0,
             next_guard: 0,
@@ -771,7 +778,7 @@ impl App {
             if self.pages.len() > 500 {
                 self.pages.clear();
             }
-            self.pages.insert(answer.title, Rc::new(answer.page));
+            self.pages.insert(answer.title, (Rc::new(answer.page), self.now));
         }
         let visible = !self.is_hidden();
         if visible != self.visible {
@@ -1049,7 +1056,12 @@ impl App {
         #[cfg(debug_assertions)]
         let activity = std::env::var("TEST_APP").map_or(activity, |exe| mood::classify(&exe, ""));
         let now = local_time();
-        let idle = idle_secs();
+        let mut idle = idle_secs();
+        // Whoever watches a lecture touches nothing for a long time, but is there.
+        self.watching_video = mood::video_title(&front.title).is_some() && activity != Activity::Fun && idle < LONGEST_VIDEO && voice::is_anything_playing();
+        if self.watching_video {
+            idle = 0;
+        }
         let working_hour = mood::is_working_hour(now.wHour);
         let working = activity == Activity::Work && idle < 60;
         if working && !front.is("explorer.exe") {
@@ -1103,11 +1115,13 @@ impl App {
         let title = mood::page_title(&front.title);
         // An answer can get lost when you change pages at that moment, so ask again after a while.
         let waiting = self.asked.0 == title && self.now - self.asked.1 < ASK_AGAIN_MS;
-        if !self.pages.contains_key(&title) && !waiting && mood::is_working_hour(unsafe { local_time() }.wHour) {
+        // Without an answer from the internet, only the title was judged. Try again a little later.
+        let known = self.pages.get(&title).is_some_and(|(page, when)| !matches!(**page, Page::Unknown) || self.now - when < RETRY_MS);
+        if !known && !waiting && mood::is_working_hour(unsafe { local_time() }.wHour) {
             self.asked = (title.clone(), self.now);
             self.scout.ask(Question { window: front.window as isize, title: title.clone(), doubtful });
         }
-        self.pages.get(&title).cloned()
+        self.pages.get(&title).map(|p| p.0.clone())
     }
 
     /// What you are doing. Things that are on no list are looked at more closely.
@@ -1220,7 +1234,7 @@ impl App {
         self.anger_until = self.now + ANGER_MS;
         (self.joy_until, self.pet_until) = (0, 0);
         self.companion.caught();
-        journal::note(&format!("{} {activity:?}: {} | {}", if closed { "closed" } else { "could not close" }, front.exe(), front.title));
+        journal::note(&format!("{} {activity:?}: {} | {}", if closed { "closed" } else { "could not close" }, front.exe(), mood::title_for_diary(&front.title)));
         if self.visible && self.coach.strike(self.now / 1000) {
             journal::note("a sprint begins");
             self.say(sprint::START);
@@ -1248,6 +1262,9 @@ impl App {
             Due::Long => exercise::LONG,
         };
         journal::note(if due == Due::Short { "break: eye exercises" } else { "break: stand up" });
+        if self.watching_video {
+            media::stop();
+        }
         NOTICE.set((String::new(), String::new())); // nothing left over from the last break
         self.rest = Some(Rest { session: Session::new(steps), moment: None, started: self.now, last: self.now, escape_since: None, tapping: true, next_keyboard: self.now + 500, before: GetForegroundWindow() });
         let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
@@ -1331,7 +1348,12 @@ impl App {
             if IsWindow(rest.before) != 0 {
                 SetForegroundWindow(rest.before);
             }
+            ShowWindow(self.light, SW_HIDE);
             ShowWindow(self.curtain, SW_HIDE);
+            // Not into a call that has just begun
+            if !self.in_call {
+                media::go_on();
+            }
         }
     }
 

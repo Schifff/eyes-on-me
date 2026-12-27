@@ -2,10 +2,10 @@
 
 use crate::voice_clips::CLIPS;
 use std::ptr::null_mut;
-use windows::Win32::{
-    Media::Audio::{eConsole, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator},
+use windows::{core::Interface, Win32::{
+    Media::Audio::{eConsole, eRender, Endpoints::{IAudioEndpointVolume, IAudioMeterInformation}, IMMDeviceEnumerator, MMDeviceEnumerator},
     System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED},
-};
+}};
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 
 /// Length of one step of the mouth movement.
@@ -71,7 +71,7 @@ pub fn silence() {
     unsafe { PlaySoundW(std::ptr::null(), null_mut(), 0) };
 }
 
-fn speakers() -> windows::core::Result<IAudioEndpointVolume> {
+fn speakers<T: Interface>() -> windows::core::Result<T> {
     unsafe {
         // Harmless when it was already done on this thread.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -83,10 +83,16 @@ fn speakers() -> windows::core::Result<IAudioEndpointVolume> {
 /// Whether the sound of Windows is muted or at zero. If Windows does not answer, it is not.
 pub fn is_silent() -> bool {
     let level = || unsafe {
-        let speakers = speakers()?;
+        let speakers: IAudioEndpointVolume = speakers()?;
         windows::core::Result::Ok((speakers.GetMute()?.as_bool(), speakers.GetMasterVolumeLevelScalar()?))
     };
     level().is_ok_and(|(muted, volume)| counts_as_silent(muted, volume))
+}
+
+/// Whether anything is playing at the moment, for example a video.
+pub fn is_anything_playing() -> bool {
+    let level = || unsafe { speakers::<IAudioMeterInformation>()?.GetPeakValue() };
+    level().is_ok_and(|peak| peak > 0.0005)
 }
 
 fn counts_as_silent(muted: bool, volume: f32) -> bool {
