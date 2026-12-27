@@ -1,0 +1,1056 @@
+#![windows_subsystem = "windows"]
+
+mod apps;
+mod body;
+mod brain;
+mod breaks;
+mod draw;
+mod gpu;
+mod mood;
+mod rules;
+mod video;
+mod voice;
+#[rustfmt::skip]
+mod voice_clips;
+mod vrm;
+
+use apps::{Apps, Clue, Verdict};
+use body::{Act, Body, DANCES};
+use breaks::{Breaks, Exercise};
+use gpu::Gpu;
+use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
+use rules::Rules;
+use video::{Question, Scout};
+use voice::Speech;
+use std::{cell::RefCell, collections::HashMap, fs, io, path::PathBuf, mem::{size_of, zeroed}, ptr::{null, null_mut}};
+use tiny_skia::Pixmap;
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64}, Threading::*},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+};
+
+/// How often she moves. Everything that takes time uses the clock, because timers run late.
+const TICK_MS: u32 = 30;
+const BUBBLE_MS: u64 = 6_000;
+/// Her size compared to normal text size, unless the screen is too small for her full height.
+const SIZE: f32 = 1.35;
+const JOY_MS: u64 = 10_000;
+/// How long she waits before trying the graphics card again, after it failed.
+/// How long she pets your mouse, with the walk there.
+const PET_MS: u64 = 9_000;
+/// How far beside her the hand strokes, in metres.
+const PET_REACH: f32 = 0.36;
+const GPU_RETRY_MS: u64 = 3_000;
+/// Walking speed in metres per second.
+const WALK: f32 = 1.1;
+const ANGRY_WALK: f32 = 1.6;
+static HER: &[u8] = include_bytes!("../model/companion.vrm");
+/// Pause between scoldings while a banned page stays open.
+const NAG_MS: u64 = 12_000;
+const HIDE_MS: u64 = 60 * 60 * 1000;
+const CALL_CHECK_MS: u64 = 2_000;
+
+/// How often she looks for something banned in front.
+const GUARD_MS: u64 = 200;
+/// Pause after closing something, so that a slow browser is not told twice and loses another tab.
+const CLOSE_PAUSE_MS: u64 = 1_500;
+/// How long she stays angry after she had to close something.
+const ANGER_MS: u64 = 6_000;
+/// Hold Esc this long to end a break early.
+const ESCAPE_MS: u64 = 10_000;
+const BREAK_COINS: u32 = 5;
+/// How dark the screen gets during a break, out of 255.
+const DARKNESS: u64 = 235;
+
+const TRAY_MESSAGE: u32 = WM_APP + 1;
+const MENU_QUIT: usize = 1;
+const MENU_HIDE: usize = 2;
+const MENU_SHOW: usize = 3;
+const MENU_FOR_WORK: usize = 4;
+const MENU_DISTRACTS: usize = 5;
+const MENU_DANCE: usize = 100;
+const MENU_GIFT: usize = 200;
+const MENU_TREAT: usize = 300;
+
+/// What you have in front of you.
+struct Front {
+    window: HWND,
+    path: String,
+    title: String,
+}
+
+impl Front {
+    /// File name of the program.
+    fn exe(&self) -> &str {
+        self.path.rsplit('\\').next().unwrap_or_default()
+    }
+
+    fn is(&self, exe: &str) -> bool {
+        self.exe().eq_ignore_ascii_case(exe)
+    }
+}
+
+/// A break that is happening now.
+struct Rest {
+    exercises: &'static [(Exercise, u32)],
+    current: usize,
+    started: u64,
+    ends: u64,
+    escape_since: Option<u64>,
+    /// The window you were using, to give it back afterwards.
+    before: HWND,
+}
+
+struct App {
+    /// Covers the screen during a break.
+    curtain: HWND,
+    breaks: Breaks,
+    rest: Option<Rest>,
+    next_guard: u64,
+    scout: Scout,
+    /// Verdicts on videos by title. None for pages that turned out not to be videos.
+    videos: HashMap<String, Option<video::Verdict>>,
+    asked: String,
+    apps: Apps,
+    rules: Rules,
+    /// The last thing she had to guess about, as a rule and as a name, so that you can correct her.
+    guessed: Option<(String, String)>,
+    anger_until: u64,
+    scale: f32,
+    map: Pixmap,
+    body: Body,
+    gpu: Option<Gpu>,
+    next_gpu: u64,
+    speech: Option<Speech>,
+    /// Windows sound is at zero. Only then her words are written in a bubble.
+    silent: bool,
+    /// 0 when you see her to the waist, 1 at her full height.
+    rise: f32,
+    /// How far she has walked from the right corner, in pixels.
+    walked: f32,
+    /// Pixels per second, to the left.
+    speed: f32,
+    look: (f32, f32),
+    last_tick: u64,
+    companion: Companion,
+    mood: Mood,
+    /// Milliseconds since Windows started, read once per tick.
+    now: u64,
+    next_watch: u64,
+    next_call_check: u64,
+    quiet_at: u64,
+    said_count: usize,
+    /// The mood she last spoke about.
+    spoken_mood: Mood,
+    text: String,
+    taskbar_created: u32,
+    joy_until: u64,
+    pet_until: u64,
+    /// Since when your mouse has been resting on her face.
+    touched: Option<u64>,
+    hidden_until: u64,
+    in_call: bool,
+    /// You asked to see her during this call anyway.
+    show_in_call: bool,
+    visible: bool,
+}
+
+thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
+
+fn main() {
+    unsafe {
+        // A test build may run beside the real one.
+        CreateMutexW(null(), 0, if cfg!(debug_assertions) { w!("Local\\focus-companion-test") } else { w!("Local\\focus-companion") });
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = GetModuleHandleW(null());
+        let class = WNDCLASSW { lpfnWndProc: Some(on_message), hInstance: instance, lpszClassName: w!("FocusCompanion"), ..zeroed() };
+        RegisterClassW(&class);
+        let curtain_class = WNDCLASSW { lpfnWndProc: Some(on_curtain_message), lpszClassName: w!("FocusCompanionCurtain"), hbrBackground: CreateSolidBrush(0x00301c22), ..class };
+        RegisterClassW(&curtain_class);
+        let curtain = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, curtain_class.lpszClassName, w!("Eye break"), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), instance, null());
+        assert!(!curtain.is_null(), "could not create the break window");
+        // The curtain owns her window, so she always stands in front of it. Clicks pass through her, and she never takes the keyboard focus.
+        let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let hwnd = CreateWindowExW(style, class.lpszClassName, w!("Focus Companion"), WS_POPUP, 0, 0, 0, 0, curtain, null_mut(), instance, null());
+        assert!(!hwnd.is_null(), "could not create the window");
+
+        let scale = fitting_scale(&work_area());
+        let companion = load();
+        let body = vrm::load(HER).and_then(Body::new).expect("the model is built in and tested");
+        // You see her, but screen shares, recordings and screenshots do not. Debug builds stay
+        // capturable, so the drawing can be checked with a screenshot.
+        let private = cfg!(debug_assertions) || [hwnd, curtain].iter().all(|&w| SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE) != 0);
+        let now = GetTickCount64();
+        #[cfg(debug_assertions)]
+        let breaks = std::env::var("TEST_BREAK").ok().and_then(|n| n.parse().ok()).map_or_else(Breaks::default, Breaks::due);
+        #[cfg(not(debug_assertions))]
+        let breaks = Breaks::default();
+        let app = App {
+            curtain,
+            breaks,
+            rest: None,
+            next_guard: 0,
+            scout: Scout::start(),
+            videos: HashMap::new(),
+            asked: String::new(),
+            apps: Apps::default(),
+            rules: Rules::load(&rules_path()),
+            guessed: None,
+            anger_until: 0,
+            scale,
+            map: Pixmap::new((draw::WIDTH * scale) as u32, (draw::HEIGHT * scale) as u32).expect("window size"),
+            body,
+            gpu: None,
+            next_gpu: 0,
+            speech: None,
+            silent: false,
+            companion,
+            rise: 0.0,
+            walked: 0.0,
+            speed: 0.0,
+            look: (0.0, 0.0),
+            last_tick: now,
+            mood: Mood::Happy,
+            now,
+            next_watch: now + 1000,
+            next_call_check: now,
+            quiet_at: now + BUBBLE_MS,
+            said_count: 0,
+            spoken_mood: Mood::Happy,
+            text: if private { mood::HELLO } else { mood::NOT_PRIVATE }.to_string(),
+            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            joy_until: 0,
+            pet_until: 0,
+            touched: None,
+            hidden_until: 0,
+            in_call: false,
+            show_in_call: false,
+            visible: true,
+        };
+        let mut app = app;
+        app.say(if private { mood::HELLO } else { mood::NOT_PRIVATE });
+        APP.set(Some(app));
+        tray(hwnd, NIM_ADD);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(hwnd, 1, TICK_MS, None);
+
+        let mut msg = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+        // Let go of the graphics card while its helper threads still run, or the program never ends.
+        APP.set(None);
+    }
+}
+
+unsafe extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => APP.with_borrow_mut(|app| {
+            if let Some(app) = app {
+                app.tick(hwnd);
+            }
+        }),
+        TRAY_MESSAGE if matches!(lp as u32, WM_LBUTTONUP | WM_RBUTTONUP) => tray_menu(hwnd),
+        // Windows is shutting down or you are signing out
+        WM_ENDSESSION if wp != 0 => save(),
+        WM_DESTROY => {
+            voice::silence();
+            save();
+            tray(hwnd, NIM_DELETE);
+            PostQuitMessage(0);
+        }
+        // Explorer restarted, so the tray icon is gone. Without it there is no way to quit.
+        _ if msg >= 0xC000 && APP.with(|a| a.try_borrow().is_ok_and(|a| a.as_ref().is_some_and(|a| a.taskbar_created == msg))) => tray(hwnd, NIM_ADD),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+/// The dark screen behind her during a break.
+unsafe extern "system" fn on_curtain_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_CLOSE => 0, // Alt+F4 does not end a break
+        WM_PAINT => {
+            let mut paint: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(hwnd, &mut paint);
+            let mut window: RECT = zeroed();
+            GetWindowRect(hwnd, &mut window);
+            let mut area = work_area();
+            OffsetRect(&mut area, -window.left, -window.top);
+            let size = GetDpiForSystem() as i32 / 6;
+            area.top += size;
+            area.left += size;
+            let font = CreateFontW(-size, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, CLEARTYPE_QUALITY as _, 0, w!("Segoe UI"));
+            let old = SelectObject(dc, font);
+            SetBkMode(dc, TRANSPARENT as _);
+            SetTextColor(dc, 0x00b8a8b0);
+            DrawTextW(dc, w!("Emergency? Hold Esc for 10 seconds."), -1, &mut area, DT_LEFT | DT_TOP | DT_SINGLELINE);
+            SelectObject(dc, old);
+            DeleteObject(font);
+            EndPaint(hwnd, &paint);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+// In the home folder rather than AppData, so a copy started from a packaged app sees the same file.
+fn save_path() -> PathBuf {
+    std::env::home_dir().unwrap_or_default().join(".focus-companion.txt")
+}
+
+fn rules_path() -> PathBuf {
+    std::env::home_dir().unwrap_or_default().join(".focus-companion-rules.txt")
+}
+
+fn load() -> Companion {
+    let path = save_path();
+    let Ok(text) = fs::read_to_string(&path) else { return Companion::default() };
+    Companion::load(&text, DANCES.len()).unwrap_or_else(|| {
+        // Keep the damaged file so coins can be recovered by hand.
+        let _ = fs::rename(&path, path.with_extension("damaged.txt"));
+        Companion::default()
+    })
+}
+
+fn save() {
+    // Windows may ask for this in the middle of a tick. The last save is then at most a minute old.
+    APP.with(|app| {
+        if let Some(app) = app.try_borrow().ok().as_ref().and_then(|a| a.as_ref()) {
+            // If this fails, the next minute tries again.
+            let _ = write_save(&app.companion);
+        }
+    });
+}
+
+/// Writes a new file and swaps it in, so a crash halfway cannot lose your coins.
+fn write_save(companion: &Companion) -> io::Result<()> {
+    let path = save_path();
+    let new = path.with_extension("new");
+    fs::write(&new, companion.save())?;
+    fs::rename(new, path)
+}
+
+unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) {
+    let mut icon: NOTIFYICONDATAW = zeroed();
+    icon.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    icon.hWnd = hwnd;
+    icon.uID = 1;
+    icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    icon.uCallbackMessage = TRAY_MESSAGE;
+    icon.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+    for (to, from) in icon.szTip.iter_mut().zip("Focus Companion".encode_utf16()) {
+        *to = from;
+    }
+    Shell_NotifyIconW(action, &icon);
+}
+
+unsafe fn tray_menu(hwnd: HWND) {
+    let Some((her, visible, guessed)) = APP.with_borrow(|a| a.as_ref().map(|a| (a.companion.clone(), a.visible, a.guessed.clone()))) else { return };
+    let add = |menu, flags, id, text: String| {
+        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        AppendMenuW(menu, flags, id, wide.as_ptr());
+    };
+    let menu = CreatePopupMenu();
+    let minutes = her.worked / 60;
+    add(menu, MF_GRAYED, 0, format!("{}: {} coins, {}h {}m worked", her.rank(), her.coins, minutes / 60, minutes % 60));
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    for (i, (name, price)) in DANCES.iter().enumerate() {
+        let id = MENU_DANCE + i;
+        if her.owns(i) {
+            add(menu, if her.dance == i { MF_CHECKED } else { MF_STRING }, id, format!("Dance: {name}"));
+        } else {
+            let flags = if her.coins >= *price { MF_STRING } else { MF_GRAYED };
+            add(menu, flags, id, format!("Buy dance: {name} ({price} coins)"));
+        }
+    }
+    for (title, first, rewards) in [("Give her", MENU_GIFT, &GIFTS), ("Treat yourself to", MENU_TREAT, &TREATS)] {
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        for (i, reward) in rewards.iter().enumerate() {
+            let flags = if her.coins >= reward.price { MF_STRING } else { MF_GRAYED };
+            add(menu, flags, first + i, format!("{title} {} ({} coins)", reward.name, reward.price));
+        }
+    }
+    if let Some((_, name)) = guessed {
+        // A single & would underline the next letter.
+        let name: String = name.replace('&', "&&").chars().take(50).collect();
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        add(menu, MF_STRING, MENU_FOR_WORK, format!("\u{201c}{name}\u{201d} is for work"));
+        add(menu, MF_STRING, MENU_DISTRACTS, format!("\u{201c}{name}\u{201d} distracts me"));
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    if visible {
+        AppendMenuW(menu, MF_STRING, MENU_HIDE, w!("Hide her for 1 hour"));
+    } else {
+        AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Show her now"));
+    }
+    AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
+
+    let mut at: POINT = zeroed();
+    GetCursorPos(&mut at);
+    SetForegroundWindow(hwnd); // otherwise the menu does not close when you click elsewhere
+    // Timers keep running while the menu is open, so APP must not be borrowed here.
+    let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, hwnd, null()) as usize;
+    DestroyMenu(menu);
+    if picked == MENU_QUIT {
+        DestroyWindow(hwnd);
+    } else if picked != 0 {
+        APP.with_borrow_mut(|app| {
+            if let Some(app) = app {
+                app.picked(picked);
+            }
+        });
+        save();
+    }
+}
+
+/// Whether any program is using the microphone or camera, from the list Windows keeps for its
+/// privacy settings. A stop time of zero means "still in use".
+unsafe fn in_call() -> bool {
+    let hour = local_time().wHour;
+    let root = "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\";
+    ["microphone", "microphone\\NonPackaged", "webcam", "webcam\\NonPackaged"].iter().any(|device| {
+        let wide: Vec<u16> = format!("{root}{device}").encode_utf16().chain([0]).collect();
+        let mut key = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide.as_ptr(), 0, KEY_READ, &mut key) != ERROR_SUCCESS {
+            return false;
+        }
+        let mut name = [0u16; 256];
+        let mut used = false;
+        for i in 0.. {
+            let mut len = name.len() as u32;
+            if RegEnumKeyExW(key, i, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut()) != ERROR_SUCCESS {
+                break;
+            }
+            let mut stopped = 1u64;
+            let mut size = size_of::<u64>() as u32;
+            let found = RegGetValueW(key, name.as_ptr(), w!("LastUsedTimeStop"), RRF_RT_REG_QWORD, null_mut(), &mut stopped as *mut _ as _, &mut size);
+            // Desktop programs are listed by path, like C:#Folder#App.exe. A banned one is not a meeting.
+            let name = String::from_utf16_lossy(&name[..len as usize]);
+            let banned = mood::must_close(name.rsplit('#').next().unwrap_or_default(), hour);
+            used |= found == ERROR_SUCCESS && stopped == 0 && !banned;
+        }
+        RegCloseKey(key);
+        used
+    })
+}
+
+unsafe fn local_time() -> SYSTEMTIME {
+    let mut now = zeroed();
+    GetLocalTime(&mut now);
+    // For trying her out at any hour. Not in the release build, or it would be a way to cheat.
+    #[cfg(debug_assertions)]
+    if let Some(hour) = std::env::var("TEST_HOUR").ok().and_then(|h| h.parse().ok()) {
+        now.wHour = hour;
+    }
+    now
+}
+
+/// Ends every process of the program with exactly this file name. False if none could be closed.
+/// Some may fail harmlessly: they are already ending because their parent was closed.
+unsafe fn close_program(exe: &str) -> bool {
+    let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if list == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut entry: PROCESSENTRY32W = zeroed();
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut any_closed = false;
+    let mut more = Process32FirstW(list, &mut entry);
+    while more != 0 {
+        let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+        if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case(exe) {
+            let process = OpenProcess(PROCESS_TERMINATE, 0, entry.th32ProcessID);
+            if !process.is_null() {
+                any_closed |= TerminateProcess(process, 1) != 0;
+                CloseHandle(process);
+            }
+        }
+        more = Process32NextW(list, &mut entry);
+    }
+    CloseHandle(list);
+    any_closed
+}
+
+/// Closes the tab in front with the browser's own shortcut, Ctrl+W. False if this is not a safe moment.
+unsafe fn close_tab(window: HWND, title: &str) -> bool {
+    // With Shift held, the same keys would close the whole window.
+    if [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].iter().any(|&k| GetAsyncKeyState(k as i32) < 0) {
+        return false;
+    }
+    // You may have switched to another tab since the title was read.
+    let now = front();
+    if now.window != window || now.title != title {
+        return false;
+    }
+    let key = |key: u16, flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
+    let keys = [key(VK_CONTROL, 0), key(b'W' as u16, 0), key(b'W' as u16, KEYEVENTF_KEYUP), key(VK_CONTROL, KEYEVENTF_KEYUP)];
+    SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) == keys.len() as u32
+}
+
+/// A full-screen game, video or presentation is in front.
+unsafe fn full_screen() -> bool {
+    let mut state = 0;
+    SHQueryUserNotificationState(&mut state) == 0 && matches!(state, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+}
+
+/// Windows only lets the program in front hand over the keyboard, so join its input for a moment.
+unsafe fn take_keyboard(hwnd: HWND) {
+    let window = GetForegroundWindow();
+    if IsHungAppWindow(window) != 0 {
+        SetForegroundWindow(hwnd); // joining a frozen program would freeze her too
+        return;
+    }
+    let front = GetWindowThreadProcessId(window, null_mut());
+    let mine = GetCurrentThreadId();
+    let joined = front != 0 && front != mine && AttachThreadInput(mine, front, 1) != 0;
+    SetForegroundWindow(hwnd);
+    if joined {
+        AttachThreadInput(mine, front, 0);
+    }
+}
+
+/// Whether a browser window belongs to one installed web app. Firefox gives those windows the ID of
+/// the app, like f558166c-bf8b-45a6-a7d1-6f36d210ff54. Its normal windows have a short number.
+fn is_web_app(hwnd: HWND) -> bool {
+    use windows::Win32::{
+        Foundation::PROPERTYKEY,
+        System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc},
+        UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+    };
+    const APP_ID: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 5 };
+    let id = || unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(windows::Win32::Foundation::HWND(hwnd))?;
+        let text = PropVariantToStringAlloc(&store.GetValue(&APP_ID)?)?;
+        let id = text.to_string();
+        CoTaskMemFree(Some(text.0 as _));
+        windows::core::Result::Ok(id.unwrap_or_default())
+    };
+    id().is_ok_and(|id| id.len() == 36 && id.bytes().filter(|&b| b == b'-').count() == 4)
+}
+
+/// The window you are using. The path is empty if Windows does not tell.
+unsafe fn front() -> Front {
+    let window = GetForegroundWindow();
+    let mut buf = [0u16; 1024];
+    let len = GetWindowTextW(window, buf.as_mut_ptr(), buf.len() as i32);
+    let title = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
+    let mut pid = 0;
+    GetWindowThreadProcessId(window, &mut pid);
+    let mut path = String::new();
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if !process.is_null() {
+        let mut len = buf.len() as u32;
+        if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0 {
+            path = String::from_utf16_lossy(&buf[..len as usize]);
+        }
+        CloseHandle(process);
+    }
+    Front { window, path, title }
+}
+
+/// The screen without the taskbar.
+unsafe fn work_area() -> RECT {
+    let mut area = zeroed();
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut area as *mut RECT as _, 0);
+    area
+}
+
+/// Her size, so that all of her fits on the screen.
+unsafe fn fitting_scale(area: &RECT) -> f32 {
+    (GetDpiForSystem() as f32 / 96.0 * SIZE).min((area.bottom - area.top) as f32 / draw::FULL_HEIGHT).max(0.3)
+}
+
+unsafe fn idle_secs() -> u32 {
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    GetLastInputInfo(&mut last);
+    // An input that arrives right now can seem to be in the future.
+    (GetTickCount().wrapping_sub(last.dwTime) as i32).max(0) as u32 / 1000
+}
+
+impl App {
+    unsafe fn tick(&mut self, hwnd: HWND) {
+        self.now = GetTickCount64();
+        if self.now >= self.next_call_check {
+            self.next_call_check = self.now + CALL_CHECK_MS;
+            self.in_call = in_call();
+            self.show_in_call &= self.in_call;
+            self.silent = voice::is_silent(); // you may switch the sound off while she talks
+        }
+        let visible = self.now >= self.hidden_until && (!self.in_call || self.show_in_call);
+        if visible != self.visible {
+            self.visible = visible;
+            ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+        if !visible {
+            self.next_watch = self.now + 1000;
+            self.end_rest();
+            self.last_tick = self.now;
+            if self.speech.take().is_some() {
+                voice::silence();
+            }
+            return; // no watching, coins or scolding while she is away
+        }
+        while let Ok(answer) = self.scout.answers.try_recv() {
+            if self.videos.len() > 500 {
+                self.videos.clear();
+            }
+            self.videos.insert(answer.question.title, answer.verdict);
+        }
+        if self.rest.is_none() && self.now >= self.next_guard {
+            self.next_guard = self.now + GUARD_MS;
+            self.guard();
+        }
+        if self.rest.is_some() {
+            self.next_watch = self.now + 1000;
+            self.guide_rest();
+        } else if self.now >= self.next_watch {
+            // Catch up on small delays, but do not count time the PC was asleep.
+            let late = self.now - self.next_watch;
+            self.breaks.away((late / 1000) as u32);
+            self.next_watch = if late > 5_000 { self.now } else { self.next_watch } + 1000;
+            self.watch();
+        }
+
+        let mut mouse: POINT = zeroed();
+        GetCursorPos(&mut mouse);
+        // Joy never hides that you are breaking the rules.
+        let exercise = self.rest.as_ref().map(|rest| rest.exercises[rest.current].0);
+        let joyful = self.now < self.joy_until && self.mood != Mood::Angry && exercise.is_none();
+        let petting = self.now < self.pet_until && self.mood != Mood::Angry && exercise.is_none() && !joyful;
+        let mood = match exercise {
+            Some(Exercise::StandUp) => Mood::Proud,
+            Some(_) => Mood::Happy,
+            None if self.now < self.anger_until => Mood::Angry,
+            None if joyful => Mood::Delighted,
+            None if petting => Mood::Proud,
+            None => self.mood,
+        };
+        let area = work_area();
+        self.scale = fitting_scale(&area); // the screen may have changed
+
+        let dt = ((self.now - self.last_tick) as f32 / 1000.0).min(0.1);
+        self.last_tick = self.now;
+
+        // Angry, she stands up and walks to your mouse. Happy, she walks out, dances and comes back.
+        let width = (draw::WIDTH * self.scale) as i32;
+        let room = ((area.right - area.left - width) as f32).max(0.0);
+        let goal = match mood {
+            _ if exercise.is_some() => room / 2.0,
+            Mood::Angry => ((area.right - width / 2 - mouse.x) as f32).clamp(0.0, room),
+            Mood::Delighted => room * 0.4,
+            // Beside your mouse, so that it is under her hand
+            _ if petting => ((area.right - width / 2 - mouse.x) as f32 + PET_REACH * self.scale / draw::METRES).clamp(0.0, room),
+            _ => 0.0,
+        };
+        let away = goal - self.walked;
+        // Small movements of your mouse are not worth a walk.
+        let near = if self.speed == 0.0 && goal > 0.0 { 60.0 * self.scale } else { 2.0 };
+        let stands = goal > 0.0 || self.walked > 0.0 || mood == Mood::Angry || exercise.is_some() || joyful || petting;
+        let rise = if stands { 1.0 } else { 0.0 };
+        self.rise = if (rise - self.rise).abs() < 0.003 { rise } else { self.rise + (rise - self.rise) * (1.0 - (-4.0 * dt).exp()) };
+        // She only walks once her feet are on the ground, and slows down before she arrives.
+        let pixels_per_metre = self.scale / draw::METRES;
+        let top_speed = if mood == Mood::Angry { ANGRY_WALK } else { WALK } * pixels_per_metre;
+        let wanted = if away.abs() <= near || self.rise < 0.9 { 0.0 } else { (away * 3.0).clamp(-top_speed, top_speed) };
+        self.speed += (wanted - self.speed) * (1.0 - (-8.0 * dt).exp());
+        let step = self.speed * dt;
+        if away.abs() <= near || (step.abs() >= away.abs() && step * away > 0.0) {
+            self.speed = 0.0;
+            if away.abs() <= 2.0 || step.abs() >= away.abs() {
+                self.walked = goal;
+            }
+        } else {
+            self.walked += step;
+        }
+        self.walked = self.walked.clamp(0.0, room);
+
+        let height = draw::HEIGHT + (draw::FULL_HEIGHT - draw::HEIGHT) * self.rise;
+        let size = (width as u32, (height * self.scale) as u32);
+        let pos = (area.right - width - self.walked as i32, area.bottom - size.1 as i32);
+        // How far the mouse is from her eyes, as an angle
+        let (eye_x, eye_y) = (pos.0 as f32 + draw::EYES.0 * self.scale, pos.1 as f32 + draw::EYES.1 * self.scale);
+        let look = |distance: f32| (distance / (900.0 * self.scale)).atan();
+        let look_goal = (look(mouse.x as f32 - eye_x).clamp(-0.6, 0.6), look(mouse.y as f32 - eye_y).clamp(-0.25, 0.4));
+        let calm = 1.0 - (-5.0 * dt).exp();
+        self.look = (self.look.0 + (look_goal.0 - self.look.0) * calm, self.look.1 + (look_goal.1 - self.look.1) * calm);
+
+        let pet = petting.then(|| ((mouse.x as f32 - eye_x) / pixels_per_metre, draw::height_at((mouse.y - pos.1) as f32 / self.scale)));
+        // Your mouse on her face makes her shy.
+        let on_face = (mouse.x as f32 - eye_x).abs() < 45.0 * self.scale && (mouse.y as f32 - eye_y).abs() < 50.0 * self.scale;
+        self.touched = if on_face { self.touched.or(Some(self.now)) } else { None };
+        let shy = self.touched.is_some_and(|since| self.now - since > 600) && mood != Mood::Angry;
+        let blush = match mood {
+            Mood::Delighted => 1.0,
+            _ if petting || shy => 0.85,
+            Mood::Proud => 0.35,
+            Mood::Angry => 0.25,
+            _ => 0.0,
+        };
+        if self.speech.as_ref().is_some_and(|s| self.now >= s.ends()) {
+            self.speech = None;
+        }
+        let closed = match exercise {
+            Some(Exercise::Blink) => self.now % 1_500 < 600, // slowly, for you to follow
+            Some(Exercise::CloseEyes) => true,
+            _ => self.now % 4_300 < 130,
+        };
+        let act = Act {
+            mood,
+            dance: joyful.then_some(self.companion.dance),
+            eyes_closed: if closed { 1.0 } else { 0.0 },
+            lips: self.speech.as_ref().map(|s| s.mouth(self.now)).unwrap_or_default(),
+            talking: self.speech.is_some(),
+            pet,
+            blush,
+            look: self.look,
+            speed: -self.speed / pixels_per_metre,
+            time: (self.now % 3_600_000) as f32 / 1000.0,
+        };
+        self.body.update(&act, dt);
+
+        if (self.map.width(), self.map.height()) != size {
+            match Pixmap::new(size.0, size.1) {
+                Some(map) => self.map = map,
+                None => return,
+            }
+        }
+        self.draw_her();
+        if joyful {
+            draw::hearts(&mut self.map, self.scale, (JOY_MS - (self.joy_until - self.now)) as f32 / 1000.0);
+        }
+        if self.rise == 0.0 && self.companion.worked % SESSION >= 60 {
+            draw::progress(&mut self.map, self.scale, (self.companion.worked % SESSION) as f32 / SESSION as f32);
+        }
+        let bubble = (self.now < self.quiet_at || exercise.is_some()) && self.silent;
+        if bubble {
+            draw::bubble(&mut self.map, self.scale);
+        }
+        show(hwnd, &self.map, pos, self.scale, bubble.then_some(self.text.as_str()));
+    }
+
+    /// Draws the model. Graphics cards can vanish for a moment, for example during a driver update.
+    fn draw_her(&mut self) {
+        if self.gpu.is_none() && self.now >= self.next_gpu {
+            self.next_gpu = self.now + GPU_RETRY_MS;
+            self.gpu = Gpu::new(&self.body.model, HER).ok();
+            self.body.resend_faces();
+        }
+        let Some(gpu) = &mut self.gpu else {
+            self.map.fill(tiny_skia::Color::TRANSPARENT);
+            return;
+        };
+        for (mesh, points) in self.body.new_faces() {
+            gpu.reshape(mesh, points);
+        }
+        let full = draw::FULL_HEIGHT * self.scale;
+        let camera = draw::camera(self.map.width() as f32, full, self.body.place);
+        if gpu.draw(&self.body.model, camera, draw::LIGHT, self.body.cheek(), &self.body.bones, &mut self.map, full).is_err() {
+            self.gpu = None;
+            self.map.fill(tiny_skia::Color::TRANSPARENT);
+        }
+    }
+
+    unsafe fn watch(&mut self) {
+        let front = front();
+        let activity = self.judge(&front);
+        #[cfg(debug_assertions)]
+        let activity = std::env::var("TEST_APP").map_or(activity, |exe| mood::classify(&exe, ""));
+        let now = local_time();
+        let idle = idle_secs();
+        // Outside the ban, a chess game may finish before the break.
+        // shortcut: any open chess page counts as a game, until the Firefox extension can see the clocks.
+        let hold = full_screen() || activity == Activity::Chess && !mood::forbidden(activity, now.wHour);
+        if let Some(exercises) = self.breaks.tick(idle, hold) {
+            self.start_rest(exercises);
+            return;
+        }
+        let before = self.companion.worked;
+        let mood = self.companion.tick(activity, now.wHour, idle);
+        if self.companion.worked != before && self.companion.worked % 60 == 0 || mood == Mood::Angry && now.wSecond % 10 == 0 {
+            let _ = write_save(&self.companion);
+        }
+        self.mood = mood;
+        // Only anger may interrupt what she is saying. She repeats it while you keep going.
+        let finished = self.now >= self.quiet_at;
+        let changed = mood != self.spoken_mood && (finished || mood == Mood::Angry);
+        let nags = mood == Mood::Angry && self.now >= self.quiet_at + NAG_MS && idle < 60;
+        if let Some(praise) = self.companion.finish_session(before, GetTickCount() / 7) {
+            self.pet_until = self.now + PET_MS;
+            self.say(praise);
+            let _ = write_save(&self.companion);
+        } else if changed || nags || (self.companion.worked != before && self.companion.worked % SESSION == SESSION / 2) {
+            // Otherwise she stays quiet: chatter while you focus would be one more distraction.
+            self.say(mood::line(mood, activity, self.said_count));
+            self.said_count += 1;
+            self.spoken_mood = mood;
+        }
+    }
+
+    /// What you are doing. Things that are on no list are looked at more closely.
+    fn judge(&mut self, front: &Front) -> Activity {
+        let activity = mood::classify(front.exe(), &front.title);
+        // While her menu is open she is in front herself. That must not replace what you want to correct.
+        if front.is("focus-companion.exe") {
+            return activity;
+        }
+        match activity {
+            Activity::YouTube => {
+                let Some(name) = mood::video_title(&front.title) else { return activity };
+                match self.videos.get(name) {
+                    Some(Some(verdict)) => {
+                        let rule = rules::channel(&verdict.channel);
+                        let keep = self.rules.get(&rule).unwrap_or(verdict.keep);
+                        if !verdict.channel.is_empty() {
+                            self.guessed = Some((rule, verdict.channel.clone()));
+                        }
+                        if keep { Activity::Work } else { Activity::Fun }
+                    }
+                    Some(None) => activity,
+                    None => {
+                        // Outside working hours it is nobody's business what you watch.
+                        if self.asked != name && mood::forbidden(Activity::Fun, unsafe { local_time() }.wHour) {
+                            self.asked = name.to_string();
+                            self.scout.ask(Question { window: front.window as isize, title: name.to_string() });
+                        }
+                        activity
+                    }
+                }
+            }
+            // A web app describes itself in its title, and so do Store apps, which all share one program.
+            Activity::Work if front.is("firefox.exe") && brain::read(&front.title).fun >= apps::SURE && is_web_app(front.window) => Activity::Fun,
+            Activity::Unknown if front.is("ApplicationFrameHost.exe") && brain::read(&front.title).fun >= apps::SURE => Activity::Fun,
+            Activity::Unknown if !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\") => {
+                let rule = rules::app(&front.path);
+                let known = self.rules.get(&rule);
+                let name = front.exe().trim_end_matches(".exe").to_string();
+                self.guessed = Some((rule, name));
+                match known {
+                    Some(true) => Activity::Work,
+                    Some(false) => Activity::Fun,
+                    None if matches!(self.apps.judge(&front.path), Verdict::Fun(_)) => Activity::Fun,
+                    None => activity,
+                }
+            }
+            _ => activity,
+        }
+    }
+
+    /// Closes something banned as soon as it is in front.
+    unsafe fn guard(&mut self) {
+        let front = front();
+        let hour = local_time().wHour;
+        let activity = self.judge(&front);
+        let browser = front.is("firefox.exe");
+        let closed = if mood::must_close(front.exe(), hour) {
+            close_program(front.exe())
+        } else if !mood::forbidden(activity, hour) {
+            return;
+        } else if browser && !is_web_app(front.window) {
+            if !close_tab(front.window, &front.title) {
+                return; // not a safe moment, try again in an instant
+            }
+            true
+        } else if !browser && matches!(self.apps.judge(&front.path), Verdict::Fun(Clue::WindowsSaysGame | Clue::GameFiles)) {
+            close_program(front.exe())
+        } else {
+            // Only words gave it away, so be gentle: the program may still ask you to save.
+            PostMessageW(front.window, WM_CLOSE, 0, 0) != 0
+        };
+        self.next_guard = self.now + CLOSE_PAUSE_MS;
+        // Opening it again and again must not cut every sentence short.
+        let speaking = self.now < self.anger_until && self.speech.is_some();
+        self.anger_until = self.now + ANGER_MS;
+        (self.joy_until, self.pet_until) = (0, 0);
+        self.companion.caught();
+        if !speaking {
+            let lines: &[&str] = match activity {
+                _ if !closed => &[mood::CANNOT_CLOSE],
+                Activity::Fun if browser => &mood::NOT_LEARNING[..2],
+                Activity::Fun => &mood::NOT_LEARNING[2..],
+                _ => &mood::CLOSED,
+            };
+            self.say(lines[self.said_count % lines.len()]);
+            self.said_count += 1;
+        }
+        self.spoken_mood = Mood::Angry;
+    }
+
+    unsafe fn start_rest(&mut self, exercises: &'static [(Exercise, u32)]) {
+        self.rest = Some(Rest { exercises, current: 0, started: self.now, ends: self.now + exercise_ms(exercises[0].1), escape_since: None, before: GetForegroundWindow() });
+        let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+        let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        SetLayeredWindowAttributes(self.curtain, 0, 0, LWA_ALPHA);
+        SetWindowPos(self.curtain, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+        take_keyboard(self.curtain);
+        self.speak(breaks::instruction(exercises[0].0));
+    }
+
+    /// Runs every frame during a break.
+    unsafe fn guide_rest(&mut self) {
+        let Some(rest) = &mut self.rest else { return };
+        let darkness = ((self.now - rest.started) * DARKNESS / 1_000).min(DARKNESS);
+        SetLayeredWindowAttributes(self.curtain, 0, darkness as u8, LWA_ALPHA);
+
+        let escape = GetAsyncKeyState(VK_ESCAPE as i32) < 0;
+        rest.escape_since = if escape { rest.escape_since.or(Some(self.now)) } else { None };
+        if rest.escape_since.is_some_and(|since| self.now - since >= ESCAPE_MS) {
+            self.end_rest();
+            self.breaks.postpone();
+            self.say(mood::BREAK_ESCAPED);
+            return;
+        }
+        if self.now >= rest.ends {
+            rest.current += 1;
+            let Some(next) = rest.exercises.get(rest.current) else {
+                self.end_rest();
+                self.companion.coins += BREAK_COINS;
+                let _ = write_save(&self.companion);
+                self.pet_until = self.now + PET_MS;
+                self.say(mood::BREAK_DONE);
+                return;
+            };
+            rest.ends = self.now + exercise_ms(next.1);
+            let exercise = next.0;
+            self.speak(breaks::instruction(exercise));
+            return;
+        }
+        let left = (rest.ends - self.now).div_ceil(1000);
+        self.text = format!("{} {}:{:02}", breaks::instruction(rest.exercises[rest.current].0), left / 60, left % 60);
+    }
+
+    unsafe fn end_rest(&mut self) {
+        if let Some(rest) = self.rest.take() {
+            // Hand the keyboard back while we still have it.
+            if IsWindow(rest.before) != 0 {
+                SetForegroundWindow(rest.before);
+            }
+            ShowWindow(self.curtain, SW_HIDE);
+        }
+    }
+
+    fn picked(&mut self, item: usize) {
+        match item {
+            MENU_HIDE => self.hidden_until = self.now + HIDE_MS,
+            MENU_SHOW => {
+                self.hidden_until = 0;
+                self.show_in_call = self.in_call;
+            }
+            MENU_FOR_WORK | MENU_DISTRACTS => {
+                if let Some((rule, _)) = self.guessed.clone() {
+                    // If the file cannot be written, the rule still counts until she quits.
+                    let _ = self.rules.set(rule, item == MENU_FOR_WORK, &rules_path());
+                    self.say(mood::RULE_LEARNED);
+                }
+            }
+            MENU_TREAT.. => self.buy(&TREATS[item - MENU_TREAT]),
+            MENU_GIFT.. => self.buy(&GIFTS[item - MENU_GIFT]),
+            _ => {
+                let dance = item - MENU_DANCE;
+                let new = !self.companion.owns(dance);
+                if self.companion.choose(dance, DANCES[dance].1) {
+                    if new {
+                        self.delight(mood::NEW_DANCE);
+                    } else {
+                        self.joy_until = self.now + JOY_MS; // show it
+                    }
+                }
+            }
+        }
+    }
+
+    fn buy(&mut self, reward: &mood::Reward) {
+        if self.companion.pay(reward.price) {
+            self.delight(reward.thanks);
+        }
+    }
+
+    fn delight(&mut self, text: &'static str) {
+        self.joy_until = self.now + JOY_MS;
+        self.say(text);
+    }
+
+    fn say(&mut self, text: &str) {
+        self.text = text.to_string();
+        self.speak(text);
+        let spoken = self.speech.as_ref().map_or(0, |s| s.ends() + 1_000);
+        self.quiet_at = spoken.max(self.now + BUBBLE_MS);
+    }
+
+    fn speak(&mut self, text: &str) {
+        self.speech = voice::say(text, self.now);
+        self.silent = voice::is_silent();
+    }
+}
+
+fn exercise_ms(secs: u32) -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("TEST_EXERCISE_MS").ok().and_then(|ms| ms.parse().ok()) {
+        return ms;
+    }
+    secs as u64 * 1000
+}
+
+/// Puts the picture on screen with real transparency.
+unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, text: Option<&str>) {
+    let (w, h) = (map.width() as i32, map.height() as i32);
+    let mut info: BITMAPINFO = zeroed();
+    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h; // top row first
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+
+    let dc = CreateCompatibleDC(null_mut());
+    let mut bits = null_mut();
+    let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if bitmap.is_null() {
+        DeleteDC(dc);
+        return;
+    }
+    let old_bitmap = SelectObject(dc, bitmap);
+    let out = std::slice::from_raw_parts_mut(bits as *mut u8, map.data().len());
+    for (to, from) in out.chunks_exact_mut(4).zip(map.data().chunks_exact(4)) {
+        to.copy_from_slice(&[from[2], from[1], from[0], from[3]]);
+    }
+
+    if let Some(text) = text {
+        let [left, top, right, bottom] = draw::TEXT_BOX.map(|v| (v * scale) as i32);
+        let font = CreateFontW(-(14.0 * scale) as i32, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, ANTIALIASED_QUALITY as _, 0, w!("Segoe UI"));
+        let old_font = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT as _);
+        SetTextColor(dc, 0x004d2a3a);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut area = RECT { left, top, right, bottom };
+        let height = DrawTextW(dc, wide.as_ptr(), wide.len() as i32, &mut area, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+        let top_pad = ((bottom - top - height) / 2).max(0);
+        let mut area = RECT { left, top: top + top_pad, right, bottom };
+        DrawTextW(dc, wide.as_ptr(), wide.len() as i32, &mut area, DT_CENTER | DT_WORDBREAK);
+        GdiFlush();
+        SelectObject(dc, old_font);
+        DeleteObject(font);
+        // GDI text clears the alpha channel, so make the bubble solid again.
+        for y in top..bottom {
+            for x in left..right {
+                out[((y * w + x) * 4 + 3) as usize] = 255;
+            }
+        }
+    }
+
+    let at = POINT { x: pos.0, y: pos.1 };
+    let size = SIZE { cx: w, cy: h };
+    let from = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    UpdateLayeredWindow(hwnd, null_mut(), &at, &size, dc, &from, 0, &blend, ULW_ALPHA);
+    SelectObject(dc, old_bitmap);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}

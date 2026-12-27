@@ -1,0 +1,480 @@
+//! What you are doing, and how she feels about it. No Windows calls here, so it is easy to test.
+
+use std::ops::Range;
+
+/// Local hours, every day. The end hour is not included.
+const WORK_HOURS: Range<u16> = 8..20;
+const CHESS_BAN_HOURS: Range<u16> = 8..18;
+
+/// Trust is measured in seconds of work: 30 minutes makes her proud.
+const PROUD: i32 = 30 * 60;
+const MAX_TRUST: i32 = 60 * 60;
+const MIN_TRUST: i32 = -30 * 60;
+/// One second on a forbidden thing costs this many seconds of work.
+const PENALTY: i32 = 10;
+/// Every time she has to close something costs this many.
+const CAUGHT: i32 = 60;
+/// A focus session is 25 minutes of real work.
+pub const SESSION: u32 = 25 * 60;
+const IDLE_SECS: u32 = 60;
+
+pub struct Reward {
+    pub name: &'static str,
+    pub price: u32,
+    pub thanks: &'static str,
+}
+
+/// Presents for her: cheap, and she is thrilled every time.
+pub const GIFTS: [Reward; 3] = [
+    Reward { name: "a rose", price: 15, thanks: "A rose? For me? You're so sweet!" },
+    Reward { name: "her favourite coffee", price: 30, thanks: "You remembered my favourite! You know me well." },
+    Reward { name: "a strawberry cake", price: 60, thanks: "Cake! My hard worker spoils me!" },
+];
+
+/// Real rewards for you, to enjoy without guilt.
+pub const TREATS: [Reward; 3] = [
+    Reward { name: "30 minutes of games after work", price: 100, thanks: "You earned it. Enjoy, no guilt." },
+    Reward { name: "your favourite meal", price: 350, thanks: "My breadwinner eats well tonight!" },
+    Reward { name: "a whole free evening", price: 900, thanks: "Rest tonight. That's an order. I'm proud." },
+];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Activity {
+    Work,
+    YouTube,
+    Social,
+    Chess,
+    /// Judged to be entertainment, without being on any list.
+    Fun,
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mood {
+    /// Only for a few seconds, after a gift or a finished session.
+    Delighted,
+    Proud,
+    Happy,
+    Suspicious,
+    Angry,
+    Disappointed,
+}
+
+/// `exe` is the file name of the active program, `title` its window title.
+pub fn classify(exe: &str, title: &str) -> Activity {
+    let exe = exe.to_lowercase();
+    let exe = exe.strip_suffix(".exe").unwrap_or(&exe);
+    match exe {
+        "firefox" => classify_page(title),
+        "code" | "claude" | "pycharm" | "pycharm64" | "windowsterminal" | "soffice" | "soffice.bin" | "xournalpp" | "mspaint" | "telegram" | "explorer" => Activity::Work,
+        _ if exe.starts_with("whatsapp") || exe.starts_with("virtualbox") => Activity::Work,
+        _ if exe.starts_with("discord") => Activity::Social,
+        "lucasr" => Activity::Chess, // Lucas Chess
+        _ => Activity::Unknown,
+    }
+}
+
+// shortcut: guesses the site from the tab title, replace with real URLs once the Firefox extension exists.
+fn classify_page(title: &str) -> Activity {
+    let title = title.to_lowercase();
+    let (page, short) = page_names(&title);
+    known_page(page).or_else(|| known_page(short)).unwrap_or(Activity::Work)
+}
+
+/// The page in a browser title, with and without the name of a profile or web app after it.
+fn page_names(title: &str) -> (&str, &str) {
+    // "Page — Mozilla Firefox" in English, "Page – Mozilla Firefox" in German.
+    let page = title.rfind("mozilla firefox").or_else(|| title.rfind("Mozilla Firefox")).map_or(title, |end| &title[..end]).trim_end_matches([' ', '—', '–', '-']);
+    // The name of a profile or web app may follow the page: "Instagram — Instagram in My profile".
+    let short = page.rsplit_once(" — ").map_or(page, |p| p.0);
+    (page, short)
+}
+
+/// The name of the video in the title of a YouTube window. None on its other pages.
+pub fn video_title(title: &str) -> Option<&str> {
+    let (page, short) = page_names(title);
+    let name = [page, short].into_iter().find_map(|p| p.strip_suffix("- YouTube"))?.trim();
+    // Drop the counter of notifications, which changes while you watch.
+    let name = match name.strip_prefix('(').and_then(|p| p.split_once(") ")) {
+        Some((n, rest)) if n.chars().all(|c| c.is_ascii_digit() || c == '+') => rest,
+        _ => name,
+    };
+    (!name.is_empty()).then_some(name)
+}
+
+fn known_page(page: &str) -> Option<Activity> {
+    // Drop an unread counter such as "(3) ".
+    let page = match page.strip_prefix('(').and_then(|p| p.split_once(") ")) {
+        Some((n, rest)) if n.chars().all(|c| c.is_ascii_digit() || c == '+') => rest,
+        _ => page,
+    };
+    let twitter = page == "x" || page.ends_with(" / x") || page.ends_with(" / twitter");
+    let instagram = page == "instagram" || page.contains("• instagram");
+    let discord = page == "discord" || page.starts_with("discord |") || page.starts_with("• discord |");
+    if twitter || instagram || discord {
+        Some(Activity::Social)
+    } else if page.contains("chess.com") || page.contains("lichess") {
+        Some(Activity::Chess)
+    } else if page == "youtube" || page.ends_with("- youtube") {
+        Some(Activity::YouTube)
+    } else {
+        None
+    }
+}
+
+pub fn forbidden(activity: Activity, hour: u16) -> bool {
+    match activity {
+        Activity::Social | Activity::Fun => WORK_HOURS.contains(&hour),
+        Activity::Chess => CHESS_BAN_HOURS.contains(&hour),
+        _ => false,
+    }
+}
+
+/// Whether the whole program must be closed. Never true for a browser: there only one tab is the problem.
+pub fn must_close(exe: &str, hour: u16) -> bool {
+    forbidden(classify(exe, ""), hour)
+}
+
+/// Said right after she closed something.
+pub const CLOSED: [&str; 4] = [
+    "Pathetic. Other men are working right now.",
+    "Closed. Not during working hours.",
+    "Again? I'll close it every single time.",
+    "No. Back to work, and make me proud.",
+];
+/// Said when a video or an unknown program turned out to be entertainment.
+pub const NOT_LEARNING: [&str; 3] = [
+    "That video teaches you nothing. Closed.",
+    "Watch something that makes you smarter.",
+    "Entertainment? Not in my working hours.",
+];
+pub const CANNOT_CLOSE: &str = "I can't close this one. So you will. Now.";
+pub const RULE_LEARNED: &str = "Understood. I'll remember that.";
+pub const NOT_PRIVATE: &str = "Careful: this PC lets screen shares see me!";
+pub const HELLO: &str = "I'm watching you now. Let's get to work.";
+pub const NEW_DANCE: &str = "A new dance, for me? Watch closely.";
+pub const BREAK_DONE: &str = "Open your eyes. Good boy. That's 5 coins for you.";
+pub const BREAK_ESCAPED: &str = "Fine. Urgent things first. I'll be back in 5 minutes.";
+/// Upper limit of luck out of 100, praise, and the bonus coins.
+const SESSION_PRAISE: [(u32, &str, u32); 3] = [
+    (70, "Session done! 10 coins for you. Now rest your eyes a little.", 10),
+    (95, "Beautiful focus! 25 coins. You're becoming a real provider.", 25),
+    (100, "Jackpot! 100 coins! That's my breadwinner!", 100),
+];
+
+/// Everything that survives a restart.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Companion {
+    trust: i32,
+    /// Seconds worked in total.
+    pub worked: u32,
+    pub coins: u32,
+    pub dance: usize,
+    /// One bit per bought dance. The first dance is always yours.
+    owned: u32,
+}
+
+impl Companion {
+    /// Call once per second.
+    pub fn tick(&mut self, activity: Activity, hour: u16, idle_secs: u32) -> Mood {
+        let working_hours = WORK_HOURS.contains(&hour);
+        let banned = forbidden(activity, hour);
+        if idle_secs < IDLE_SECS {
+            if banned {
+                self.trust -= PENALTY;
+            } else if working_hours && matches!(activity, Activity::Work) {
+                self.trust += 1;
+                self.worked += 1;
+                // One coin per minute, but not while you still owe her an apology.
+                if self.worked % 60 == 0 && self.trust >= 0 {
+                    self.coins += 1;
+                }
+            }
+            self.trust = self.trust.clamp(MIN_TRUST, MAX_TRUST);
+        }
+        if banned {
+            Mood::Angry
+        } else if working_hours && activity == Activity::YouTube {
+            Mood::Suspicious
+        } else if self.trust < 0 {
+            Mood::Disappointed
+        } else if self.trust >= PROUD {
+            Mood::Proud
+        } else {
+            Mood::Happy
+        }
+    }
+
+    /// She had to close something. That costs trust, however quickly it was gone.
+    pub fn caught(&mut self) {
+        self.trust = (self.trust - CAUGHT).max(MIN_TRUST);
+    }
+
+    /// Call after `tick`. Pays a surprise bonus if this second completed a focus session.
+    /// Bonuses are only ever extra: you cannot lose coins or pay for another try.
+    pub fn finish_session(&mut self, worked_before: u32, luck: u32) -> Option<&'static str> {
+        if self.worked == worked_before || self.worked % SESSION != 0 || self.trust < 0 {
+            return None;
+        }
+        let &(_, praise, bonus) = SESSION_PRAISE.iter().find(|p| luck % 100 < p.0)?;
+        self.coins += bonus;
+        Some(praise)
+    }
+
+    /// False if you cannot afford it.
+    pub fn pay(&mut self, price: u32) -> bool {
+        let left = self.coins.checked_sub(price);
+        self.coins = left.unwrap_or(self.coins);
+        left.is_some()
+    }
+
+    pub fn owns(&self, dance: usize) -> bool {
+        dance == 0 || self.owned & (1 << dance) != 0
+    }
+
+    /// Chooses a dance, buying it first if needed. False if you cannot afford it.
+    pub fn choose(&mut self, dance: usize, price: u32) -> bool {
+        if !self.owns(dance) {
+            if !self.pay(price) {
+                return false;
+            }
+            self.owned |= 1 << dance;
+        }
+        self.dance = dance;
+        true
+    }
+
+    pub fn rank(&self) -> &'static str {
+        match self.worked / 3600 {
+            0..=9 => "Trainee",
+            10..=49 => "Hard worker",
+            50..=199 => "Provider",
+            _ => "Breadwinner",
+        }
+    }
+
+    pub fn save(&self) -> String {
+        format!("{} {} {} {} {}", self.trust, self.worked, self.coins, self.dance, self.owned)
+    }
+
+    /// None if the text is damaged.
+    pub fn load(text: &str, dances: usize) -> Option<Self> {
+        let mut parts = text.split_whitespace();
+        let mut her = Companion {
+            trust: parts.next()?.parse().ok()?,
+            worked: parts.next()?.parse().ok()?,
+            coins: parts.next()?.parse().ok()?,
+            dance: parts.next()?.parse().ok()?,
+            owned: parts.next()?.parse().ok()?,
+        };
+        // A dance that no longer exists is no reason to lose the coins.
+        if her.dance >= dances {
+            her.dance = 0;
+        }
+        Some(her)
+    }
+}
+
+#[cfg(test)]
+/// How a line is spoken.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tone {
+    Calm,
+    Happy,
+    Proud,
+    Annoyed,
+    Angry,
+    Sad,
+    Disappointed,
+}
+
+#[cfg(test)]
+fn tone(mood: Mood) -> Tone {
+    match mood {
+        Mood::Delighted => Tone::Happy,
+        Mood::Proud => Tone::Proud,
+        Mood::Happy => Tone::Calm,
+        Mood::Suspicious => Tone::Annoyed,
+        Mood::Angry => Tone::Angry,
+        Mood::Disappointed => Tone::Disappointed,
+    }
+}
+
+#[cfg(test)]
+/// Everything she can say, for recording her voice and for checking that nothing is missing.
+pub fn all_lines() -> Vec<(&'static str, Tone)> {
+    let moods = [Mood::Proud, Mood::Happy, Mood::Suspicious, Mood::Angry, Mood::Disappointed];
+    let mut all: Vec<(&str, Tone)> = Vec::new();
+    for mood in moods {
+        for activity in [Activity::Work, Activity::YouTube, Activity::Social, Activity::Chess, Activity::Unknown] {
+            all.extend(lines(mood, activity).iter().map(|&l| (l, tone(mood))));
+        }
+    }
+    all.extend(CLOSED.map(|l| (l, Tone::Angry)));
+    all.extend(NOT_LEARNING.map(|l| (l, Tone::Annoyed)));
+    all.extend(SESSION_PRAISE.map(|p| (p.1, Tone::Happy)));
+    all.extend(GIFTS.iter().map(|g| (g.thanks, Tone::Happy)));
+    all.extend(TREATS.iter().map(|t| (t.thanks, Tone::Proud)));
+    all.extend([
+        (CANNOT_CLOSE, Tone::Annoyed),
+        (RULE_LEARNED, Tone::Calm),
+        (HELLO, Tone::Calm),
+        (NOT_PRIVATE, Tone::Calm),
+        (NEW_DANCE, Tone::Happy),
+        (BREAK_DONE, Tone::Proud),
+        (BREAK_ESCAPED, Tone::Sad),
+    ]);
+    all.extend(crate::breaks::INSTRUCTIONS.map(|l| (l, Tone::Calm)));
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|l| seen.insert(l.0));
+    all
+}
+
+/// `n` picks a different line each time.
+pub fn line(mood: Mood, activity: Activity, n: usize) -> &'static str {
+    let lines = lines(mood, activity);
+    lines[n % lines.len()]
+}
+
+fn lines(mood: Mood, activity: Activity) -> &'static [&'static str] {
+    match (mood, activity) {
+        (Mood::Angry, Activity::Chess) => &["Chess, before six? I don't think so. Close it.", "Your next move is back to work. Go."],
+        (Mood::Angry, _) => &["Pathetic. Other men are building their future right now.", "Close that. I won't ask twice.", "Did I say you could open that?", "Eyes on your work. Now.", "Look up at me. Is this the man you want to be?"],
+        (Mood::Suspicious, _) => &["Is this video for work? Look at me. Be honest.", "YouTube? It had better be a lecture."],
+        (Mood::Disappointed, _) => &["No coins until you earn my trust back.", "I expect more from you, because you can do more."],
+        (Mood::Delighted, _) => &["You make me so happy!"],
+        (Mood::Proud, _) => &["Good boy. Exactly what I expect of you.", "That's my breadwinner.", "You keep your word. I like that in a man.", "Our family can count on you."],
+        (Mood::Happy, _) => &[
+            "Sit up straight. Begin.",
+            "Work now, sweetheart. I'll take care of the praise.",
+            "Keep going. I'll say when you can stop.",
+            "One more step. For me.",
+            "Stay with it. It's for our future.",
+            "One thing at a time. I'm right here.",
+            "I like watching you work.",
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognises_apps_and_pages() {
+        let page = |t: &str| classify("firefox.exe", &format!("{t} — Mozilla Firefox"));
+        assert_eq!(classify("Discord.exe", "general"), Activity::Social);
+        assert_eq!(classify("Code.exe", "main.rs"), Activity::Work);
+        assert_eq!(classify("game.exe", ""), Activity::Unknown);
+        assert_eq!(page("(3) Home / X"), Activity::Social);
+        assert_eq!(page("Instagram"), Activity::Social);
+        assert_eq!(page("(2) Discord | #general"), Activity::Social);
+        assert_eq!(page("Play Chess Online - Chess.com"), Activity::Chess);
+        assert_eq!(page("Lecture 1 - YouTube"), Activity::YouTube);
+        assert_eq!(page("How to use Discord webhooks"), Activity::Work);
+        assert_eq!(classify("firefox.exe", "Mozilla Firefox"), Activity::Work);
+        // Real titles from a German Firefox with a profile, and from its web app window
+        for (title, expected) in [
+            ("Instagram — Instagram (Facebook) in Originalprofil – Mozilla Firefox", Activity::Social),
+            ("(2) Startseite / X — Originalprofil – Mozilla Firefox", Activity::Social),
+            ("Startseite / X – Mozilla Firefox", Activity::Social),
+            ("Lecture 1 - YouTube – Mozilla Firefox", Activity::YouTube),
+            ("Play Chess Online - Chess.com — Originalprofil – Mozilla Firefox", Activity::Chess),
+            ("Why I left Instagram — My blog – Mozilla Firefox", Activity::Work),
+            ("Originalprofil – Mozilla Firefox", Activity::Work),
+        ] {
+            assert_eq!(classify("firefox.exe", title), expected, "{title}");
+        }
+    }
+
+    #[test]
+    fn respects_hours() {
+        for (hour, social, chess) in [(7, false, false), (8, true, true), (17, true, true), (18, true, false), (19, true, false), (20, false, false)] {
+            assert_eq!(forbidden(Activity::Social, hour), social, "social at {hour}");
+            assert_eq!(forbidden(Activity::Chess, hour), chess, "chess at {hour}");
+        }
+    }
+
+    #[test]
+    fn finds_the_video_name() {
+        for (title, name) in [
+            ("(12) Lecture 1 - YouTube — Originalprofil — Mozilla Firefox", Some("Lecture 1")),
+            ("Лекція: мережі — частина 2 - YouTube – Mozilla Firefox", Some("Лекція: мережі — частина 2")),
+            ("YouTube — Originalprofil — Mozilla Firefox", None),
+            ("(3) YouTube – Mozilla Firefox", None),
+            ("How YouTube works - Wikipedia — Mozilla Firefox", None),
+        ] {
+            assert_eq!(video_title(title), name, "{title}");
+        }
+    }
+
+    #[test]
+    fn closes_only_banned_programs() {
+        assert!(must_close("Discord.exe", 8) && must_close("DiscordPTB.exe", 19));
+        assert!(must_close("LucasR.exe", 17) && !must_close("LucasR.exe", 18), "chess may start at 18:00");
+        assert!(!must_close("Discord.exe", 20) && !must_close("Discord.exe", 7));
+        for exe in ["firefox.exe", "explorer.exe", "Telegram.exe", "Code.exe", "unknown.exe", ""] {
+            assert!(!must_close(exe, 12), "{exe}");
+        }
+    }
+
+    #[test]
+    fn mood_follows_behaviour() {
+        let mut her = Companion::default();
+        let work = Activity::Work;
+        assert_eq!(her.tick(work, 9, 0), Mood::Happy);
+        for _ in 0..PROUD { her.tick(work, 9, 0); }
+        assert_eq!(her.tick(work, 9, 0), Mood::Proud);
+        for _ in 0..300 { assert_eq!(her.tick(Activity::Social, 9, 0), Mood::Angry); }
+        assert_eq!(her.tick(work, 9, 0), Mood::Disappointed);
+        her.caught();
+        assert_eq!(her.tick(work, 9, 0), Mood::Disappointed);
+        // Being away neither earns nor costs trust.
+        let before = her.trust;
+        her.tick(work, 9, IDLE_SECS);
+        assert_eq!(her.trust, before);
+        for _ in 0..MAX_TRUST { her.tick(work, 9, 0); }
+        assert_eq!(her.tick(work, 9, 0), Mood::Proud);
+        assert_eq!(her.tick(Activity::YouTube, 9, 0), Mood::Suspicious);
+        assert_eq!(her.tick(Activity::Social, 21, 0), Mood::Proud);
+    }
+
+    #[test]
+    fn earns_buys_and_saves() {
+        let mut her = Companion::default();
+        for _ in 0..600 { her.tick(Activity::Work, 9, 0); }
+        assert_eq!(her.coins, 10);
+        for _ in 0..600 { her.tick(Activity::Work, 21, 0); }
+        assert_eq!(her.coins, 10, "no coins outside working hours");
+        assert!(!her.choose(1, 11));
+        assert_eq!((her.coins, her.dance), (10, 0));
+        assert!(her.choose(1, 8));
+        assert!(her.choose(0, 0) && her.choose(1, 8), "bought dances are free to wear again");
+        assert_eq!(her.coins, 2);
+        assert_eq!(Companion::load(&her.save(), 5), Some(her.clone()));
+        assert_eq!(Companion::load("5 60 700 5 32", 5).map(|h| (h.coins, h.dance)), Some((700, 0)), "an old save must keep its coins");
+        assert_eq!(Companion::load("1 2 oops", 5), None);
+        for _ in 0..10 { her.tick(Activity::Social, 9, 0); }
+        her.trust = -600;
+        for _ in 0..300 { her.tick(Activity::Work, 9, 0); }
+        assert_eq!(her.coins, 2, "no coins while she is disappointed");
+    }
+
+    #[test]
+    fn sessions_pay_a_bonus_once() {
+        let mut her = Companion::default();
+        let mut bonuses = 0;
+        for _ in 0..SESSION * 2 {
+            let before = her.worked;
+            her.tick(Activity::Work, 9, 0);
+            bonuses += her.finish_session(before, 0).is_some() as u32;
+            // Going idle right after a session must not pay again.
+            let before = her.worked;
+            her.tick(Activity::Work, 9, IDLE_SECS);
+            assert_eq!(her.finish_session(before, 99), None);
+        }
+        assert_eq!((bonuses, her.coins), (2, 50 + 2 * 10));
+        assert!(!her.pay(71) && her.coins == 70);
+        assert!(her.pay(70) && her.coins == 0);
+    }
+}

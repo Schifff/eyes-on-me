@@ -1,0 +1,144 @@
+//! What is drawn around her: the speech bubble, hearts and the progress bar. Also how the camera sees her.
+//! Coordinates are in a 400 x 820 space, scaled to the screen.
+
+use glam::{Mat4, Vec3};
+use tiny_skia::*;
+
+pub const WIDTH: f32 = 400.0;
+/// Down to the waist, while you behave.
+pub const HEIGHT: f32 = 460.0;
+/// Her full height, when you do not.
+pub const FULL_HEIGHT: f32 = 820.0;
+/// Left, top, right, bottom of the text inside the speech bubble.
+pub const TEXT_BOX: [f32; 4] = [80.0, 8.0, 320.0, 64.0];
+/// Where her eyes are.
+pub const EYES: (f32, f32) = (WIDTH / 2.0, 172.0);
+
+/// Light from the front, a little above and to one side.
+pub const LIGHT: Vec3 = Vec3::new(0.35, 0.45, -1.0);
+/// What the camera sees at her distance, in metres above the floor. Above her head is room for the bubble.
+const TOP: f32 = 1.80;
+const BOTTOM: f32 = -0.03;
+/// Metres of her world in one unit of this space.
+pub const METRES: f32 = (TOP - BOTTOM) / FULL_HEIGHT;
+
+/// Metres above the floor of a height in this space.
+pub fn height_at(y: f32) -> f32 {
+    TOP - y * METRES
+}
+
+/// Looks at her from waist height, so she looks down at you.
+pub fn camera(width: f32, height: f32, place: f32) -> Mat4 {
+    const DISTANCE: f32 = 4.0;
+    const EYE: f32 = 0.95;
+    let near = 0.5;
+    let side = (TOP - BOTTOM) * width / height / 2.0;
+    let k = near / DISTANCE;
+    Mat4::frustum_rh(-side * k, side * k, (BOTTOM - EYE) * k, (TOP - EYE) * k, near, 12.0) * Mat4::look_at_rh(Vec3::new(place, EYE, -DISTANCE), Vec3::new(place, EYE, 0.0), Vec3::Y)
+}
+
+const LINE: u32 = 0x2b2130;
+
+fn color(rgb: u32) -> Color {
+    Color::from_rgba8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255)
+}
+
+fn fill(map: &mut Pixmap, path: &Path, top: u32, bottom: u32, at: Transform) {
+    let mut paint = Paint { shader: Shader::SolidColor(color(top)), anti_alias: true, ..Paint::default() };
+    let (from, to) = (Point::from_xy(0.0, path.bounds().top()), Point::from_xy(0.0, path.bounds().bottom()));
+    if let Some(blend) = LinearGradient::new(from, to, vec![GradientStop::new(0.0, color(top)), GradientStop::new(1.0, color(bottom))], SpreadMode::Pad, Transform::identity()) {
+        paint.shader = blend;
+    }
+    map.fill_path(path, &paint, FillRule::Winding, at, None);
+}
+
+fn stroke(map: &mut Pixmap, path: &Path, rgb: u32, width: f32, at: Transform) {
+    let paint = Paint { shader: Shader::SolidColor(color(rgb)), anti_alias: true, ..Paint::default() };
+    map.stroke_path(path, &paint, &Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() }, at, None);
+}
+
+pub fn bubble(map: &mut Pixmap, scale: f32) {
+    let at = Transform::from_scale(scale, scale);
+    let (left, top, right, bottom, r) = (70.0, 3.0, 330.0, 69.0, 14.0);
+    let mut b = PathBuilder::new();
+    b.move_to(left + r, top);
+    b.line_to(right - r, top);
+    b.quad_to(right, top, right, top + r);
+    b.line_to(right, bottom - r);
+    b.quad_to(right, bottom, right - r, bottom);
+    b.line_to(220.0, bottom);
+    b.line_to(206.0, 84.0);
+    b.line_to(198.0, bottom);
+    b.line_to(left + r, bottom);
+    b.quad_to(left, bottom, left, bottom - r);
+    b.line_to(left, top + r);
+    b.quad_to(left, top, left + r, top);
+    b.close();
+    if let Some(path) = b.finish() {
+        fill(map, &path, 0xffffff, 0xfff4f7, at);
+        stroke(map, &path, LINE, 1.4, at);
+    }
+}
+
+/// Hearts that rise around her. `seconds` since they started.
+pub fn hearts(map: &mut Pixmap, scale: f32, seconds: f32) {
+    let mut b = PathBuilder::new();
+    b.move_to(0.0, 4.0);
+    b.cubic_to(-2.0, -4.0, -11.0, -4.0, -10.0, 4.0);
+    b.cubic_to(-9.0, 10.0, -3.0, 13.0, 0.0, 17.0);
+    b.cubic_to(3.0, 13.0, 9.0, 10.0, 10.0, 4.0);
+    b.cubic_to(11.0, -4.0, 2.0, -4.0, 0.0, 4.0);
+    b.close();
+    let Some(heart) = b.finish() else { return };
+    for (i, x) in [80.0, 316.0, 108.0, 290.0, 60.0, 340.0].into_iter().enumerate() {
+        let rise = (seconds * 110.0 + i as f32 * 62.0) % 340.0;
+        let size = 0.8 + (i % 3) as f32 * 0.3;
+        let at = Transform::from_scale(scale, scale).pre_translate(x + (rise / 22.0).sin() * 6.0, 440.0 - rise).pre_scale(size, size);
+        fill(map, &heart, 0xffb3c4, 0xe5486b, at);
+        stroke(map, &heart, 0xb52c50, 1.2, at);
+    }
+}
+
+/// `part` of the focus session is done, 0 to 1.
+pub fn progress(map: &mut Pixmap, scale: f32, part: f32) {
+    let y = map.height() as f32 / scale - 8.0;
+    let mut bar = |rgb, width, to: f32| {
+        let mut b = PathBuilder::new();
+        b.move_to(140.0, y);
+        b.line_to(to, y);
+        if let Some(path) = b.finish() {
+            stroke(map, &path, rgb, width, Transform::from_scale(scale, scale));
+        }
+    };
+    bar(LINE, 7.0, 260.0);
+    bar(0x6a6480, 4.5, 260.0);
+    bar(0xdc9f45, 4.5, 140.0 + 120.0 * part);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn everything_stays_in_the_picture() {
+        for (height, scale) in [(HEIGHT, 1.0), (FULL_HEIGHT, 1.86), (HEIGHT, 0.5)] {
+            let mut map = Pixmap::new((WIDTH * scale) as u32, (height * scale) as u32).unwrap();
+            bubble(&mut map, scale);
+            hearts(&mut map, scale, 3.0);
+            progress(&mut map, scale, 0.4);
+            assert_eq!(map.pixel(1, 1).unwrap().alpha(), 0);
+            let [left, top, right, bottom] = TEXT_BOX.map(|v| (v * scale) as u32);
+            for (x, y) in [(left, top), (right - 1, top), (left, bottom - 1), (right - 1, bottom - 1)] {
+                assert_eq!(map.pixel(x, y).unwrap().alpha(), 255, "text must be inside the bubble");
+            }
+        }
+    }
+
+    #[test]
+    fn camera_shows_her_from_floor_to_hair() {
+        let see = |y: f32| camera(400.0, 820.0, 2.0).project_point3(Vec3::new(2.0, y, 0.0));
+        assert!((see(TOP).y - 1.0).abs() < 1e-4 && (see(BOTTOM).y + 1.0).abs() < 1e-4);
+        // Her left, at -X, is on the right of the screen.
+        assert!(camera(400.0, 820.0, 0.0).project_point3(Vec3::new(-0.2, 1.0, 0.0)).x > 0.0);
+    }
+}

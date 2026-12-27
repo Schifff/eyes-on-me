@@ -1,0 +1,408 @@
+//! Draws the model with the graphics card into an ordinary picture. Without a usable card, for
+//! example in a virtual machine, Windows' own software renderer does the same job.
+
+use crate::vrm::{Material, Mesh, Model, Vertex};
+use glam::{Mat4, Vec3, Vec4};
+use std::{ffi::c_void, mem::size_of};
+use tiny_skia::Pixmap;
+use windows::{
+    core::{s, Result, PCSTR},
+    Win32::Graphics::{Direct3D::{Fxc::*, *}, Direct3D11::*, Dxgi::Common::*},
+};
+
+const SHADERS: &str = r#"
+cbuffer Frame : register(b0) { float4x4 camera; float4 light; float4 cheek; };
+cbuffer Look : register(b1) { float4 color; float4 shade; float4 outline; float cutoff; float shift; float toony; float width; float blushes; };
+cbuffer Bones : register(b2) { float4x4 bones[256]; };
+Texture2D lit_map : register(t0);
+Texture2D shade_map : register(t1);
+SamplerState smooth_sampler : register(s0);
+struct Input { float3 position : POSITION; float3 normal : NORMAL; float2 uv : TEXCOORD; uint4 joints : JOINTS; float4 weights : WEIGHTS; };
+struct Point { float4 position : SV_POSITION; centroid float3 normal : NORMAL; centroid float2 uv : TEXCOORD0; centroid float3 rest : TEXCOORD1; };
+
+Point place(Input v, float grow) {
+    float4x4 m = bones[v.joints.x] * v.weights.x + bones[v.joints.y] * v.weights.y + bones[v.joints.z] * v.weights.z + bones[v.joints.w] * v.weights.w;
+    Point p;
+    p.normal = normalize(mul((float3x3)m, v.normal));
+    p.position = mul(camera, float4(mul(m, float4(v.position, 1)).xyz + p.normal * grow, 1));
+    p.uv = v.uv;
+    p.rest = v.position;
+    return p;
+}
+Point body_vertex(Input v) { return place(v, 0); }
+Point outline_vertex(Input v) { return place(v, width); }
+
+// Textures hold colours already multiplied by alpha.
+float4 solid(float4 t, float4 tint) {
+    t *= float4(tint.rgb * tint.a, tint.a);
+    if (cutoff > 0) {
+        clip(t.a - cutoff);
+        t = float4(t.rgb / t.a, 1);
+    }
+    return t;
+}
+float4 body_pixel(Point p, bool front : SV_IsFrontFace) : SV_Target {
+    float4 bright = solid(lit_map.Sample(smooth_sampler, p.uv), color);
+    float4 dark = shade_map.Sample(smooth_sampler, p.uv);
+    dark = dark / max(dark.a, 0.001) * float4(shade.rgb, 1) * bright.a;
+    float facing = dot(normalize(p.normal) * (front ? 1 : -1), light.xyz);
+    float amount = saturate((facing - shift) / max(lerp(1, shift, toony) - shift, 0.001));
+    float3 seen = lerp(dark.rgb, bright.rgb, amount);
+    // Blush: a soft pink spot on both cheeks. cheek is x, y, unused, strength.
+    float2 from_cheek = (float2(abs(p.rest.x), p.rest.y) - cheek.xy) / float2(0.023, 0.012);
+    float pink = blushes * cheek.w * 0.5 * exp(-dot(from_cheek, from_cheek)) * step(p.rest.z, 0);
+    seen = lerp(seen, float3(1.0, 0.45, 0.46) * bright.a, pink);
+    return float4(seen, bright.a);
+}
+float4 outline_pixel(Point p) : SV_Target {
+    float4 t = solid(lit_map.Sample(smooth_sampler, p.uv), color);
+    return float4(outline.rgb * t.a, t.a);
+}
+"#;
+
+const SAMPLES: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC { Count: 4, Quality: 0 };
+/// The size of the bone list in the shader.
+pub const MAX_BONES: usize = 256;
+
+#[repr(C)]
+struct FrameData {
+    camera: Mat4,
+    light: Vec4,
+    cheek: Vec4,
+}
+
+#[repr(C)]
+struct Look {
+    color: Vec4,
+    shade: Vec4,
+    outline: Vec4,
+    cutoff: f32,
+    shift: f32,
+    toony: f32,
+    width: f32,
+    blushes: f32,
+    unused: [f32; 3],
+}
+
+struct Paint {
+    look: ID3D11Buffer,
+    textures: [Option<ID3D11ShaderResourceView>; 2],
+    blended: bool,
+    two_sided: bool,
+    outlined: bool,
+}
+
+struct Shape {
+    points: ID3D11Buffer,
+    indices: ID3D11Buffer,
+    bones: ID3D11Buffer,
+}
+
+/// Everything that depends on the picture size.
+struct Canvas {
+    width: u32,
+    height: u32,
+    smooth: ID3D11Texture2D,
+    target: ID3D11RenderTargetView,
+    depth: ID3D11DepthStencilView,
+    plain: ID3D11Texture2D,
+    readable: ID3D11Texture2D,
+}
+
+pub struct Gpu {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    body: (ID3D11VertexShader, ID3D11PixelShader),
+    outline: (ID3D11VertexShader, ID3D11PixelShader),
+    layout: ID3D11InputLayout,
+    sampler: ID3D11SamplerState,
+    blend: ID3D11BlendState,
+    solid_depth: ID3D11DepthStencilState,
+    blended_depth: ID3D11DepthStencilState,
+    /// Hide the back, hide nothing, hide the front.
+    sides: [ID3D11RasterizerState; 3],
+    frame: ID3D11Buffer,
+    paints: Vec<Paint>,
+    shapes: Vec<Shape>,
+    /// Mesh and part, in drawing order.
+    order: Vec<(usize, usize)>,
+    canvas: Option<Canvas>,
+}
+
+/// Takes the object that a Direct3D call has just created.
+fn made<T>(slot: Option<T>) -> Result<T> {
+    slot.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+}
+
+fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+    let (mut code, mut errors) = (None, None);
+    unsafe {
+        D3DCompile(SHADERS.as_ptr() as *const c_void, SHADERS.len(), None, None, None, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mut code, Some(&mut errors))?;
+    }
+    made(code)
+}
+
+fn bytes(blob: &ID3DBlob) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }
+}
+
+fn buffer<T>(device: &ID3D11Device, data: &[T], kind: D3D11_BIND_FLAG) -> Result<ID3D11Buffer> {
+    let desc = D3D11_BUFFER_DESC { ByteWidth: std::mem::size_of_val(data) as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: kind.0 as u32, ..Default::default() };
+    let data = D3D11_SUBRESOURCE_DATA { pSysMem: data.as_ptr() as *const c_void, ..Default::default() };
+    let mut out = None;
+    unsafe { device.CreateBuffer(&desc, Some(&data), Some(&mut out))? };
+    made(out)
+}
+
+fn texture(device: &ID3D11Device, context: &ID3D11DeviceContext, map: &Pixmap) -> Result<ID3D11ShaderResourceView> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: map.width(),
+        Height: map.height(),
+        MipLevels: 0,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+        MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+        ..Default::default()
+    };
+    let (mut texture, mut view) = (None, None);
+    unsafe {
+        device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+        let texture = made(texture)?;
+        context.UpdateSubresource(&texture, 0, None, map.data().as_ptr() as *const c_void, map.width() * 4, 0);
+        device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+        let view = made(view)?;
+        context.GenerateMips(&view);
+        Ok(view)
+    }
+}
+
+impl Gpu {
+    pub fn new(model: &Model, file: &[u8]) -> Result<Gpu> {
+        Self::with_driver(model, file, D3D_DRIVER_TYPE_HARDWARE).or_else(|_| Self::with_driver(model, file, D3D_DRIVER_TYPE_WARP))
+    }
+
+    pub fn with_driver(model: &Model, file: &[u8], driver: D3D_DRIVER_TYPE) -> Result<Gpu> {
+        let (mut device, mut context) = (None, None);
+        unsafe {
+            D3D11CreateDevice(None, driver, Default::default(), D3D11_CREATE_DEVICE_SINGLETHREADED, Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
+            let (device, context) = (made(device)?, made(context)?);
+
+            let shaders = |vertex: PCSTR, pixel: PCSTR| -> Result<_> {
+                let (vertex, pixel) = (compile(vertex, s!("vs_5_0"))?, compile(pixel, s!("ps_5_0"))?);
+                let (mut v, mut p) = (None, None);
+                device.CreateVertexShader(bytes(&vertex), None, Some(&mut v))?;
+                device.CreatePixelShader(bytes(&pixel), None, Some(&mut p))?;
+                Ok(((made(v)?, made(p)?), vertex))
+            };
+            let (body, code) = shaders(s!("body_vertex"), s!("body_pixel"))?;
+            let (outline, _) = shaders(s!("outline_vertex"), s!("outline_pixel"))?;
+
+            let element = |name: PCSTR, format, offset| D3D11_INPUT_ELEMENT_DESC { SemanticName: name, Format: format, AlignedByteOffset: offset as u32, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, ..Default::default() };
+            let mut layout = None;
+            device.CreateInputLayout(
+                &[
+                    element(s!("POSITION"), DXGI_FORMAT_R32G32B32_FLOAT, std::mem::offset_of!(Vertex, position)),
+                    element(s!("NORMAL"), DXGI_FORMAT_R32G32B32_FLOAT, std::mem::offset_of!(Vertex, normal)),
+                    element(s!("TEXCOORD"), DXGI_FORMAT_R32G32_FLOAT, std::mem::offset_of!(Vertex, uv)),
+                    element(s!("JOINTS"), DXGI_FORMAT_R16G16B16A16_UINT, std::mem::offset_of!(Vertex, joints)),
+                    element(s!("WEIGHTS"), DXGI_FORMAT_R32G32B32A32_FLOAT, std::mem::offset_of!(Vertex, weights)),
+                ],
+                bytes(&code),
+                Some(&mut layout),
+            )?;
+
+            let mut sampler = None;
+            let wrap = D3D11_TEXTURE_ADDRESS_WRAP;
+            device.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_ANISOTROPIC, AddressU: wrap, AddressV: wrap, AddressW: wrap, MaxAnisotropy: 4, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut sampler))?;
+
+            let mut blend_desc = D3D11_BLEND_DESC::default();
+            blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut blend = None;
+            device.CreateBlendState(&blend_desc, Some(&mut blend))?;
+
+            let depth = |write| {
+                let mut out = None;
+                device.CreateDepthStencilState(&D3D11_DEPTH_STENCIL_DESC { DepthEnable: true.into(), DepthWriteMask: write, DepthFunc: D3D11_COMPARISON_LESS_EQUAL, ..Default::default() }, Some(&mut out))?;
+                made(out)
+            };
+            let side = |hidden| {
+                let mut out = None;
+                device.CreateRasterizerState(&D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: hidden, FrontCounterClockwise: true.into(), DepthClipEnable: true.into(), MultisampleEnable: true.into(), ..Default::default() }, Some(&mut out))?;
+                made(out)
+            };
+
+            let pictures = made(crate::vrm::textures(file, model))?;
+            let textures = pictures.iter().map(|t| t.as_ref().map(|t| texture(&device, &context, t)).transpose()).collect::<Result<Vec<_>>>()?;
+            // Materials without a picture are plain white.
+            let mut white = Pixmap::new(1, 1).expect("one pixel");
+            white.fill(tiny_skia::Color::WHITE);
+            let white = texture(&device, &context, &white)?;
+            let paint = |m: &Material| -> Result<Paint> {
+                let look = Look { color: m.color, shade: m.shade, outline: m.outline_color, cutoff: m.cutoff, shift: m.shade_shift, toony: m.shade_toony, width: m.outline, blushes: m.face as u8 as f32, unused: [0.0; 3] };
+                let pick = |t: Option<usize>| Some(t.and_then(|t| textures[t].as_ref()).unwrap_or(&white).clone());
+                Ok(Paint { look: buffer(&device, &[look], D3D11_BIND_CONSTANT_BUFFER)?, textures: [pick(m.texture), pick(m.shade_texture)], blended: m.blended, two_sided: m.two_sided, outlined: m.outline > 0.0 && !m.blended })
+            };
+            let shape = |m: &Mesh| -> Result<Shape> {
+                Ok(Shape {
+                    points: buffer(&device, &m.vertices, D3D11_BIND_VERTEX_BUFFER)?,
+                    indices: buffer(&device, &m.indices, D3D11_BIND_INDEX_BUFFER)?,
+                    bones: buffer(&device, &[Mat4::IDENTITY; MAX_BONES], D3D11_BIND_CONSTANT_BUFFER)?,
+                })
+            };
+            let mut order: Vec<_> = model.meshes.iter().enumerate().flat_map(|(m, mesh)| (0..mesh.parts.len()).map(move |p| (m, p))).collect();
+            order.sort_by_key(|&(m, p)| model.materials[model.meshes[m].parts[p].material].order);
+
+            Ok(Gpu {
+                body,
+                outline,
+                layout: made(layout)?,
+                sampler: made(sampler)?,
+                blend: made(blend)?,
+                solid_depth: depth(D3D11_DEPTH_WRITE_MASK_ALL)?,
+                blended_depth: depth(D3D11_DEPTH_WRITE_MASK_ZERO)?,
+                sides: [side(D3D11_CULL_BACK)?, side(D3D11_CULL_NONE)?, side(D3D11_CULL_FRONT)?],
+                frame: buffer(&device, &[FrameData { camera: Mat4::IDENTITY, light: Vec4::ZERO, cheek: Vec4::ZERO }], D3D11_BIND_CONSTANT_BUFFER)?,
+                paints: model.materials.iter().map(paint).collect::<Result<_>>()?,
+                shapes: model.meshes.iter().map(shape).collect::<Result<_>>()?,
+                order,
+                canvas: None,
+                device,
+                context,
+            })
+        }
+    }
+
+    fn canvas(&mut self, width: u32, height: u32) -> Result<()> {
+        if self.canvas.as_ref().is_some_and(|c| (c.width, c.height) == (width, height)) {
+            return Ok(());
+        }
+        self.canvas = None;
+        let texture = |format, samples, bind: i32, usage, cpu: i32| {
+            let desc = D3D11_TEXTURE2D_DESC { Width: width, Height: height, MipLevels: 1, ArraySize: 1, Format: format, SampleDesc: samples, Usage: usage, BindFlags: bind as u32, CPUAccessFlags: cpu as u32, MiscFlags: 0 };
+            let mut out = None;
+            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut out))? };
+            made(out)
+        };
+        let one = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+        let smooth = texture(DXGI_FORMAT_R8G8B8A8_UNORM, SAMPLES, D3D11_BIND_RENDER_TARGET.0, D3D11_USAGE_DEFAULT, 0)?;
+        let depth = texture(DXGI_FORMAT_D32_FLOAT, SAMPLES, D3D11_BIND_DEPTH_STENCIL.0, D3D11_USAGE_DEFAULT, 0)?;
+        let (mut target, mut depth_view) = (None, None);
+        unsafe {
+            self.device.CreateRenderTargetView(&smooth, None, Some(&mut target))?;
+            self.device.CreateDepthStencilView(&depth, None, Some(&mut depth_view))?;
+        }
+        self.canvas = Some(Canvas {
+            width,
+            height,
+            target: made(target)?,
+            depth: made(depth_view)?,
+            plain: texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_DEFAULT, 0)?,
+            readable: texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0)?,
+            smooth,
+        });
+        Ok(())
+    }
+
+    /// Replaces the points of a mesh, after the face has changed.
+    pub fn reshape(&self, mesh: usize, points: &[Vertex]) {
+        unsafe { self.context.UpdateSubresource(&self.shapes[mesh].points, 0, None, points.as_ptr() as *const c_void, 0, 0) };
+    }
+
+    /// Draws her into `map`. `full_height` is the height of the whole view: a shorter map shows its top.
+    pub fn draw(&mut self, model: &Model, camera: Mat4, light: Vec3, cheek: Vec4, bones: &[[Mat4; MAX_BONES]], map: &mut Pixmap, full_height: f32) -> Result<()> {
+        // Always her full height: a new canvas for every step of standing up would be slow.
+        self.canvas(map.width(), (full_height as u32).max(map.height()))?;
+        let Some(canvas) = &self.canvas else { return Ok(()) };
+        let c = &self.context;
+        unsafe {
+            let data = FrameData { camera, light: light.normalize().extend(0.0), cheek };
+            c.UpdateSubresource(&self.frame, 0, None, &data as *const _ as *const c_void, 0, 0);
+            for (shape, bones) in self.shapes.iter().zip(bones) {
+                c.UpdateSubresource(&shape.bones, 0, None, bones.as_ptr() as *const c_void, 0, 0);
+            }
+            c.ClearRenderTargetView(&canvas.target, &[0.0; 4]);
+            c.ClearDepthStencilView(&canvas.depth, D3D11_CLEAR_DEPTH.0 as u32, 1.0, 0);
+            c.OMSetRenderTargets(Some(&[Some(canvas.target.clone())]), &canvas.depth);
+            c.OMSetBlendState(&self.blend, None, u32::MAX);
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: canvas.width as f32, Height: full_height, MinDepth: 0.0, MaxDepth: 1.0 }]));
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c.IASetInputLayout(&self.layout);
+            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            for &(m, p) in &self.order {
+                let (shape, part) = (&self.shapes[m], &model.meshes[m].parts[p]);
+                let paint = &self.paints[part.material];
+                c.IASetVertexBuffers(0, 1, Some(&Some(shape.points.clone())), Some(&(size_of::<Vertex>() as u32)), Some(&0));
+                c.IASetIndexBuffer(&shape.indices, DXGI_FORMAT_R32_UINT, 0);
+                let constants = [Some(self.frame.clone()), Some(paint.look.clone()), Some(shape.bones.clone())];
+                c.VSSetConstantBuffers(0, Some(&constants));
+                c.PSSetConstantBuffers(0, Some(&constants));
+                c.PSSetShaderResources(0, Some(&paint.textures));
+                c.OMSetDepthStencilState(if paint.blended { &self.blended_depth } else { &self.solid_depth }, 0);
+                let pass = |shaders: &(ID3D11VertexShader, ID3D11PixelShader), side: usize| {
+                    c.VSSetShader(&shaders.0, None);
+                    c.PSSetShader(&shaders.1, None);
+                    c.RSSetState(&self.sides[side]);
+                    c.DrawIndexed(part.count, part.start, 0);
+                };
+                pass(&self.body, paint.two_sided as usize);
+                if paint.outlined {
+                    pass(&self.outline, 2);
+                }
+            }
+            c.ResolveSubresource(&canvas.plain, 0, &canvas.smooth, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+            let seen = D3D11_BOX { left: 0, top: 0, front: 0, right: map.width(), bottom: map.height(), back: 1 };
+            c.CopySubresourceRegion(&canvas.readable, 0, 0, 0, 0, &canvas.plain, 0, Some(&seen));
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            c.Map(&canvas.readable, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let row = canvas.width as usize * 4;
+            for (y, to) in map.data_mut().chunks_exact_mut(row).enumerate() {
+                let from = (mapped.pData as *const u8).add(y * mapped.RowPitch as usize);
+                std::ptr::copy_nonoverlapping(from, to.as_mut_ptr(), row);
+            }
+            c.Unmap(&canvas.readable, 0);
+            self.device.GetDeviceRemovedReason()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_software(&self) -> bool {
+        use windows::{core::Interface, Win32::Graphics::Dxgi::IDXGIDevice};
+        let name = || unsafe { self.device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc() };
+        name().is_ok_and(|d| d.VendorId == 0x1414) // Microsoft
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draws_a_t_pose_on_card_and_in_software() {
+        let file = include_bytes!("../model/companion.vrm");
+        let model = crate::vrm::load(file).unwrap();
+        let camera = Mat4::perspective_rh(0.45, 0.6, 0.1, 20.0) * Mat4::look_at_rh(Vec3::new(0.0, 0.85, -4.0), Vec3::new(0.0, 0.85, 0.0), Vec3::Y);
+        let bones = vec![[Mat4::IDENTITY; MAX_BONES]; model.meshes.len()];
+        for (name, gpu) in [("card", Gpu::new(&model, file)), ("software", Gpu::with_driver(&model, file, D3D_DRIVER_TYPE_WARP))] {
+            let mut gpu = gpu.unwrap();
+            let mut map = Pixmap::new(600, 1000).unwrap();
+            for _ in 0..3 {
+                gpu.draw(&model, camera, Vec3::new(0.2, 0.4, -1.0), Vec4::ZERO, &bones, &mut map, 1000.0).unwrap();
+            }
+            println!("{name}: software renderer {}", gpu.is_software());
+            assert_eq!(map.pixel(3, 3).unwrap().alpha(), 0);
+            assert_eq!(map.pixel(300, 500).unwrap().alpha(), 255);
+            map.save_png(format!("target/tpose-{name}.png")).unwrap();
+        }
+    }
+}
