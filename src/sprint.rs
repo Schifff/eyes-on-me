@@ -82,6 +82,24 @@ impl Coach {
     }
 }
 
+/// Recognises the same offence again. Discord starts in several steps, and some programs ask whether to
+/// save: closing them takes a few tries, but it is still only one offence.
+#[derive(Default)]
+pub struct Offences {
+    last: Option<(String, u64)>,
+}
+
+const SAME_MS: u64 = 8_000;
+
+impl Offences {
+    /// True if this is a new one. Times are in milliseconds.
+    pub fn is_new(&mut self, what: &str, now: u64) -> bool {
+        let same = self.last.as_ref().is_some_and(|(last, at)| last == what && now - at < SAME_MS);
+        self.last = Some((what.to_string(), now));
+        !same
+    }
+}
+
 /// Time for endless feeds, like the YouTube start page. Looking for a lecture is fine, scrolling is not.
 /// It fills up while you are there, and empties slowly while you do something else.
 #[derive(Default)]
@@ -152,6 +170,16 @@ mod tests {
         (0..3).for_each(|t| { c.strike(t); });
         assert_eq!(c.tick(EXPIRES + 3, false), None);
         assert!(c.progress().is_none());
+    }
+
+    #[test]
+    fn one_stubborn_program_is_one_offence() {
+        let mut o = Offences::default();
+        // It stays open for a minute and is told to close every 1.5 seconds.
+        assert_eq!((0..40).filter(|i| o.is_new("editor.exe", i * 1500)).count(), 1);
+        assert!(o.is_new("discord.exe", 60_000), "something else");
+        assert!(o.is_new("editor.exe", 61_000));
+        assert!(o.is_new("editor.exe", 61_000 + SAME_MS), "opened again later");
     }
 
     #[test]

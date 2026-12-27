@@ -29,7 +29,7 @@ use keeper::{Leaving, Reply};
 use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
 use night::{Event, Night};
 use rules::Rules;
-use sprint::{Coach, Feed, News};
+use sprint::{Coach, Feed, News, Offences};
 use video::{Page, Question, Scout};
 use voice::Speech;
 use std::{cell::RefCell, collections::HashMap, fs, io, path::PathBuf, rc::Rc, mem::{size_of, zeroed}, ptr::{null, null_mut}};
@@ -66,6 +66,8 @@ const NAG_MS: u64 = 12_000;
 const HIDE_MS: u64 = 60 * 60 * 1000;
 const CALL_CHECK_MS: u64 = 2_000;
 
+/// Looking up a page takes up to about ten seconds on a bad line.
+const ASK_AGAIN_MS: u64 = 15_000;
 /// How often she looks for something banned in front.
 const GUARD_MS: u64 = 200;
 /// Pause after closing something, so that a slow browser is not told twice and loses another tab.
@@ -134,6 +136,7 @@ struct Rest {
     escape_since: Option<u64>,
     /// The space bar or mouse button was down in the last tick.
     tapping: bool,
+    next_keyboard: u64,
     /// The window you were using, to give it back afterwards.
     before: HWND,
 }
@@ -151,7 +154,9 @@ struct App {
     scout: Scout,
     /// What she found out about pages, by title.
     pages: HashMap<String, Rc<Page>>,
-    asked: String,
+    /// The page she is finding out about, and since when.
+    asked: (String, u64),
+    offences: Offences,
     apps: Apps,
     rules: Rules,
     /// What she learned from your corrections.
@@ -275,7 +280,8 @@ fn run() {
             next_guard: 0,
             scout: Scout::start(),
             pages: HashMap::new(),
-            asked: String::new(),
+            asked: (String::new(), 0),
+            offences: Offences::default(),
             apps: Apps::default(),
             lessons: rules.lessons(),
             rules,
@@ -343,7 +349,11 @@ unsafe extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }),
         TRAY_MESSAGE if matches!(lp as u32, WM_LBUTTONUP | WM_RBUTTONUP) => tray_menu(hwnd),
         // Windows is shutting down or you are signing out
-        WM_ENDSESSION if wp != 0 => save(),
+        WM_ENDSESSION if wp != 0 => {
+            save();
+            // Windows would end her anyway. This way the keeper knows that it is not a crash.
+            TerminateProcess(GetCurrentProcess(), 0);
+        }
         WM_DESTROY => {
             voice::silence();
             save();
@@ -736,6 +746,12 @@ impl App {
             self.next_second = self.now + 1000;
             self.watch_the_clock();
         }
+        while let Ok(answer) = self.scout.answers.try_recv() {
+            if self.pages.len() > 500 {
+                self.pages.clear();
+            }
+            self.pages.insert(answer.title, Rc::new(answer.page));
+        }
         let visible = !self.is_hidden();
         if visible != self.visible {
             self.visible = visible;
@@ -761,12 +777,6 @@ impl App {
             self.escape_since = None;
             journal::note("you quit at once by holding Esc");
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
-        }
-        while let Ok(answer) = self.scout.answers.try_recv() {
-            if self.pages.len() > 500 {
-                self.pages.clear();
-            }
-            self.pages.insert(answer.title, Rc::new(answer.page));
         }
         if self.rest.is_none() && self.now >= self.next_guard {
             self.next_guard = self.now + GUARD_MS;
@@ -1060,8 +1070,10 @@ impl App {
     /// in the evening it is nobody's business what you look at.
     fn look_up(&mut self, front: &Front, doubtful: bool) -> Option<Rc<Page>> {
         let title = mood::page_title(&front.title);
-        if !self.pages.contains_key(&title) && self.asked != title && mood::is_working_hour(unsafe { local_time() }.wHour) {
-            self.asked = title.clone();
+        // An answer can get lost when you change pages at that moment, so ask again after a while.
+        let waiting = self.asked.0 == title && self.now - self.asked.1 < ASK_AGAIN_MS;
+        if !self.pages.contains_key(&title) && !waiting && mood::is_working_hour(unsafe { local_time() }.wHour) {
+            self.asked = (title.clone(), self.now);
             self.scout.ask(Question { window: front.window as isize, title: title.clone(), doubtful });
         }
         self.pages.get(&title).cloned()
@@ -1119,7 +1131,9 @@ impl App {
                 let rule = rules::app(&front.path);
                 let known = self.rules.get(&rule);
                 let name = front.exe().trim_end_matches(".exe").to_string();
-                self.guessed = Some(Guessed { rule, name, words: apps::describe(&front.path) });
+                if self.guessed.as_ref().is_none_or(|g| g.rule != rule) {
+                    self.guessed = Some(Guessed { rule, name, words: apps::describe(&front.path) });
+                }
                 match known {
                     Some(true) => Activity::Work,
                     Some(false) => Activity::Fun,
@@ -1141,10 +1155,12 @@ impl App {
         let activity = self.judge(&front);
         let browser = front.is_browser();
         // In a sprint everything that is not work is put away. That loses nothing.
-        let puts_away = activity == Activity::Unknown && self.coach.progress().is_some() && !front.is("focus-companion.exe") && !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\");
+        let puts_away = activity == Activity::Unknown && self.visible && self.coach.progress().is_some() && !front.is("focus-companion.exe") && !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\");
         if puts_away {
             self.next_guard = self.now + CLOSE_PAUSE_MS;
-            journal::note(&format!("put away during a sprint: {}", front.exe()));
+            if self.offences.is_new(front.exe(), self.now) {
+                journal::note(&format!("put away during a sprint: {}", front.exe()));
+            }
             ShowWindowAsync(front.window, SW_MINIMIZE);
             return;
         }
@@ -1164,13 +1180,17 @@ impl App {
             PostMessageW(front.window, WM_CLOSE, 0, 0) != 0
         };
         self.next_guard = self.now + CLOSE_PAUSE_MS;
+        let what = if browser { mood::page_title(&front.title) } else { front.exe().to_string() };
+        if !self.offences.is_new(&what, self.now) {
+            return;
+        }
         // Opening it again and again must not cut every sentence short.
         let speaking = self.now < self.anger_until && self.speech.is_some();
         self.anger_until = self.now + ANGER_MS;
         (self.joy_until, self.pet_until) = (0, 0);
         self.companion.caught();
         journal::note(&format!("{} {activity:?}: {} | {}", if closed { "closed" } else { "could not close" }, front.exe(), front.title));
-        if self.coach.strike(self.now / 1000) {
+        if self.visible && self.coach.strike(self.now / 1000) {
             journal::note("a sprint begins");
             self.say(sprint::START);
             self.return_to_work();
@@ -1197,7 +1217,7 @@ impl App {
             Due::Long => exercise::LONG,
         };
         journal::note(if due == Due::Short { "break: eye exercises" } else { "break: stand up" });
-        self.rest = Some(Rest { session: Session::new(steps), moment: None, started: self.now, last: self.now, escape_since: None, tapping: true, before: GetForegroundWindow() });
+        self.rest = Some(Rest { session: Session::new(steps), moment: None, started: self.now, last: self.now, escape_since: None, tapping: true, next_keyboard: self.now + 500, before: GetForegroundWindow() });
         let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
         let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
         SetLayeredWindowAttributes(self.curtain, 0, 0, LWA_ALPHA);
@@ -1235,6 +1255,13 @@ impl App {
             listening,
         };
         rest.tapping = down;
+        // Your taps must not end up in the document behind the dark screen.
+        if self.now >= rest.next_keyboard {
+            rest.next_keyboard = self.now + 500;
+            if GetForegroundWindow() != self.curtain {
+                take_keyboard(self.curtain);
+            }
+        }
         let dt = ((self.now - rest.last) as f32 / 1000.0).min(0.2) * test_speed();
         rest.last = self.now;
         match rest.session.tick(dt, &you) {
