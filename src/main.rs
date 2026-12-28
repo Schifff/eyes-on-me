@@ -36,7 +36,7 @@ use draw::{Align, Font, Label};
 use gpu::Gpu;
 use letter::{Letter, Step};
 use keeper::{Leaving, Reply};
-use memory::{Drift, Presence, Temptation, Temptations};
+use memory::{Absence, Drift, Endurance, Presence, Stamina, Temptation, Temptations};
 use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
 use night::{Event, Night};
 use rules::Rules;
@@ -396,6 +396,8 @@ struct App {
     presence: Presence,
     /// When you usually slip, and the hour she has warned you about last.
     weak_hours: Vec<u16>,
+    stamina: Stamina,
+    absence: Absence,
     weak_hours_of: u32,
     warned: Option<u16>,
     night: Night,
@@ -574,6 +576,8 @@ fn run() {
             drift: Drift::default(),
             presence: Presence::default(),
             weak_hours: Vec::new(),
+            stamina: Stamina::read(&fs::read_to_string(stamina_path()).unwrap_or_default()),
+            absence: Absence::default(),
             weak_hours_of: 0,
             warned: None,
             night: Night::default(),
@@ -773,6 +777,10 @@ fn save_path() -> PathBuf {
 /// One line for every day that is over.
 fn history_path() -> PathBuf {
     journal::file("-history")
+}
+
+fn stamina_path() -> PathBuf {
+    journal::file("-stamina")
 }
 
 fn day_path() -> PathBuf {
@@ -1745,8 +1753,14 @@ impl App {
         if away > 0 {
             self.companion.take_back(away);
             self.coach.take_back(away);
+            self.stamina.take_back(away);
             self.day.worked = self.day.worked.saturating_sub(away);
         }
+        let back = self.absence.tick(idle);
+        if back {
+            self.stamina.rested();
+        }
+        let endurance = (self.companion.worked != before).then(|| self.stamina.work()).flatten();
         if self.day.worked % 60 == 59 {
             let _ = fs::write(day_path(), self.day.write());
         }
@@ -1770,6 +1784,18 @@ impl App {
             self.say(mood::line(mood, activity, self.said_count));
             self.said_count += 1;
             self.spoken_mood = mood;
+        } else if let Some(endurance) = endurance.filter(|_| working_hour && finished) {
+            let turn = self.said_count;
+            self.said_count += 1;
+            self.say(match endurance {
+                Endurance::Soon => memory::SOON[turn % memory::SOON.len()],
+                Endurance::Longer => memory::LONGER[turn % memory::LONGER.len()],
+            });
+            self.gesture = Some((if endurance == Endurance::Soon { Gesture::Lean } else { Gesture::Wink }, self.now));
+        } else if back && working_hour && finished {
+            self.say(memory::BACK[self.said_count % memory::BACK.len()]);
+            self.said_count += 1;
+            self.gesture = Some((Gesture::Beckon, self.now));
         } else if working_hour && idle < 60 && finished && self.weak_hours.contains(&now.wHour) && self.warned != Some(now.wHour) {
             self.warned = Some(now.wHour);
             self.say(memory::WEAK_HOUR[now.wDay as usize % memory::WEAK_HOUR.len()]);
@@ -2091,6 +2117,11 @@ impl App {
         let address = self.seen.get(&id).map(|s| s.answer.address.clone()).filter(|a| browser && !a.is_empty() && !a.starts_with("about:"));
         let remark = self.temptations.caught(Temptation::of(activity, address.as_deref().unwrap_or(if browser { &front.title } else { front.exe() }), browser), self.day.date, self.said_count);
         journal::note(&format!("{} {activity:?}: {} | {}", if closed { "closed" } else { "could not close" }, front.exe(), mood::title_for_diary(&front.title)));
+        let usual = self.stamina.usual();
+        if let Some(worked) = self.stamina.slipped() {
+            journal::note(&format!("  that was after {} min of work{}", worked / 60, usual.map_or(String::new(), |u| format!(", usually it is {}", u / 60))));
+            let _ = fs::write(stamina_path(), self.stamina.write());
+        }
         let calm = cfg!(debug_assertions) && std::env::var_os("TEST_CALM").is_some(); // no sprints while measuring
         if self.visible && !calm && self.coach.strike(self.now / 1000) {
             journal::note("a sprint begins");

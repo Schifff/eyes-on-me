@@ -52,11 +52,18 @@ const OFTEN: [&str; 3] = ["You keep coming back to this. Put your phone away as 
 pub const WEAK_HOUR: [&str; 2] = ["This is the hour when you usually get weak. Not today.", "I know what you do around this time. Don't even try."];
 pub const DRIFTING: [&str; 3] = ["Ten minutes, and nothing done. Whatever that is, wrap it up.", "You're drifting, darling. Come back to me. Back to work.", "Nice little detour. It ends now."];
 
+/// Just before the moment when you usually give in.
+pub const SOON: [&str; 3] = ["About now you usually slip. Prove me wrong.", "You get restless about now. Stay with me.", "I know that look. Five more minutes, then five more."];
+/// You have held out clearly longer than usual.
+pub const LONGER: [&str; 2] = ["Longer than usual, and still working. I'm impressed.", "Look at you, still going. I could get used to this."];
+/// You were away from the desk for a while.
+pub const BACK: [&str; 3] = ["There you are. I was about to come and get you. Sit.", "Finally. I don't like waiting for you, darling.", "Back at my desk? Good. Hands on the keyboard."];
+
 /// Everything she can say here, and whether she is annoyed.
 #[cfg(test)]
 pub fn lines() -> Vec<(&'static str, bool)> {
     let first = ALL.into_iter().filter(|t| *t != Temptation::Other).flat_map(|t| t.first()).copied();
-    first.chain(AGAIN).chain(OFTEN).map(|l| (l, true)).chain(WEAK_HOUR.into_iter().chain(DRIFTING).map(|l| (l, false))).collect()
+    first.chain(AGAIN).chain(OFTEN).map(|l| (l, true)).chain(WEAK_HOUR.into_iter().chain(DRIFTING).chain(SOON).chain(BACK).map(|l| (l, false))).collect()
 }
 
 /// How often you tried what today.
@@ -150,6 +157,96 @@ impl Presence {
     }
 }
 
+#[derive(PartialEq, Debug)]
+pub enum Endurance {
+    /// You usually give in soon after this.
+    Soon,
+    Longer,
+}
+
+/// How long you work before something tempts you. She learns it, and steps in shortly before.
+#[derive(Default)]
+pub struct Stamina {
+    /// The last ones, in seconds of work.
+    spans: Vec<u32>,
+    worked: u32,
+}
+
+impl Stamina {
+    const KEPT: usize = 15;
+    /// With fewer she knows nothing about you yet.
+    const ENOUGH: usize = 5;
+    /// Trying the same thing again at once says nothing about how long you can work.
+    const SHORTEST: u32 = 3 * 60;
+    /// Below this she would talk all the time.
+    const WORTH_SAYING: u32 = 10 * 60;
+
+    pub fn read(text: &str) -> Stamina {
+        let spans: Vec<u32> = text.split_whitespace().filter_map(|n| n.parse().ok()).filter(|n| (Self::SHORTEST..24 * 3_600).contains(n)).collect();
+        Stamina { spans: spans[spans.len().saturating_sub(Self::KEPT)..].to_vec(), worked: 0 }
+    }
+
+    pub fn write(&self) -> String {
+        self.spans.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The middle one, so that a single very good or very bad stretch does not count much.
+    pub fn usual(&self) -> Option<u32> {
+        let mut spans = self.spans.clone();
+        spans.sort_unstable();
+        (spans.len() >= Self::ENOUGH).then(|| spans[spans.len() / 2])
+    }
+
+    /// You worked for another second.
+    pub fn work(&mut self) -> Option<Endurance> {
+        self.worked += 1;
+        let usual = self.usual().filter(|&u| u >= Self::WORTH_SAYING)?;
+        match self.worked {
+            w if w == usual / 10 * 9 => Some(Endurance::Soon),
+            w if w == usual / 10 * 15 => Some(Endurance::Longer),
+            _ => None,
+        }
+    }
+
+    /// Something tempted you. Gives how long you had worked, if that says anything.
+    pub fn slipped(&mut self) -> Option<u32> {
+        let worked = std::mem::take(&mut self.worked);
+        if worked < Self::SHORTEST {
+            return None;
+        }
+        self.spans.push(worked);
+        if self.spans.len() > Self::KEPT {
+            self.spans.remove(0);
+        }
+        Some(worked)
+    }
+
+    pub fn take_back(&mut self, secs: u32) {
+        self.worked = self.worked.saturating_sub(secs);
+    }
+
+    /// After a real pause you start fresh.
+    pub fn rested(&mut self) {
+        self.worked = 0;
+    }
+}
+
+/// Notices that you come back after a longer time away.
+#[derive(Default)]
+pub struct Absence {
+    gone: bool,
+}
+
+impl Absence {
+    const LONG: u32 = 10 * 60;
+
+    /// Call once per second. True in the moment you are back.
+    pub fn tick(&mut self, idle: u32) -> bool {
+        self.gone |= idle >= Self::LONG;
+        idle < 5 && std::mem::take(&mut self.gone)
+    }
+}
+
 /// Seconds you were busy with things that are neither banned nor work.
 #[derive(Default)]
 pub struct Drift {
@@ -188,6 +285,40 @@ impl Drift {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learns_how_long_you_hold_out() {
+        let mut s = Stamina::default();
+        let work = |s: &mut Stamina, secs: u32| (1..=secs).filter_map(|i| Some((i, s.work()?))).collect::<Vec<_>>();
+        for minutes in [20, 25, 2, 30, 22, 90] {
+            assert_eq!(work(&mut s, minutes * 60), [], "she does not know you yet");
+            assert_eq!(s.slipped().is_some(), minutes > 3);
+        }
+        assert_eq!(s.usual(), Some(25 * 60));
+        // One warning shortly before, one praise long after, and nothing else.
+        assert_eq!(work(&mut s, 60 * 60), [(1_350, Endurance::Soon), (2_250, Endurance::Longer)]);
+        s.rested();
+        assert_eq!(s.slipped(), None);
+        assert_eq!(work(&mut s, 1_349), []);
+        s.take_back(120);
+        assert_eq!(work(&mut s, 121).last(), Some(&(121, Endurance::Soon)), "time away does not count");
+        // It survives a restart, and nonsense in the file does no harm.
+        assert_eq!(Stamina::read(&s.write()).usual(), Some(25 * 60));
+        assert_eq!(Stamina::read("abc -5 0 99999999 1200").spans, [1_200]);
+        // Somebody who slips every five minutes is not talked to all the time.
+        let mut short = Stamina::read("300 300 300 300 300 300");
+        assert_eq!(work(&mut short, 3_600), []);
+        (0..40).for_each(|_| { work(&mut short, 600); short.slipped(); });
+        assert_eq!(short.spans.len(), Stamina::KEPT);
+    }
+
+    #[test]
+    fn greets_you_once_when_you_are_back() {
+        let mut a = Absence::default();
+        assert!(!(0..599).any(|i| a.tick(i)) && !a.tick(0), "a short pause");
+        assert!(!(0..2_000).any(|i| a.tick(i)));
+        assert!(a.tick(1) && !a.tick(0));
+    }
 
     #[test]
     fn knows_what_tempts_you() {

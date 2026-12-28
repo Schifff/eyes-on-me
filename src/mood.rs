@@ -386,6 +386,7 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
     all.extend(CLOSED.map(|l| (l, Tone::Angry)));
     all.extend(TOUCHED.map(|l| (l, Tone::Proud)));
     all.extend(crate::memory::lines().into_iter().map(|(l, annoyed)| (l, if annoyed { Tone::Annoyed } else { Tone::Calm })));
+    all.extend(crate::memory::LONGER.map(|l| (l, Tone::Proud)));
     all.extend(SESSION_PRAISE.map(|p| (p.1, Tone::Happy)));
     // The shop is not recorded while it is closed.
     if COINS && !cfg!(test) {
