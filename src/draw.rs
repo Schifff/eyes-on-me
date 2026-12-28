@@ -99,6 +99,63 @@ pub fn hearts(map: &mut Pixmap, scale: f32, seconds: f32) {
     }
 }
 
+/// Size of the report card.
+pub const CARD: (f32, f32) = (250.0, 300.0);
+
+/// A text on one of her pictures.
+pub struct Label<'a> {
+    pub text: &'a str,
+    /// Left, top, right, bottom. What is painted there must be solid.
+    pub area: [f32; 4],
+    pub size: f32,
+    pub rgb: u32,
+    pub font: Font,
+    pub align: Align,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Font {
+    Normal,
+    Bold,
+    /// Like written by hand.
+    Pen,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Align {
+    Left,
+    Right,
+    Middle,
+}
+
+/// The paper of the report card, with a red ring for the grade.
+pub fn card(map: &mut Pixmap, scale: f32) {
+    let at = Transform::from_scale(scale, scale);
+    let (w, h) = CARD;
+    if let Some(paper) = Rect::from_xywh(2.0, 2.0, w - 4.0, h - 4.0).map(PathBuilder::from_rect) {
+        fill(map, &paper, 0xfffdf6, 0xf6efdf, at);
+        stroke(map, &paper, 0xcdbf9f, 1.2, at);
+    }
+    let mut line = |y: f32, rgb: u32, width: f32| {
+        let mut b = PathBuilder::new();
+        b.move_to(18.0, y);
+        b.line_to(w - 18.0, y);
+        if let Some(path) = b.finish() {
+            stroke(map, &path, rgb, width, at);
+        }
+    };
+    line(46.0, 0xe5486b, 1.6);
+    for y in [78.0, 106.0, 134.0, 162.0] {
+        line(y, 0xe3d9c2, 0.8);
+    }
+    // Drawn twice and not quite round, like with a pen
+    for (rx, ry, turn) in [(34.0, 30.0, -8.0), (32.5, 31.5, 14.0)] {
+        if let Some(ring) = Rect::from_xywh(-rx, -ry, rx * 2.0, ry * 2.0).and_then(PathBuilder::from_oval) {
+            stroke(map, &ring, 0xd9304f, 2.0, at.pre_translate(w / 2.0, 206.0).pre_concat(Transform::from_rotate(turn)));
+        }
+    }
+}
+
 /// Size of the picture of the light.
 pub const LIGHT_SIZE: f32 = 120.0;
 
@@ -168,6 +225,13 @@ mod tests {
                 assert_eq!(map.pixel(x, y).unwrap().alpha(), 255, "text must be inside the bubble");
             }
         }
+    }
+
+    #[test]
+    fn card_is_solid_where_it_is_written_on() {
+        let mut map = Pixmap::new(CARD.0 as u32 * 2, CARD.1 as u32 * 2).unwrap();
+        card(&mut map, 2.0);
+        assert!((10..490).step_by(7).all(|x| (10..590).step_by(7).all(|y| map.pixel(x, y).unwrap().alpha() == 255)));
     }
 
     #[test]

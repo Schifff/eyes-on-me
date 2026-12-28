@@ -33,7 +33,7 @@ const OPENING: &str = "It's eight o'clock. Come here. Time for your report.";
 const CLEAN: &str = "Not one distraction. I love it when you behave.";
 const CAUGHT: &str = "I had to close things far too often. You know which ones.";
 const EYES_GOOD: &str = "And you did your eye exercises properly. Clever boy.";
-const EYES_BAD: &str = "You skipped my eye breaks. Those pretty eyes are mine. Rest them.";
+const EYES_BAD: &str = "You skipped my eye breaks. Those eyes are mine. Rest them.";
 const CAME_BACK: &str = "You slipped, and you got back up. That's what I like in you.";
 const EVENING_OFF: &str = "Now the evening is yours. You've earned it.";
 const TOMORROW: &str = "Tomorrow at eight you make it up to me. Understood?";
@@ -55,7 +55,7 @@ impl Grade {
             Grade::B => "Not bad. But I know what you can do, and this wasn't all of it.",
             Grade::C => "Hmm. I expected more from my man. We'll work on that.",
             Grade::D => "Is that all? I'm not angry. I'm disappointed.",
-            Grade::Nothing => "You didn't work for me at all today. I hope you rested, at least.",
+            Grade::Nothing => "You didn't work for me today. I hope you rested, at least.",
         }
     }
 

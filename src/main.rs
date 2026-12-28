@@ -6,7 +6,6 @@ mod brain;
 mod breaks;
 #[cfg(test)]
 mod chaos;
-#[allow(dead_code)]
 mod day;
 mod draw;
 mod exercise;
@@ -30,6 +29,8 @@ use brain::Lessons;
 use body::{Act, Body, DANCES};
 use breaks::{Breaks, Due};
 use exercise::{Kind, Moment, Next, Session, Show, You};
+use day::{Day, Grade};
+use draw::{Align, Font, Label};
 use gpu::Gpu;
 use keeper::{Leaving, Reply};
 use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
@@ -108,6 +109,7 @@ const MENU_DISTRACTS: usize = 5;
 const MENU_START: usize = 6;
 const MENU_DIARY: usize = 7;
 const MENU_LATER: usize = 8;
+const MENU_REPORT: usize = 9;
 const MENU_DANCE: usize = 100;
 const MENU_GIFT: usize = 200;
 const MENU_TREAT: usize = 300;
@@ -150,6 +152,16 @@ struct Asked {
     last: u64,
 }
 
+/// Her evening report, while she gives it.
+struct Report {
+    grade: Grade,
+    /// What she has not said yet.
+    speech: std::vec::IntoIter<&'static str>,
+    next: u64,
+    /// Set after the last sentence.
+    ends: Option<u64>,
+}
+
 /// Something she had to judge by herself.
 #[derive(Clone)]
 struct Guessed {
@@ -183,6 +195,10 @@ struct App {
     rest: Option<Rest>,
     /// A video is playing in front of you.
     watching_video: bool,
+    /// How your day went, and the report about it.
+    day: Day,
+    report: Option<Report>,
+    card: HWND,
     /// Shows the light to follow during a break.
     light: HWND,
     /// Short breaks so far, so that they take turns.
@@ -300,13 +316,15 @@ fn run() {
         RegisterClassW(&light_class);
         let light = CreateWindowExW(style, light_class.lpszClassName, w!("Light"), WS_POPUP, 0, 0, 0, 0, curtain, null_mut(), instance, null());
         assert!(!light.is_null(), "could not create the light");
+        let card = CreateWindowExW(style, light_class.lpszClassName, w!("Report"), WS_POPUP, 0, 0, 0, 0, curtain, null_mut(), instance, null());
+        assert!(!card.is_null(), "could not create the report card");
 
         let scale = fitting_scale(&work_area());
         let companion = load();
         let body = vrm::load(HER).and_then(Body::new).expect("the model is built in and tested");
         // You see her, but screen shares, recordings and screenshots do not. Debug builds stay
         // capturable, so the drawing can be checked with a screenshot.
-        let private = cfg!(debug_assertions) || [hwnd, curtain, light].iter().all(|&w| SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE) != 0);
+        let private = cfg!(debug_assertions) || [hwnd, curtain, light, card].iter().all(|&w| SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE) != 0);
         let now = GetTickCount64();
         #[cfg(debug_assertions)]
         let breaks = std::env::var("TEST_BREAK").ok().and_then(|n| n.parse().ok()).map_or_else(Breaks::default, Breaks::due);
@@ -318,6 +336,9 @@ fn run() {
             breaks,
             rest: None,
             watching_video: false,
+            day: fs::read_to_string(day_path()).ok().and_then(|t| Day::read(&t)).unwrap_or_default(),
+            report: None,
+            card,
             light,
             breaks_taken: 0,
             next_guard: 0,
@@ -475,6 +496,10 @@ fn save_path() -> PathBuf {
     journal::file("")
 }
 
+fn day_path() -> PathBuf {
+    journal::file("-day")
+}
+
 fn rules_path() -> PathBuf {
     journal::file("-rules")
 }
@@ -496,6 +521,7 @@ fn save() {
         if let Some(app) = app.try_borrow().ok().as_ref().and_then(|a| a.as_ref()) {
             // If this fails, the next minute tries again.
             let _ = write_save(&app.companion);
+            let _ = fs::write(day_path(), app.day.write());
         }
     });
 }
@@ -566,6 +592,7 @@ unsafe fn tray_menu(hwnd: HWND) {
     if may_ask {
         AppendMenuW(menu, MF_STRING, MENU_LATER, w!("15 more minutes, please"));
     }
+    AppendMenuW(menu, MF_STRING, MENU_REPORT, w!("How was I today?"));
     AppendMenuW(menu, if keeper::starts_with_windows() { MF_CHECKED } else { MF_STRING }, MENU_START, w!("Start with Windows"));
     AppendMenuW(menu, MF_STRING, MENU_DIARY, w!("Open her diary"));
     let quit = match waiting {
@@ -811,6 +838,9 @@ impl App {
         if !visible {
             self.next_watch = self.now + 1000;
             self.end_rest();
+            // A call interrupts the report as well.
+            self.report = None;
+            ShowWindow(self.card, SW_HIDE);
             self.last_tick = self.now;
             if self.speech.take().is_some() {
                 voice::silence();
@@ -848,12 +878,20 @@ impl App {
         GetCursorPos(&mut mouse);
         // Joy never hides that you are breaking the rules.
         let exercise = self.rest.as_ref().map(|rest| rest.moment.as_ref().map_or(Show::Standing, |m| m.show));
+        self.go_on_with_report();
+        let reporting = self.report.is_some() && exercise.is_none();
         let joyful = self.now < self.joy_until && self.mood != Mood::Angry && exercise.is_none();
         let petting = self.now < self.pet_until && self.mood != Mood::Angry && exercise.is_none() && !joyful;
         let mood = match exercise {
             Some(Show::Standing) => Mood::Proud,
             Some(_) => Mood::Happy,
             None if self.now < self.anger_until => Mood::Angry,
+            None if reporting => match self.report.as_ref().map(|r| r.grade) {
+                Some(Grade::Star | Grade::A) => Mood::Proud,
+                Some(Grade::B) => Mood::Happy,
+                Some(Grade::C) => Mood::Suspicious,
+                _ => Mood::Disappointed,
+            },
             None if joyful => Mood::Delighted,
             None if petting => Mood::Proud,
             None => self.mood,
@@ -863,7 +901,7 @@ impl App {
             self.mouse = (mouse.x, mouse.y);
             self.lively_until = self.now + 1_500;
         }
-        let acts = exercise.is_some() || joyful || petting || mood == Mood::Angry || self.speech.is_some() || self.rise > 0.0 || self.walked > 0.0;
+        let acts = exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry || self.speech.is_some() || self.rise > 0.0 || self.walked > 0.0;
         if !acts && self.now >= self.lively_until && self.now - self.last_tick < CALM_FRAME_MS {
             return;
         }
@@ -879,6 +917,7 @@ impl App {
         let goal = match mood {
             // Beside the middle, where the light begins
             _ if exercise.is_some() => room * 0.2,
+            _ if reporting => room * 0.35,
             Mood::Angry => ((area.right - width / 2 - mouse.x) as f32).clamp(0.0, room),
             Mood::Delighted => room * 0.4,
             // Beside your mouse, so that it is under her hand
@@ -888,7 +927,7 @@ impl App {
         let away = goal - self.walked;
         // Small movements of your mouse are not worth a walk.
         let near = if self.speed == 0.0 && goal > 0.0 { 60.0 * self.scale } else { 2.0 };
-        let stands = goal > 0.0 || self.walked > 0.0 || mood == Mood::Angry || exercise.is_some() || joyful || petting;
+        let stands = goal > 0.0 || self.walked > 0.0 || mood == Mood::Angry || exercise.is_some() || reporting || joyful || petting;
         let rise = if stands { 1.0 } else { 0.0 };
         self.rise = if (rise - self.rise).abs() < 0.003 { rise } else { self.rise + (rise - self.rise) * (1.0 - (-4.0 * dt).exp()) };
         // She only walks once her feet are on the ground, and slows down before she arrives.
@@ -989,11 +1028,13 @@ impl App {
             }
         }
         self.draw_light(&area);
+        self.draw_card(pos);
         let bubble = (self.now < self.quiet_at || exercise.is_some()) && self.silent;
         if bubble {
             draw::bubble(&mut self.map, self.scale);
         }
-        show(hwnd, &self.map, pos, self.scale, bubble.then_some(self.text.as_str()));
+        let words = Label { text: &self.text, area: draw::TEXT_BOX, size: 14.0, rgb: 0x3a2a4d, font: Font::Bold, align: Align::Middle };
+        show(hwnd, &self.map, pos, self.scale, if bubble { std::slice::from_ref(&words) } else { &[] });
     }
 
     /// The light is a small window of its own, so that moving it costs almost nothing.
@@ -1009,7 +1050,7 @@ impl App {
         draw::light(&mut map, self.scale, *done, *with_you, (self.now % 3_600_000) as f32 / 1000.0);
         let x = area.left + (at.0 * (area.right - area.left) as f32) as i32 - size as i32 / 2;
         let y = area.top + (at.1 * (area.bottom - area.top) as f32) as i32 - size as i32 / 2;
-        show(self.light, &map, (x, y), self.scale, None);
+        show(self.light, &map, (x, y), self.scale, &[]);
         if IsWindowVisible(self.light) == 0 {
             SetWindowPos(self.light, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
@@ -1059,6 +1100,13 @@ impl App {
     /// Bedtime. Also works while she is hidden.
     unsafe fn watch_the_clock(&mut self) {
         let now = local_time();
+        self.day.turn_page(now.wYear as u32 * 10_000 + now.wMonth as u32 * 100 + now.wDay as u32);
+        // She waits until you are there to hear it.
+        if self.day.is_due(now.wHour) && self.rest.is_none() && self.report.is_none() && !self.is_hidden() && idle_secs() < 30 && !full_screen() {
+            self.day.reported = true;
+            let _ = fs::write(day_path(), self.day.write());
+            self.give_report();
+        }
         let second = (now.wHour as u32 * 60 + now.wMinute as u32) * 60 + now.wSecond as u32;
         match self.night.tick(second, self.in_call) {
             Some(Event::Say(line)) => {
@@ -1073,6 +1121,73 @@ impl App {
                 power_off();
             }
             None => {}
+        }
+    }
+
+    fn give_report(&mut self) {
+        let grade = self.day.grade();
+        journal::note(&format!("report: {} ({:.0} points): {:?}", grade.letter(), self.day.score(), self.day.rows().map(|r| r.1)));
+        (self.joy_until, self.pet_until) = (0, 0);
+        self.report = Some(Report { grade, speech: self.day.speech().into_iter(), next: self.now, ends: None });
+    }
+
+    /// Sentence by sentence, then she praises you or sends you off.
+    fn go_on_with_report(&mut self) {
+        let Some(report) = &mut self.report else { return };
+        if self.now < report.next || self.speech.as_ref().is_some_and(|s| self.now < s.ends()) {
+            return;
+        }
+        if let Some(ends) = report.ends {
+            if self.now >= ends {
+                let grade = report.grade;
+                self.report = None;
+                if grade == Grade::Star {
+                    self.joy_until = self.now + JOY_MS;
+                } else if grade >= Grade::B {
+                    self.pet_until = self.now + PET_MS;
+                }
+            }
+            return;
+        }
+        report.next = self.now + 700; // a short breath between sentences
+        match report.speech.next() {
+            Some(line) => self.say(line),
+            None => report.ends = Some(self.now + 5_000), // time to read the card
+        }
+    }
+
+    /// The report card floats beside her.
+    unsafe fn draw_card(&self, pos: (i32, i32)) {
+        let Some(report) = &self.report else {
+            if IsWindowVisible(self.card) != 0 {
+                ShowWindow(self.card, SW_HIDE);
+            }
+            return;
+        };
+        if self.rise < 0.95 || self.speed != 0.0 {
+            return; // she brings it when she has arrived
+        }
+        let (w, h) = draw::CARD;
+        let Some(mut map) = Pixmap::new((w * self.scale) as u32, (h * self.scale) as u32) else { return };
+        draw::card(&mut map, self.scale);
+        let date = format!("{:02}.{:02}.{}", self.day.date % 100, self.day.date / 100 % 100, self.day.date / 10_000);
+        let rows = self.day.rows();
+        let label = |text, area, size, rgb, font, align| Label { text, area, size, rgb, font, align };
+        let mut labels = vec![
+            label("Report", [18.0, 14.0, 150.0, 44.0], 19.0, 0x3a2a4d, Font::Bold, Align::Left),
+            label(&date, [140.0, 19.0, w - 18.0, 44.0], 12.0, 0x8a7f99, Font::Normal, Align::Right),
+            label(report.grade.letter(), [w / 2.0 - 30.0, 183.0, w / 2.0 + 30.0, 232.0], 34.0, 0xd9304f, Font::Pen, Align::Middle),
+            label(report.grade.note(), [12.0, 250.0, w - 12.0, 290.0], 15.0, 0x31509e, Font::Pen, Align::Middle),
+        ];
+        for (i, (name, value)) in rows.iter().enumerate() {
+            let top = 55.0 + i as f32 * 28.0;
+            labels.push(label(name, [18.0, top, 130.0, top + 22.0], 13.0, 0x6a6080, Font::Normal, Align::Left));
+            labels.push(label(value, [110.0, top, w - 18.0, top + 22.0], 13.0, 0x3a2a4d, Font::Bold, Align::Right));
+        }
+        let beside = (pos.0 + (55.0 * self.scale) as i32 - map.width() as i32, pos.1 + (330.0 * self.scale) as i32);
+        show(self.card, &map, beside, self.scale, &labels);
+        if IsWindowVisible(self.card) == 0 {
+            SetWindowPos(self.card, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
 
@@ -1112,6 +1227,7 @@ impl App {
             Some(News::Halfway) => self.say(sprint::HALFWAY),
             Some(News::Finished) => {
                 journal::note("sprint finished");
+                self.day.sprints += 1;
                 self.pet_until = self.now + PET_MS;
                 self.say(sprint::FINISHED);
             }
@@ -1126,6 +1242,10 @@ impl App {
         }
         let before = self.companion.worked;
         let mood = self.companion.tick(activity, now.wHour, idle);
+        self.day.worked += self.companion.worked - before;
+        if self.day.worked % 60 == 59 {
+            let _ = fs::write(day_path(), self.day.write());
+        }
         if self.companion.worked != before && self.companion.worked % 60 == 0 || mood == Mood::Angry && now.wSecond % 10 == 0 {
             let _ = write_save(&self.companion);
         }
@@ -1307,6 +1427,7 @@ impl App {
         self.anger_until = self.now + ANGER_MS;
         (self.joy_until, self.pet_until) = (0, 0);
         self.companion.caught();
+        self.day.caught += 1;
         journal::note(&format!("{} {activity:?}: {} | {}", if closed { "closed" } else { "could not close" }, front.exe(), mood::title_for_diary(&front.title)));
         if self.visible && self.coach.strike(self.now / 1000) {
             journal::note("a sprint begins");
@@ -1358,6 +1479,7 @@ impl App {
         rest.escape_since = if escape { rest.escape_since.or(Some(self.now)) } else { None };
         if rest.escape_since.is_some_and(|since| self.now - since >= ESCAPE_MS) {
             journal::note("break ended by holding Esc");
+            self.day.skipped += 1;
             self.end_rest();
             self.breaks.postpone();
             self.say(mood::BREAK_ESCAPED);
@@ -1407,6 +1529,8 @@ impl App {
             Next::Over(perfect) => {
                 journal::note(if perfect { "break done, every step followed" } else { "break done, with reminders" });
                 self.end_rest();
+                self.day.breaks += 1;
+                self.day.perfect += perfect as u32;
                 self.companion.earn(BREAK_COINS);
                 let _ = write_save(&self.companion);
                 self.pet_until = self.now + PET_MS;
@@ -1439,6 +1563,7 @@ impl App {
                     self.say(night::GRANTED);
                 }
             }
+            MENU_REPORT => self.give_report(),
             MENU_START => keeper::start_with_windows(!keeper::starts_with_windows()),
             MENU_DIARY => unsafe {
                 let path: Vec<u16> = journal::path().to_string_lossy().encode_utf16().chain([0]).collect();
@@ -1533,7 +1658,7 @@ fn test_speed() -> f32 {
 }
 
 /// Puts the picture on screen with real transparency.
-unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, text: Option<&str>) {
+unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, labels: &[Label]) {
     let (w, h) = (map.width() as i32, map.height() as i32);
     let mut info: BITMAPINFO = zeroed();
     info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -1555,23 +1680,33 @@ unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, text: Opti
         to.copy_from_slice(&[from[2], from[1], from[0], from[3]]);
     }
 
-    if let Some(text) = text {
-        let [left, top, right, bottom] = draw::TEXT_BOX.map(|v| (v * scale) as i32);
-        let font = CreateFontW(-(14.0 * scale) as i32, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, ANTIALIASED_QUALITY as _, 0, w!("Segoe UI"));
+    for label in labels.iter().filter(|l| !l.text.is_empty()) {
+        let [left, top, right, bottom] = label.area.map(|v| (v * scale) as i32);
+        let (weight, name) = match label.font {
+            Font::Normal => (FW_NORMAL, w!("Segoe UI")),
+            Font::Bold => (FW_SEMIBOLD, w!("Segoe UI")),
+            Font::Pen => (FW_BOLD, w!("Segoe Script")),
+        };
+        let font = CreateFontW(-(label.size * scale) as i32, 0, 0, 0, weight as i32, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, ANTIALIASED_QUALITY as _, 0, name);
         let old_font = SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT as _);
-        SetTextColor(dc, 0x004d2a3a);
+        SetTextColor(dc, label.rgb.swap_bytes() >> 8); // Windows wants blue first
+        let how = DT_WORDBREAK | match label.align {
+            Align::Left => DT_LEFT,
+            Align::Right => DT_RIGHT,
+            Align::Middle => DT_CENTER,
+        };
         let mut area = RECT { left, top, right, bottom };
-        let height = write(dc, text, &mut area, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
-        let top_pad = ((bottom - top - height) / 2).max(0);
+        let height = write(dc, label.text, &mut area, how | DT_CALCRECT);
+        let top_pad = if label.align == Align::Middle { ((bottom - top - height) / 2).max(0) } else { 0 };
         let mut area = RECT { left, top: top + top_pad, right, bottom };
-        write(dc, text, &mut area, DT_CENTER | DT_WORDBREAK);
+        write(dc, label.text, &mut area, how);
         GdiFlush();
         SelectObject(dc, old_font);
         DeleteObject(font);
-        // GDI text clears the alpha channel, so make the bubble solid again.
-        for y in top..bottom {
-            for x in left..right {
+        // GDI text clears the alpha channel, so make what is under it solid again.
+        for y in top.max(0)..bottom.min(h) {
+            for x in left.max(0)..right.min(w) {
                 out[((y * w + x) * 4 + 3) as usize] = 255;
             }
         }
