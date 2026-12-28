@@ -2348,9 +2348,38 @@ fn letter_place(area: &RECT) -> (RECT, f32) {
     (RECT { left, top, right: left + width as i32, bottom: top + height as i32 }, scale)
 }
 
+/// Copies a row of pixels. Windows wants blue first. All four bytes at once, because this runs for every pixel of her.
+fn copy_row(to: &mut [u8], from: &[u8]) {
+    for (to, from) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+        let p = u32::from_le_bytes([from[0], from[1], from[2], from[3]]);
+        to.copy_from_slice(&(p & 0xff00_ff00 | p >> 16 & 0xff | (p & 0xff) << 16).to_le_bytes());
+    }
+}
+
+/// Left, top, right and bottom of what is painted. In steps, so that the window does not change its size all the time.
+fn filled(map: &Pixmap) -> [usize; 4] {
+    const STEP: usize = 32;
+    let (w, h) = (map.width() as usize, map.height() as usize);
+    let is_painted = |pixels: &[u8]| pixels.iter().fold(0, |all, b| all | b) != 0;
+    let (mut left, mut right, mut top, mut bottom) = (w, 0, h, 0);
+    for (y, row) in map.data().chunks_exact(w * 4).enumerate() {
+        // Only the empty edges are looked at: from both sides until something is painted.
+        let Some(first) = row.chunks(STEP * 4).position(is_painted) else { continue };
+        let last = row.chunks(STEP * 4).rposition(is_painted).unwrap_or(first);
+        (left, right) = (left.min(first * STEP), right.max(((last + 1) * STEP).min(w)));
+        (top, bottom) = (top.min(y / STEP * STEP), ((y / STEP + 1) * STEP).min(h));
+    }
+    if left >= right { [0, 0, 1, 1] } else { [left, top, right, bottom] }
+}
+
 /// Writes the labels on a picture and hands over the result, as Windows sees it. False if a text was too long.
 unsafe fn with_labels(map: &Pixmap, scale: f32, labels: &[Label], then: impl FnOnce(HDC, &[u8])) -> bool {
-    let (w, h) = (map.width() as i32, map.height() as i32);
+    with_part(map, [0, 0, map.width() as usize, map.height() as usize], scale, labels, then)
+}
+
+/// The same for a part of the picture. Labels need all of it.
+unsafe fn with_part(map: &Pixmap, [left, top, right, bottom]: [usize; 4], scale: f32, labels: &[Label], then: impl FnOnce(HDC, &[u8])) -> bool {
+    let (w, h) = ((right - left) as i32, (bottom - top) as i32);
     let mut info: BITMAPINFO = zeroed();
     info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
     info.bmiHeader.biWidth = w;
@@ -2366,9 +2395,10 @@ unsafe fn with_labels(map: &Pixmap, scale: f32, labels: &[Label], then: impl FnO
         return false;
     }
     let old_bitmap = SelectObject(dc, bitmap);
-    let out = std::slice::from_raw_parts_mut(bits as *mut u8, map.data().len());
-    for (to, from) in out.chunks_exact_mut(4).zip(map.data().chunks_exact(4)) {
-        to.copy_from_slice(&[from[2], from[1], from[0], from[3]]);
+    let out = std::slice::from_raw_parts_mut(bits as *mut u8, w as usize * h as usize * 4);
+    let rows = map.data().chunks_exact(map.width() as usize * 4).skip(top);
+    for (to, from) in out.chunks_exact_mut(w as usize * 4).zip(rows) {
+        copy_row(to, &from[left * 4..right * 4]);
     }
 
     let mut fits = true;
@@ -2419,9 +2449,12 @@ unsafe fn with_labels(map: &Pixmap, scale: f32, labels: &[Label], then: impl FnO
 
 /// Puts the picture on screen with real transparency.
 unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, labels: &[Label]) {
-    with_labels(map, scale, labels, |dc, _| {
-        let at = POINT { x: pos.0, y: pos.1 };
-        let size = SIZE { cx: map.width() as i32, cy: map.height() as i32 };
+    // The empty space around her would be more work than she is.
+    let part = if labels.is_empty() { filled(map) } else { [0, 0, map.width() as usize, map.height() as usize] };
+    let [left, top, right, bottom] = part.map(|v| v as i32);
+    with_part(map, part, scale, labels, |dc, _| {
+        let at = POINT { x: pos.0 + left, y: pos.1 + top };
+        let size = SIZE { cx: right - left, cy: bottom - top };
         let from = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
         SetWorldTransform(dc, &XFORM { eM11: 1.0, eM12: 0.0, eM21: 0.0, eM22: 1.0, eDx: 0.0, eDy: 0.0 });
@@ -2547,6 +2580,46 @@ mod tests {
         time("letter's texts", &mut || unsafe { with_labels(&paper, scale, &letter.labels(all), |_, _| ()); });
     }
 
+    /// The work of this thread for putting one picture on the screen, part by part.
+    /// Run with: cargo test showing_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn showing_cost() {
+        let cpu = || unsafe {
+            let mut t: [windows_sys::Win32::Foundation::FILETIME; 4] = zeroed();
+            let [a, b, kernel, user] = &mut t;
+            GetThreadTimes(GetCurrentThread(), a, b, kernel, user);
+            let ms = |f: &windows_sys::Win32::Foundation::FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0;
+            (ms(kernel), ms(user))
+        };
+        let time = |name: &str, f: &mut dyn FnMut()| {
+            const TIMES: usize = 250;
+            let (began, before) = (Instant::now(), cpu());
+            (0..TIMES).for_each(|_| f());
+            let now = cpu();
+            println!("{name}: {:.2} ms, CPU {:.2} ms in Windows and {:.2} ms in the program", began.elapsed().as_secs_f64() * 1000.0 / TIMES as f64, (now.0 - before.0) / TIMES as f64, (now.1 - before.1) / TIMES as f64);
+        };
+        unsafe {
+            let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let window = CreateWindowExW(style, w!("STATIC"), w!(""), WS_POPUP | WS_VISIBLE, 0, 0, 0, 0, null_mut(), null_mut(), null_mut(), null());
+            let picture = Pixmap::load_png("target/truth/cost-857.png").unwrap();
+            let (w, h) = (picture.width() as usize, picture.height() as usize);
+            // Nearly invisible, so that measuring does not disturb
+            let mut faint = picture.clone();
+            faint.data_mut().iter_mut().for_each(|b| *b /= 60);
+            time("bitmap and colours", &mut || { with_labels(&faint, 2.0, &[], |_, _| ()); });
+            time("everything", &mut || show(window, &faint, (0, 0), 2.0, &[]));
+            let columns: Vec<usize> = (0..w).filter(|&x| (0..h).any(|y| faint.data()[(y * w + x) * 4 + 3] != 0)).collect();
+            let rows: Vec<usize> = (0..h).filter(|&y| faint.data()[y * w * 4..][..w * 4].iter().any(|&b| b != 0)).collect();
+            let (left, right, top) = (columns[0], columns[columns.len() - 1] + 1, rows[0]);
+            println!("she fills {} x {} of {w} x {h}", right - left, h - top);
+            let mut part = Pixmap::new((right - left) as u32, (h - top) as u32).unwrap();
+            part.draw_pixmap(-(left as i32), -(top as i32), faint.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+            time("only the part she fills", &mut || show(window, &part, (0, 0), 2.0, &[]));
+            DestroyWindow(window);
+        }
+    }
+
     #[test]
     fn makes_an_icon() {
         unsafe {
@@ -2598,6 +2671,32 @@ mod tests {
             assert_eq!((map.width(), map.height()), (300, if i < 1_000 { 600 } else { 300 }));
         }
         assert!(began.elapsed().as_secs() < 5);
+    }
+
+    /// What Windows gets must be the picture itself, wherever she is in it, with blue and red changed.
+    #[test]
+    fn only_empty_space_is_left_out() {
+        for (width, height, dots) in [(200, 150, vec![(70, 40), (130, 100)]), (200, 150, vec![(0, 0)]), (200, 150, vec![(199, 149)]), (33, 33, vec![(32, 5), (0, 32)]), (90, 40, vec![])] {
+            let mut map = Pixmap::new(width, height).unwrap();
+            for &(x, y) in &dots {
+                map.data_mut()[(y * width as usize + x) * 4..][..4].copy_from_slice(&[10, 20, 30, 40]);
+            }
+            let part @ [left, top, right, bottom] = filled(&map);
+            assert!(right <= width as usize && bottom <= height as usize && left < right && top < bottom);
+            let mut found = Vec::new();
+            unsafe {
+                with_part(&map, part, 1.0, &[], |_, out| {
+                    for (i, p) in out.chunks_exact(4).enumerate().filter(|(_, p)| p[3] != 0) {
+                        assert_eq!(p, [30, 20, 10, 40]);
+                        found.push((left + i % (right - left), top + i / (right - left)));
+                    }
+                });
+            }
+            found.sort();
+            let mut dots = dots;
+            dots.sort();
+            assert_eq!(found, dots);
+        }
     }
 
     #[test]

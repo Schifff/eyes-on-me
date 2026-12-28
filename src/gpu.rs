@@ -462,8 +462,7 @@ impl Gpu {
     /// Draws her into `map`. `full_height` is the height of the whole view: a shorter map shows its top.
     /// True if the picture is the one from the time before.
     pub fn draw(&mut self, model: &Model, camera: Mat4, light: Vec3, cheek: Vec4, bones: &[[Mat4; MAX_BONES]], map: &mut Pixmap, full_height: f32) -> Result<bool> {
-        // Always her full height: a new canvas for every step of standing up would be slow.
-        self.canvas(map.width(), (full_height as u32).max(map.height()))?;
+        self.canvas(map.width(), map.height())?;
         let Some(canvas) = &mut self.canvas else { return Ok(false) };
         let c = &self.context;
         unsafe {
@@ -560,6 +559,38 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What one picture costs, in her corner and at full height. `CPU` is the work of this thread, the rest is waiting
+    /// for the card. Run with: cargo test drawing_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn drawing_cost() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let cpu = || unsafe {
+            let mut t: [windows_sys::Win32::Foundation::FILETIME; 4] = std::mem::zeroed();
+            let [a, b, kernel, user] = &mut t;
+            GetThreadTimes(GetCurrentThread(), a, b, kernel, user);
+            let ms = |f: &windows_sys::Win32::Foundation::FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0;
+            ms(kernel) + ms(user)
+        };
+        let file = include_bytes!("../model/companion.vrm");
+        let mut body = crate::body::Body::new(crate::vrm::load(file).unwrap()).unwrap();
+        for _ in 0..60 {
+            body.rest_for_test();
+        }
+        let mut gpu = Gpu::new(&body.model, file).unwrap();
+        for (name, height) in [("corner", 857), ("full height", 1528)] {
+            let mut map = Pixmap::new(745, height).unwrap();
+            let camera = crate::draw::camera(745.0, 1528.0, body.place);
+            let mut draw = |gpu: &mut Gpu| gpu.draw(&body.model, camera, crate::draw::LIGHT, body.cheek(), &body.bones, &mut map, 1528.0).unwrap();
+            (0..20).for_each(|_| { draw(&mut gpu); });
+            let (began, before) = (std::time::Instant::now(), cpu());
+            const PICTURES: usize = 300;
+            (0..PICTURES).for_each(|_| { draw(&mut gpu); });
+            println!("{name}: {:.2} ms, of that CPU {:.2} ms", began.elapsed().as_secs_f64() * 1000.0 / PICTURES as f64, (cpu() - before) / PICTURES as f64);
+            map.save_png(format!("target/cost-{height}.png")).unwrap();
+        }
+    }
 
     #[test]
     fn works_one_picture_ahead() {

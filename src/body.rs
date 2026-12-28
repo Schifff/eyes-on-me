@@ -702,6 +702,31 @@ impl Body {
         self.face_changed = (0..self.points.len()).filter(|&m| !self.points[m].is_empty()).collect();
     }
 
+    /// How far the part that has moved most is from where it was, in metres. `seen` is what the last picture showed.
+    /// A point of her skin is at most a hand's width from the bone that moves it, so turning counts as well.
+    pub fn moved(&self, seen: &[Mat4]) -> f32 {
+        const REACH: f32 = 0.12;
+        if seen.len() != self.world.len() {
+            return f32::MAX;
+        }
+        let far = |(now, was): (&Mat4, &Mat4)| {
+            let turned = (now.x_axis - was.x_axis).length().max((now.y_axis - was.y_axis).length()).max((now.z_axis - was.z_axis).length());
+            (now.w_axis - was.w_axis).length() + turned * REACH
+        };
+        self.world.iter().zip(seen).map(far).fold(0.0, f32::max)
+    }
+
+    /// Where everything is now, to compare with later.
+    pub fn pose(&self) -> &[Mat4] {
+        &self.world
+    }
+
+    /// One moment of standing still.
+    #[cfg(test)]
+    pub fn rest_for_test(&mut self) {
+        self.update(&Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Lips::default(), talking: false, pet: None, point: None, thumb: false, eyes_only: false, blush: 0.0, look: (0.0, 0.1), speed: 0.0, gesture: None, time: 1.0 }, 0.03);
+    }
+
     #[cfg(test)]
     pub fn is_healthy(&self) -> bool {
         self.world.iter().all(|m| m.is_finite())
@@ -862,6 +887,35 @@ mod tests {
                 speeds[p] = speed;
             }
             before = now;
+        }
+    }
+
+    /// How many pictures a second are really needed. Run with: cargo test pictures_needed -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn pictures_needed() {
+        const PIXELS: f32 = 834.0; // per metre on the user's screen
+        type Look = fn(f32) -> (f32, f32);
+        let still: Look = |_| (0.0, 0.1);
+        let mouse: Look = |t| if t % 6.0 < 3.0 { (0.5 * (t * 1.9).sin(), 0.12 + 0.1 * (t * 3.1).sin()) } else { (0.2, 0.1) };
+        for (name, look) in [("standing", still), ("following the mouse", mouse)] {
+            for limit in [0.1, 0.25, 0.35, 0.5, 0.75, 1.0] {
+                let mut body = her();
+                run(&mut body, ACT, 2.0);
+                let (mut seen, mut pictures, mut worst) = (Vec::new(), 0, 0.0f32);
+                for i in 0..60 * 30 {
+                    let t = i as f32 / 60.0;
+                    let goal = look(t);
+                    body.update(&Act { time: 2.0 + t, look: goal, ..ACT }, 1.0 / 60.0);
+                    let moved = body.moved(&seen) * PIXELS;
+                    if moved >= limit {
+                        worst = if seen.is_empty() { 0.0 } else { worst.max(moved) };
+                        seen = body.pose().to_vec();
+                        pictures += 1;
+                    }
+                }
+                println!("{name}, at {limit} pixels: {:.1} pictures a second, largest step {worst:.2} pixels", pictures as f32 / 30.0);
+            }
         }
     }
 
