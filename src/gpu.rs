@@ -1,7 +1,8 @@
 //! Draws the model with the graphics card into an ordinary picture. Without a usable card, for
 //! example in a virtual machine, Windows' own software renderer does the same job.
 
-use crate::vrm::{Kind, Material, Mesh, Model, Vertex};
+use crate::textures::{Format, Sheet};
+use crate::vrm::{Material, Mesh, Model, Vertex};
 use glam::{Mat4, Vec3, Vec4};
 use std::{ffi::c_void, mem::size_of};
 use tiny_skia::Pixmap;
@@ -478,18 +479,20 @@ fn buffer<T>(device: &ID3D11Device, data: &[T], kind: D3D11_BIND_FLAG) -> Result
 
 /// Everything is handed over at once, with the smaller versions for when she is far away. So the driver needs no
 /// second copy to work on.
-fn texture(device: &ID3D11Device, map: &Pixmap, relief: bool) -> Result<ID3D11ShaderResourceView> {
-    let smaller: Vec<Pixmap> = std::iter::successors(crate::vrm::half(map), crate::vrm::half).collect();
-    let size = if relief { 2 } else { 4 };
-    let flat: Vec<Vec<u8>> = if relief { std::iter::once(map).chain(&smaller).map(|m| m.data().chunks_exact(4).flat_map(|p| [p[0], p[1]]).collect()).collect() } else { Vec::new() };
-    let data = |(i, m): (usize, &Pixmap)| D3D11_SUBRESOURCE_DATA { pSysMem: flat.get(i).map_or(m.data().as_ptr(), |f| f.as_ptr()) as *const c_void, SysMemPitch: m.width() * size, SysMemSlicePitch: 0 };
-    let levels: Vec<_> = std::iter::once(map).chain(&smaller).enumerate().map(data).collect();
+fn texture(device: &ID3D11Device, sheet: &Sheet) -> Result<ID3D11ShaderResourceView> {
+    let data = |(l, d): (usize, &std::borrow::Cow<'static, [u8]>)| D3D11_SUBRESOURCE_DATA { pSysMem: d.as_ptr() as *const c_void, SysMemPitch: sheet.format.row((sheet.size.0 >> l).max(1)).0, SysMemSlicePitch: 0 };
+    let levels: Vec<_> = sheet.levels.iter().enumerate().map(data).collect();
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: map.width(),
-        Height: map.height(),
+        Width: sheet.size.0,
+        Height: sheet.size.1,
         MipLevels: levels.len() as u32,
         ArraySize: 1,
-        Format: if relief { DXGI_FORMAT_R8G8_UNORM } else { DXGI_FORMAT_R8G8B8A8_UNORM },
+        Format: match sheet.format {
+            Format::Plain => DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format::Relief => DXGI_FORMAT_R8G8_UNORM,
+            Format::Packed => DXGI_FORMAT_BC7_UNORM,
+            Format::PackedRelief => DXGI_FORMAT_BC5_UNORM,
+        },
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_IMMUTABLE,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
@@ -501,53 +504,6 @@ fn texture(device: &ID3D11Device, map: &Pixmap, relief: bool) -> Result<ID3D11Sh
         device.CreateShaderResourceView(&made(texture)?, None, Some(&mut view))?;
     }
     made(view)
-}
-
-/// How many points of this picture lie on one point of the screen, where it is seen largest, along one side. From 2 on
-/// its finest version is never looked at. A small part of the surface may be a little below that.
-fn fineness(model: &Model, texture: usize, map: &Pixmap, pixels_per_metre: f32) -> f32 {
-    let size = glam::Vec2::new(map.width() as f32, map.height() as f32);
-    let uses = |p: &crate::vrm::Part| { let m = &model.materials[p.material]; [m.texture, m.shade_texture, m.relief, m.shine].contains(&Some(texture)) };
-    let mut all: Vec<(f32, f32)> = Vec::new();
-    for mesh in &model.meshes {
-        for part in mesh.parts.iter().filter(|p| uses(p)) {
-            for t in mesh.indices[part.start as usize..(part.start + part.count) as usize].chunks_exact(3) {
-                let [a, b, c] = [t[0], t[1], t[2]].map(|i| &mesh.vertices[i as usize]);
-                let surface = (b.position - a.position).cross(c.position - a.position).length();
-                let points = ((b.uv - a.uv) * size).perp_dot((c.uv - a.uv) * size).abs();
-                if surface > 1e-9 {
-                    all.push(((points / surface).sqrt() / pixels_per_metre, surface));
-                }
-            }
-        }
-    }
-    all.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut rest = 0.02 * all.iter().map(|a| a.1).sum::<f32>();
-    all.iter().find(|a| { rest -= a.1; rest < 0.0 }).map_or(0.0, |a| a.0)
-}
-
-/// Some pictures are almost empty: her clothes fill a few corners of a large sheet. Gives the filled part and where it
-/// is, in steps that keep the smaller versions the same. None if there is nothing to gain.
-fn filled_part(map: &Pixmap) -> Option<(Pixmap, Vec4)> {
-    const STEP: usize = 64;
-    let (w, h) = (map.width() as usize, map.height() as usize);
-    let (mut x, mut y) = ((w, 0), (h, 0));
-    for (at, _) in map.data().chunks_exact(4).enumerate().filter(|(_, p)| p[3] != 0) {
-        x = (x.0.min(at % w), x.1.max(at % w + 1));
-        y = (y.0.min(at / w), y.1.max(at / w + 1));
-    }
-    // Some empty space around it stays, for the smaller versions.
-    let widen = |a: (usize, usize), all: usize| (a.0.saturating_sub(16) / STEP * STEP, (a.1 + 16).next_multiple_of(STEP).min(all));
-    let ((left, right), (top, bottom)) = (widen(x, w), widen(y, h));
-    if x.0 >= x.1 || w % STEP + h % STEP != 0 || (right - left) * (bottom - top) * 5 > w * h * 4 {
-        return None;
-    }
-    let mut part = Pixmap::new((right - left) as u32, (bottom - top) as u32)?;
-    for (to, from) in part.data_mut().chunks_exact_mut((right - left) * 4).zip(map.data().chunks_exact(w * 4).skip(top)) {
-        to.copy_from_slice(&from[left * 4..right * 4]);
-    }
-    let (pw, ph) = ((right - left) as f32, (bottom - top) as f32);
-    Some((part, Vec4::new(w as f32 / pw, h as f32 / ph, -(left as f32) / pw, -(top as f32) / ph)))
 }
 
 /// A few points of a mesh that stand for all of them: from every small cube one. The others are not further away than
@@ -811,37 +767,14 @@ impl Gpu {
                 made(out)
             };
 
-            let pictures = made(crate::vrm::textures(file, model))?;
-            let is_relief = |i: usize| model.materials.iter().any(|m| m.relief == Some(i));
-            // With a relief or a shine it needs the whole sheet, because those have the same places.
-            let may_cut = |i: usize| model.materials.iter().all(|m| m.texture != Some(i) || !matches!(m.kind, Kind::Skin | Kind::Hair)) && !is_relief(i) && !model.materials.iter().any(|m| m.shine == Some(i));
-            // Some of her hair goes over the edge of its sheet and begins again on the other side.
-            let in_sheet = |i: usize| model.meshes.iter().all(|mesh| mesh.parts.iter().filter(|p| model.materials[p.material].texture == Some(i)).all(|p| {
-                mesh.indices[p.start as usize..(p.start + p.count) as usize].iter().map(|&v| mesh.vertices[v as usize].uv).all(|uv| uv.min_element() >= 0.0 && uv.max_element() <= 1.0)
-            }));
-            let parts: Vec<_> = pictures.iter().enumerate().map(|(i, t)| t.as_ref().filter(|_| may_cut(i) && in_sheet(i)).and_then(filled_part)).collect();
-            #[cfg(test)]
-            parts.iter().enumerate().for_each(|(i, p)| if let Some((p, _)) = p { println!("  picture {i} is cut to {}x{}", p.width(), p.height()) });
-            let textures = pictures.iter().zip(&parts).enumerate().map(|(i, (t, part))| {
-                let map = part.as_ref().map(|p| &p.0).or(t.as_ref());
-                let Some(map) = map else { return Ok(None) };
-                // What is finer than the screen is never looked at. A relief only moves the light a little.
-                let mut fine = t.as_ref().map_or(0.0, |t| fineness(model, i, t, seen_at / (crate::draw::METRES * crate::draw::FULL_HEIGHT)));
-                let enough = if is_relief(i) { 1.2 } else { 2.0 };
-                let mut smaller = None;
-                while fine >= enough && map.width() > 64 {
-                    smaller = crate::vrm::half(smaller.as_ref().unwrap_or(map)).or(smaller);
-                    fine /= 2.0;
-                }
-                texture(&device, smaller.as_ref().unwrap_or(map), is_relief(i)).map(Some)
-            }).collect::<Result<Vec<_>>>()?;
+            let sheets = made(crate::textures::load(file, model, seen_at))?;
+            let textures = sheets.iter().map(|s| s.as_ref().map(|s| texture(&device, s)).transpose()).collect::<Result<Vec<_>>>()?;
             // Materials without a picture are plain white.
-            let mut white = Pixmap::new(1, 1).expect("one pixel");
-            white.fill(tiny_skia::Color::WHITE);
-            let white = texture(&device, &white, false)?;
-            let solid = |m: &Material| !m.blended && m.color.w >= 1.0 && m.texture.and_then(|t| pictures[t].as_ref()).is_none_or(|p| p.data().iter().skip(3).step_by(4).all(|&a| a == 255));
+            let white = texture(&device, &Sheet { format: Format::Plain, size: (1, 1), part: None, solid: true, levels: vec![(&[255u8; 4][..]).into()] })?;
+            let sheet = |m: &Material| m.texture.and_then(|t| sheets[t].as_ref());
+            let solid = |m: &Material| !m.blended && m.color.w >= 1.0 && sheet(m).is_none_or(|s| s.solid);
             let paint = |m: &Material| -> Result<Paint> {
-                let part = m.texture.and_then(|t| parts[t].as_ref()).map(|p| p.1);
+                let part = sheet(m).and_then(|s| s.part);
                 let look = Look { color: m.color, shade: m.shade, outline: m.outline_color, cutoff: m.cutoff, shift: m.shade_shift, toony: m.shade_toony, width: m.outline, blushes: m.face as u8 as f32, kind: m.kind as u8 as f32, unused: [0.0; 2], shine: m.shine_color, part: part.unwrap_or(Vec4::new(1.0, 1.0, 0.0, 0.0)) };
                 let pick = |t: Option<usize>| Some(t.and_then(|t| textures[t].as_ref()).unwrap_or(&white).clone());
                 Ok(Paint { look: buffer(&device, &[look], D3D11_BIND_CONSTANT_BUFFER)?, textures: [pick(m.texture), pick(m.shade_texture), pick(m.relief), pick(m.shine)], blended: m.blended, cut: part.is_some(), solid: solid(m), two_sided: m.two_sided, outlined: m.outline > 0.0 && !m.blended })

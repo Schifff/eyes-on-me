@@ -99,6 +99,8 @@ pub struct Model {
     pub order: Vec<usize>,
     pub meshes: Vec<Mesh>,
     pub materials: Vec<Material>,
+    /// How many textures its file has
+    pub textures: usize,
     pub bones: HashMap<String, usize>,
     /// Face shapes by name: mesh, shape and weight.
     pub expressions: HashMap<String, Vec<(usize, usize, f32)>>,
@@ -306,7 +308,7 @@ pub fn load(bytes: &[u8]) -> Option<Model> {
                 .collect(),
         })
         .collect();
-    Some(Model { nodes, order, meshes, materials, bones, expressions, springs })
+    Some(Model { nodes, order, meshes, materials, textures: list(&file.json["textures"]).len(), bones, expressions, springs })
 }
 
 /// The pictures that her materials use, with colours multiplied by alpha. They are large and only the

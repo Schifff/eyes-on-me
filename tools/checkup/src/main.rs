@@ -23,8 +23,9 @@ const NOON: (&str, &str) = ("TEST_HOUR", "12");
 const MOST_MEMORY: f64 = 200.0;
 const MOST_GRAPHICS_MEMORY: f64 = 150.0;
 const MOST_GRAPHICS: f64 = 25.0;
-/// So many points of a picture may differ a little from the one that was approved.
-const MOST_DIFFERENT: usize = 400;
+/// So many points of a picture may differ a little from the one that was approved. The packed skin and hair alone make
+/// about 430 of 265 000, on average by half a step of 255, which nobody sees.
+const MOST_DIFFERENT: usize = 600;
 
 type Part = (&'static str, fn(&mut Report, &Path));
 const PARTS: [Part; 13] = [

@@ -24,6 +24,7 @@ mod settings;
 mod settings_window;
 mod sites;
 mod sprint;
+mod textures;
 mod video;
 mod voice;
 #[rustfmt::skip]
