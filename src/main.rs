@@ -41,7 +41,7 @@ use rules::Rules;
 use sprint::{Coach, Feed, News, Offences};
 use video::{Page, Question, Scout};
 use voice::Speech;
-use std::sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc};
+use std::sync::{atomic::{AtomicBool, Ordering::Relaxed}, mpsc, Arc};
 use std::time::Instant;
 use std::{cell::RefCell, fs, io, path::PathBuf, mem::{size_of, zeroed}, ptr::{null, null_mut}};
 use tiny_skia::Pixmap;
@@ -165,6 +165,41 @@ struct Asked {
     site: bool,
     first: u64,
     last: u64,
+}
+
+/// Puts her on the screen. Windows takes most of a picture's time for that, so another thread does it
+/// while the next picture is being painted.
+struct Screen {
+    pictures: mpsc::SyncSender<(Pixmap, (i32, i32), f32, Option<String>)>,
+    /// Pictures that were shown, to paint on them again.
+    used: mpsc::Receiver<Pixmap>,
+}
+
+impl Screen {
+    fn new(window: HWND) -> Screen {
+        let ((pictures, to_show), (done, used)) = (mpsc::sync_channel(1), mpsc::channel());
+        let window = window as isize;
+        std::thread::spawn(move || {
+            for (map, pos, scale, text) in to_show {
+                let text: Option<String> = text;
+                let words = text.as_ref().map(|text| Label { text, area: draw::TEXT_BOX, size: 14.0, rgb: 0x3a2a4d, font: Font::Bold, align: Align::Middle, turn: 0.0 });
+                unsafe { show(window as HWND, &map, pos, scale, words.as_slice()) };
+                let _ = done.send(map);
+            }
+        });
+        Screen { pictures, used }
+    }
+
+    /// Takes the picture and leaves an empty one. It never waits: Windows may be asking this thread something
+    /// meanwhile, and then both would wait forever.
+    fn show(&self, map: &mut Pixmap, pos: (i32, i32), scale: f32, text: Option<String>) {
+        let (w, h) = (map.width(), map.height());
+        let next = self.used.try_iter().find(|m| (m.width(), m.height()) == (w, h)).or_else(|| Pixmap::new(w, h));
+        let Some(next) = next else { return };
+        if let Err(mpsc::TrySendError::Full(late) | mpsc::TrySendError::Disconnected(late)) = self.pictures.try_send((std::mem::replace(map, next), pos, scale, text)) {
+            *map = late.0;
+        }
+    }
 }
 
 /// Paints the heart on the letter 30 times a second, until this is dropped.
@@ -298,6 +333,7 @@ struct App {
     /// All of her is shown. In her corner it is only half.
     full: bool,
     /// She is moving, so pictures must come evenly.
+    screen: Screen,
     lively: bool,
     on_battery: bool,
     /// Her own clock. The one of Windows jumps by 16 ms, and so would she.
@@ -447,6 +483,7 @@ fn run() {
             silent: false,
             companion,
             full: false,
+            screen: Screen::new(hwnd),
             lively: false,
             on_battery: false,
             clock: (Instant::now(), now),
@@ -1224,10 +1261,9 @@ impl App {
         if bubble {
             draw::bubble(&mut self.map, self.scale);
         }
-        let words = Label { text: &self.text, area: draw::TEXT_BOX, size: 14.0, rgb: 0x3a2a4d, font: Font::Bold, align: Align::Middle, turn: 0.0 };
         #[cfg(debug_assertions)]
         let painted = began.elapsed();
-        show(hwnd, &self.map, pos, self.scale, if bubble { std::slice::from_ref(&words) } else { &[] });
+        self.screen.show(&mut self.map, pos, self.scale, bubble.then(|| self.text.clone()));
         #[cfg(debug_assertions)]
         if std::env::var_os("TEST_PACE").is_some() {
             let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;
@@ -2086,6 +2122,22 @@ mod tests {
             }
             assert_eq!(speed, 0.0);
         }
+    }
+
+    /// Pictures that come too quickly are left out, but the last one is always there to paint on, and nothing waits.
+    #[test]
+    fn screen_never_waits() {
+        let screen = Screen::new(null_mut());
+        let mut map = Pixmap::new(300, 600).unwrap();
+        let began = Instant::now();
+        for i in 0..2_000 {
+            if i == 1_000 {
+                map = Pixmap::new(300, 300).unwrap();
+            }
+            screen.show(&mut map, (0, 0), 1.0, (i % 2 == 0).then(|| "Hello".to_string()));
+            assert_eq!((map.width(), map.height()), (300, if i < 1_000 { 600 } else { 300 }));
+        }
+        assert!(began.elapsed().as_secs() < 5);
     }
 
     #[test]
