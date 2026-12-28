@@ -699,6 +699,49 @@ mod tests {
     }
 
     #[test]
+    fn the_light_really_jumps_and_stays_on_the_screen() {
+        const JUMP_ONLY: &[Step] = &[step(Kind::Jump, 24.0)];
+        for seed in 0..40 {
+            let (mut s, mut before, mut jumps) = (Session::new(JUMP_ONLY, seed), None, 0);
+            while let Next::Go(m) = s.tick(DT, &YOU) {
+                let Show::Light { at, .. } = m.show else { panic!("no light") };
+                assert!((0.07..=0.93).contains(&at.0) && (0.11..=0.85).contains(&at.1), "{at:?}");
+                if let Some(old) = before.filter(|&b| b != at) {
+                    let (x, y): (f32, f32) = old;
+                    assert!((x - at.0).hypot(y - at.1) >= 0.33, "from {old:?} only to {at:?}");
+                    jumps += 1;
+                }
+                before = Some(at);
+            }
+            assert!((8..=20).contains(&jumps), "{jumps} jumps");
+        }
+    }
+
+    #[test]
+    fn a_tap_needs_permission() {
+        const FOLLOW_ONLY: &[Step] = &[step(Kind::Follow(Path::Eight), 24.0)];
+        // One tap before the first heart, everything else is right.
+        let (mut good, mut early) = (obedient(), false);
+        let p = play(FOLLOW_ONLY, 4, move |show, kind, time, speaking| {
+            let you = good(show, kind, time, speaking);
+            let now = !early && !speaking && time > 5.0 && matches!(show, Show::Light { glow: Glow::Calm, .. });
+            early |= now;
+            You { tapped: you.tapped || now, ..you }
+        });
+        assert_eq!((p.mistakes, p.said.contains(&NOT_ALLOWED)), (1, true), "{:?}", p.said);
+        // Two quick taps for one heart are no mistake.
+        let (mut good, mut again) = (obedient(), None);
+        let p = play(FOLLOW_ONLY, 4, move |show, kind, time, speaking| {
+            let you = good(show, kind, time, speaking);
+            if you.tapped {
+                again = Some(time + 0.2);
+            }
+            You { tapped: you.tapped || again.is_some_and(|t| (t..t + DT).contains(&time)), ..you }
+        });
+        assert_eq!(p.mistakes, 0, "{:?}", p.said);
+    }
+
+    #[test]
     fn the_light_moves_smoothly_inside_the_screen() {
         for path in [Path::Cross, Path::Circle, Path::Eight] {
             for aspect in [0.6, 1.6, 2.4] {

@@ -229,6 +229,14 @@ mod tests {
     }
 
     #[test]
+    fn a_day_without_eye_breaks_is_neither_praised_nor_punished_for_it() {
+        let score = |breaks, perfect, skipped| day(3.0, 1, breaks, perfect, skipped, 0).score();
+        assert!(score(0, 0, 0).is_finite());
+        assert!(score(0, 0, 3) < score(0, 0, 0) && score(0, 0, 0) < score(3, 3, 0));
+        assert!(score(3, 0, 0) < score(3, 3, 0), "doing it properly is worth more");
+    }
+
+    #[test]
     fn every_report_is_short_and_fits_the_day() {
         for worked in [0.0, 0.5, 2.0, 7.0] {
             for n in 0..256u32 {
