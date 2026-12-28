@@ -1700,12 +1700,14 @@ impl App {
         }
     }
 
-    /// Takes in what the scout has found out.
-    fn hear(&mut self) {
+    /// Takes in what the scout has found out, and says about which windows.
+    fn hear(&mut self) -> Vec<isize> {
+        let mut about = Vec::new();
         while let Ok(reply) = self.scout.replies.try_recv() {
             match reply {
                 video::Reply::Page(answer) => {
                     let window = answer.window;
+                    about.push(window);
                     let before = self.seen.remove(&window);
                     self.seen.insert(window, Seen::hear(before, answer, self.now));
                 }
@@ -1722,13 +1724,16 @@ impl App {
             self.closing.retain(|&w, _| unsafe { IsWindow(w as HWND) } != 0);
             self.by_keyboard.retain(|&w| unsafe { IsWindow(w as HWND) } != 0);
         }
+        about
     }
 
     /// Something has changed: looks at once instead of waiting for the next round.
     unsafe fn look_around(&mut self) {
         self.now = self.clock.1 + self.clock.0.elapsed().as_millis() as u64;
-        self.hear();
-        let changed = CHANGED.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
+        let mut changed = CHANGED.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
+        changed.extend(self.hear());
+        changed.sort_unstable();
+        changed.dedup();
         if self.may_guard() {
             let front = GetForegroundWindow();
             self.guard(front, true);

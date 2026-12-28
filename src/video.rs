@@ -3,7 +3,7 @@
 
 use crate::{brain::{Guess, Lessons}, mood};
 use serde_json::Value;
-use std::{collections::HashMap, ptr::{null, null_mut}, sync::{mpsc::{channel, Receiver, Sender}, Arc}, time::{Duration, Instant}};
+use std::{collections::HashMap, ptr::{null, null_mut}, sync::{mpsc::{channel, Receiver, RecvTimeoutError, Sender}, Arc}, time::{Duration, Instant}};
 use windows::Win32::{
     Foundation::HWND,
     System::{Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED}, Variant::VARIANT},
@@ -206,6 +206,7 @@ fn download(host: &str, path: &str, limit: usize) -> Option<String> {
 
 /// The page that a browser window shows.
 struct Shown {
+    name: String,
     address: String,
     /// You can see it. False if other windows cover all of it.
     visible: bool,
@@ -219,7 +220,7 @@ fn shown_page(tools: &IUIAutomation, window: isize) -> Option<Shown> {
         let on_screen = tools.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false)).ok()?;
         let read = |page: &IUIAutomationElement, visible| {
             let value: IUIAutomationValuePattern = page.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
-            Some(Shown { address: value.CurrentValue().ok()?.to_string(), visible })
+            Some(Shown { name: page.CurrentName().ok()?.to_string(), address: value.CurrentValue().ok()?.to_string(), visible })
         };
         if let Ok(shown) = root.FindFirst(TreeScope_Descendants, &tools.CreateAndCondition(&page, &on_screen).ok()?) {
             return read(&shown, true);
@@ -239,23 +240,55 @@ pub fn is_same_spot(a: &str, b: &str) -> bool {
     }
 }
 
-/// Presses the close button of the tab that shows this spot. That needs no keyboard and never hits another tab.
-/// False if there is no such button.
-fn close_shown_tab(tools: &IUIAutomation, window: isize, spot: &str) -> bool {
-    let shows_it = || shown_page(tools, window).is_some_and(|p| is_same_spot(&p.address, spot));
-    let button = || unsafe {
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Closing {
+    Done,
+    /// You see something else now, so there is nothing to close.
+    Gone,
+    /// The browser is just changing tabs. For a moment page, tab and window can belong to different pages.
+    NotYet,
+}
+
+/// Whether a window with this title can be showing this page. A page that is still loading has no name yet, or
+/// its address instead.
+fn fits(page: &Shown, title: &str) -> bool {
+    let name = page.name.trim();
+    let bare = |a: &str| ["https://", "http://", "www."].iter().fold(a.to_string(), |a, start| a.strip_prefix(start).map(String::from).unwrap_or(a));
+    name.is_empty() || mood::is_title_of(title, name) || name.contains('.') && bare(&page.address).starts_with(bare(name).trim_end_matches('/'))
+}
+
+/// Presses the close button of the tab that shows this spot. That needs no keyboard. The page, the selected tab and
+/// the title of the window must agree, or it would hit another tab.
+fn close_shown_tab(tools: &IUIAutomation, window: isize, spot: &str) -> Closing {
+    let find = || unsafe {
         let root = tools.ElementFromHandle(HWND(window as _)).ok()?;
         let class = |name: &str| tools.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from(name)).ok();
         let selected = tools.CreatePropertyCondition(UIA_SelectionItemIsSelectedPropertyId, &VARIANT::from(true)).ok()?;
         let tab = root.FindFirst(TreeScope_Descendants, &tools.CreateAndCondition(&class("tabbrowser-tab")?, &selected).ok()?).ok()?;
         let button = tab.FindFirst(TreeScope_Descendants, &class("tab-close-button close-icon")?).ok()?;
-        button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).ok()
+        Some((tab, button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).ok()?))
     };
     // First the button, then the last look: in between you could have changed to another tab.
-    match button() {
-        Some(button) => !shows_it() || unsafe { button.Invoke().is_ok() },
-        None => !shows_it(),
+    let found = find();
+    let Some(page) = shown_page(tools, window) else { return Closing::NotYet };
+    let title = window_title(window);
+    if !fits(&page, &title) {
+        return Closing::NotYet;
     }
+    if !is_same_spot(&page.address, spot) {
+        return Closing::Gone;
+    }
+    let Some((tab, button)) = found else { return Closing::NotYet };
+    unsafe {
+        let still_selected = tab.GetCurrentPropertyValue(UIA_SelectionItemIsSelectedPropertyId).is_ok_and(|v| bool::try_from(&v).unwrap_or(false));
+        let name = tab.CurrentName().map(|n| n.to_string()).unwrap_or_default();
+        // A counter may have changed since. While a page loads, its tab is called something else.
+        let same_tab = mood::page_title(&name) == mood::page_title(&page.name) || mood::is_title_of(&title, &name) || page.name.is_empty();
+        if !still_selected || !same_tab || button.Invoke().is_err() {
+            return Closing::NotYet;
+        }
+    }
+    Closing::Done
 }
 
 /// The address in the address bar of a browser window.
@@ -483,22 +516,34 @@ struct Work {
     sites: Known<About>,
     /// Questions that wait for something from the internet.
     waiting: Vec<Question>,
+    /// What did not work because the browser was just changing something, and how often it was tried.
+    again: Vec<(Order, u32)>,
 }
+
+/// How long to wait before trying again, and how often.
+const AGAIN_AFTER: Duration = Duration::from_millis(25);
+const TRIES: u32 = 24;
 
 impl Work {
     /// None if the answer has to wait.
-    fn look(&mut self, question: Question) -> Option<Answer> {
+    fn look(&mut self, question: Question, tried: u32) -> Option<Answer> {
         crate::journal::trace(|| format!("  begins to read window {:x}", question.window));
         let page = self.tools.as_ref().and_then(|t| shown_page(t, question.window));
-        let certain = page.is_some();
+        let whole = window_title(question.window);
+        let title = mood::page_title(&whole);
+        let certain = page.as_ref().is_some_and(|p| fits(p, &whole));
+        if page.is_some() && !certain && tried < TRIES {
+            crate::journal::trace(|| format!("  window {:x} is changing: page {:?} in {title:?}", question.window, page.as_ref().map(|p| &p.name)));
+            self.again.push((Order::Look(question), tried + 1));
+            return None;
+        }
         crate::journal::trace(|| format!("  read window {:x}: {:?} seen {} | title {}", question.window, page.as_ref().map(|p| p.address.chars().take(40).collect::<String>()), page.as_ref().is_some_and(|p| p.visible), question.title));
         let page = page.or_else(|| {
             let address = self.tools.as_ref().and_then(|t| address(t, question.window))?;
-            Some(Shown { address, visible: true })
+            Some(Shown { name: String::new(), address, visible: true })
         });
-        let Shown { address, visible } = page.unwrap_or(Shown { address: String::new(), visible: true });
+        let Shown { address, visible, .. } = page.unwrap_or(Shown { name: String::new(), address: String::new(), visible: true });
         // You may have gone to another page meanwhile. Then only an address from the page itself is worth something.
-        let title = mood::page_title(&window_title(question.window));
         if title != question.title && !certain {
             return None;
         }
@@ -558,36 +603,47 @@ impl Scout {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()
             };
-            let mut work = Work { tools, orders: own, videos: Known { found: HashMap::new() }, sites: Known { found: HashMap::new() }, waiting: Vec::new() };
-            while let Ok(first) = todo.recv() {
-                let mut looks: Vec<Question> = Vec::new();
-                for order in std::iter::once(first).chain(todo.try_iter().collect::<Vec<_>>()) {
+            let mut work = Work { tools, orders: own, videos: Known { found: HashMap::new() }, sites: Known { found: HashMap::new() }, waiting: Vec::new(), again: Vec::new() };
+            loop {
+                let mut todo_now: Vec<(Order, u32)> = std::mem::take(&mut work.again);
+                let first = if todo_now.is_empty() { todo.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { todo.recv_timeout(AGAIN_AFTER) };
+                match first {
+                    Ok(order) => todo_now.push((order, 0)),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                todo_now.extend(todo.try_iter().map(|order| (order, 0)));
+                let mut looks: Vec<(Question, u32)> = Vec::new();
+                for (order, tried) in todo_now {
                     match order {
-                        // Only the newest question about a window matters.
+                        // Only the newest question about a window matters. It goes on counting, or it could go on forever.
                         Order::Look(question) => {
-                            looks.retain(|q| q.window != question.window);
-                            looks.push(question);
+                            let before = looks.iter().position(|(q, _)| q.window == question.window).map(|i| looks.remove(i));
+                            let tried = before.filter(|(q, _)| q.title == question.title).map_or(tried, |(_, t)| t.max(tried));
+                            looks.push((question, tried));
                         }
                         Order::Close { window, address } => {
-                            let done = work.tools.as_ref().is_some_and(|t| close_shown_tab(t, window, &address));
-                            crate::journal::trace(|| format!("  closing in window {window:x}: {done}"));
-                            if !done {
+                            let done = work.tools.as_ref().map_or(Closing::NotYet, |t| close_shown_tab(t, window, &address));
+                            crate::journal::trace(|| format!("  closing in window {window:x}: {done:?}, try {tried}"));
+                            if done == Closing::NotYet && tried < TRIES {
+                                work.again.push((Order::Close { window, address }, tried + 1));
+                            } else if done == Closing::NotYet {
                                 let _ = reply.send(Reply::NotClosed(window));
                                 wake();
                             }
                         }
                         Order::Video(id, video) => {
                             work.videos.found.insert(id, Some((video.map(Arc::new), Instant::now())));
-                            looks.append(&mut work.waiting);
+                            looks.extend(work.waiting.drain(..).map(|q| (q, 0)));
                         }
                         Order::Site(host, site) => {
                             work.sites.found.insert(host, Some((site, Instant::now())));
-                            looks.append(&mut work.waiting);
+                            looks.extend(work.waiting.drain(..).map(|q| (q, 0)));
                         }
                     }
                 }
-                for question in looks {
-                    if let Some(answer) = work.look(question) {
+                for (question, tried) in looks {
+                    if let Some(answer) = work.look(question, tried) {
                         if reply.send(Reply::Page(answer)).is_err() {
                             return;
                         }
@@ -617,6 +673,19 @@ mod tests {
 
     fn answer(page: Page, certain: bool) -> Answer {
         Answer { window: 1, title: "Startseite / X".into(), page, address: String::new(), visible: true, certain }
+    }
+
+    #[test]
+    fn page_and_window_must_belong_together() {
+        let page = |name: &str, address: &str| Shown { name: name.into(), address: address.into(), visible: true };
+        // The window already says X, but the page is still the one before, and the other way round.
+        assert!(!fits(&page("Mail", "http://localhost:8123/Mail.html"), "Startseite / X — Originalprofil — Mozilla Firefox"));
+        assert!(!fits(&page("Startseite / X", "https://x.com/home"), "Mail — Originalprofil — Mozilla Firefox"));
+        for title in ["Startseite / X — Originalprofil — Mozilla Firefox", "(2) Startseite / X – Mozilla Firefox", "Startseite / X — Mozilla Firefox"] {
+            assert!(fits(&page("(4) Startseite / X", "https://x.com/home"), title), "{title}");
+        }
+        // Still loading
+        assert!(fits(&page("", "https://x.com/home"), "Originalprofil — Mozilla Firefox") && fits(&page("x.com/home", "https://x.com/home"), "Originalprofil — Mozilla Firefox"));
     }
 
     #[test]

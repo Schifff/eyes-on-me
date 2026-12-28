@@ -88,6 +88,12 @@ fn classify_page(title: &str) -> Activity {
     page_names(title).iter().find_map(|name| known_page(&name.to_lowercase())).unwrap_or(Activity::Work)
 }
 
+/// Whether a window with this title shows a page with this name. The window may add a profile and the browser.
+pub fn is_title_of(window: &str, page: &str) -> bool {
+    let page = page_title(page);
+    page_names(window).iter().any(|name| *name == page)
+}
+
 /// What a web app is, by the name of its window: "Page — Name (Company) in Profile — Mozilla Firefox". The name is
 /// there from the start, long before the page is.
 pub fn classify_web_app(title: &str) -> Activity {
