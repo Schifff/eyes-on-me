@@ -404,18 +404,26 @@ fn read_material(m: &Value, textures: usize) -> Material {
     }
 }
 
+/// A picture of half the size, each pixel the average of four. None if it cannot get any smaller.
+pub fn half(map: &Pixmap) -> Option<Pixmap> {
+    let mut half = Pixmap::new(map.width() / 2, map.height() / 2)?;
+    let (w, from) = (map.width() as usize * 4, map.data());
+    let half_width = half.width() as usize * 4;
+    for (y, row) in half.data_mut().chunks_exact_mut(half_width).enumerate() {
+        let (above, below) = (&from[y * 2 * w..][..w], &from[(y * 2 + 1) * w..][..w]);
+        for (x, out) in row.iter_mut().enumerate() {
+            let at = x / 4 * 8 + x % 4;
+            *out = ((above[at] as u32 + above[at + 4] as u32 + below[at] as u32 + below[at + 4] as u32 + 2) / 4) as u8;
+        }
+    }
+    Some(half)
+}
+
 /// Halves a picture until it is small enough.
 fn shrink(mut map: Pixmap) -> Pixmap {
-    while map.width().max(map.height()) > MAX_TEXTURE && map.width().min(map.height()) >= 2 {
-        let Some(mut half) = Pixmap::new(map.width() / 2, map.height() / 2) else { break };
-        let (w, from) = (map.width() as usize * 4, map.data());
-        let half_width = half.width() as usize;
-        for (i, out) in half.data_mut().iter_mut().enumerate() {
-            let (pixel, channel) = (i / 4, i % 4);
-            let at = pixel / half_width * 2 * w + pixel % half_width * 8 + channel;
-            *out = ((from[at] as u32 + from[at + 4] as u32 + from[at + w] as u32 + from[at + w + 4] as u32 + 2) / 4) as u8;
-        }
-        map = half;
+    while map.width().max(map.height()) > MAX_TEXTURE {
+        let Some(smaller) = half(&map) else { break };
+        map = smaller;
     }
     map
 }

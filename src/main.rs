@@ -1252,8 +1252,9 @@ impl App {
             self.next_gesture = self.now + GESTURE_PAUSE_MS + any as u64 % 20 * 1_000;
         }
         let acts = self.gesture.is_some() || exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry || self.speech.is_some() || self.full || self.walked != 0.0;
-        self.lively = acts || self.now < self.lively_until;
-        if !self.lively && self.now - self.last_tick < SAVING_FRAME_MS && self.on_battery {
+        // Only following your mouse she needs no more pictures than for standing there: the timer is enough.
+        self.lively = acts;
+        if !acts && self.now >= self.lively_until && self.now - self.last_tick < SAVING_FRAME_MS && self.on_battery {
             return;
         }
         let area = work_area();

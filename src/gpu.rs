@@ -165,6 +165,8 @@ Shown outline_pixel(Point p) {
 const SAMPLES: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC { Count: 8, Quality: 0 };
 /// Points along one side of the picture that the light sees.
 const SHADOW_SIZE: u32 = 2048;
+/// So many pictures after a change the driver is asked to give memory back.
+const TIDY_AFTER: u32 = 20;
 /// The size of the bone list in the shader.
 pub const MAX_BONES: usize = 256;
 
@@ -242,6 +244,8 @@ pub struct Gpu {
     /// Mesh and part, in drawing order.
     order: Vec<(usize, usize)>,
     canvas: Option<Canvas>,
+    /// Pictures since something was loaded or changed its size.
+    drawn: u32,
     /// Do not wait for the card: `draw` gives the picture from the time before.
     pub ahead: bool,
 }
@@ -271,28 +275,28 @@ fn buffer<T>(device: &ID3D11Device, data: &[T], kind: D3D11_BIND_FLAG) -> Result
     made(out)
 }
 
-fn texture(device: &ID3D11Device, context: &ID3D11DeviceContext, map: &Pixmap) -> Result<ID3D11ShaderResourceView> {
+/// Everything is handed over at once, with the smaller versions for when she is far away. So the driver needs no
+/// second copy to work on.
+fn texture(device: &ID3D11Device, map: &Pixmap) -> Result<ID3D11ShaderResourceView> {
+    let smaller: Vec<Pixmap> = std::iter::successors(crate::vrm::half(map), crate::vrm::half).collect();
+    let levels: Vec<_> = std::iter::once(map).chain(&smaller).map(|m| D3D11_SUBRESOURCE_DATA { pSysMem: m.data().as_ptr() as *const c_void, SysMemPitch: m.width() * 4, SysMemSlicePitch: 0 }).collect();
     let desc = D3D11_TEXTURE2D_DESC {
         Width: map.width(),
         Height: map.height(),
-        MipLevels: 0,
+        MipLevels: levels.len() as u32,
         ArraySize: 1,
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-        MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         ..Default::default()
     };
     let (mut texture, mut view) = (None, None);
     unsafe {
-        device.CreateTexture2D(&desc, None, Some(&mut texture))?;
-        let texture = made(texture)?;
-        context.UpdateSubresource(&texture, 0, None, map.data().as_ptr() as *const c_void, map.width() * 4, 0);
-        device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
-        let view = made(view)?;
-        context.GenerateMips(&view);
-        Ok(view)
+        device.CreateTexture2D(&desc, Some(levels.as_ptr()), Some(&mut texture))?;
+        device.CreateShaderResourceView(&made(texture)?, None, Some(&mut view))?;
     }
+    made(view)
 }
 
 impl Gpu {
@@ -318,12 +322,12 @@ impl Gpu {
 
             let (shadow, _) = shaders(s!("shadow_vertex"), s!("shadow_pixel"))?;
             let shadow_map = {
-                let desc = D3D11_TEXTURE2D_DESC { Width: SHADOW_SIZE, Height: SHADOW_SIZE, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_R32_TYPELESS, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BindFlags: (D3D11_BIND_DEPTH_STENCIL.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, ..Default::default() };
+                let desc = D3D11_TEXTURE2D_DESC { Width: SHADOW_SIZE, Height: SHADOW_SIZE, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_R16_TYPELESS, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BindFlags: (D3D11_BIND_DEPTH_STENCIL.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, ..Default::default() };
                 let (mut map, mut write, mut read) = (None, None, None);
                 device.CreateTexture2D(&desc, None, Some(&mut map))?;
                 let map = made(map)?;
-                device.CreateDepthStencilView(&map, Some(&D3D11_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT_D32_FLOAT, ViewDimension: D3D11_DSV_DIMENSION_TEXTURE2D, ..Default::default() }), Some(&mut write))?;
-                let seen = D3D11_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32_FLOAT, ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D, Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 } } };
+                device.CreateDepthStencilView(&map, Some(&D3D11_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT_D16_UNORM, ViewDimension: D3D11_DSV_DIMENSION_TEXTURE2D, ..Default::default() }), Some(&mut write))?;
+                let seen = D3D11_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R16_UNORM, ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D, Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 } } };
                 device.CreateShaderResourceView(&map, Some(&seen), Some(&mut read))?;
                 (made(write)?, made(read)?)
             };
@@ -377,11 +381,11 @@ impl Gpu {
             };
 
             let pictures = made(crate::vrm::textures(file, model))?;
-            let textures = pictures.iter().map(|t| t.as_ref().map(|t| texture(&device, &context, t)).transpose()).collect::<Result<Vec<_>>>()?;
+            let textures = pictures.iter().map(|t| t.as_ref().map(|t| texture(&device, t)).transpose()).collect::<Result<Vec<_>>>()?;
             // Materials without a picture are plain white.
             let mut white = Pixmap::new(1, 1).expect("one pixel");
             white.fill(tiny_skia::Color::WHITE);
-            let white = texture(&device, &context, &white)?;
+            let white = texture(&device, &white)?;
             let paint = |m: &Material| -> Result<Paint> {
                 let look = Look { color: m.color, shade: m.shade, outline: m.outline_color, cutoff: m.cutoff, shift: m.shade_shift, toony: m.shade_toony, width: m.outline, blushes: m.face as u8 as f32, kind: m.kind as u8 as f32, unused: [0.0; 2], shine: m.shine_color };
                 let pick = |t: Option<usize>| Some(t.and_then(|t| textures[t].as_ref()).unwrap_or(&white).clone());
@@ -414,10 +418,23 @@ impl Gpu {
                 shapes: model.meshes.iter().map(shape).collect::<Result<_>>()?,
                 order,
                 canvas: None,
+                drawn: 0,
                 ahead: false,
                 device,
                 context,
             })
+        }
+    }
+
+    /// The driver keeps what it needed for loading, and canvases that are gone. This asks it to give that back.
+    fn tidy(&self) {
+        use windows::{core::Interface, Win32::Graphics::Dxgi::IDXGIDevice3};
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+            if let Ok(device) = self.device.cast::<IDXGIDevice3>() {
+                device.Trim();
+            }
         }
     }
 
@@ -426,6 +443,7 @@ impl Gpu {
             return Ok(());
         }
         self.canvas = None;
+        self.drawn = 0;
         let texture = |format, samples, bind: i32, usage, cpu: i32| {
             let desc = D3D11_TEXTURE2D_DESC { Width: width, Height: height, MipLevels: 1, ArraySize: 1, Format: format, SampleDesc: samples, Usage: usage, BindFlags: bind as u32, CPUAccessFlags: cpu as u32, MiscFlags: 0 };
             let mut out = None;
@@ -463,6 +481,10 @@ impl Gpu {
     /// True if the picture is the one from the time before.
     pub fn draw(&mut self, model: &Model, camera: Mat4, light: Vec3, cheek: Vec4, bones: &[[Mat4; MAX_BONES]], map: &mut Pixmap, full_height: f32) -> Result<bool> {
         self.canvas(map.width(), map.height())?;
+        self.drawn = self.drawn.saturating_add(1);
+        if self.drawn == TIDY_AFTER {
+            self.tidy(); // now the card is done with everything from before
+        }
         let Some(canvas) = &mut self.canvas else { return Ok(false) };
         let c = &self.context;
         unsafe {
@@ -559,6 +581,44 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where the memory goes. Run with: cargo test memory_use -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn memory_use() {
+        use windows_sys::Win32::System::{ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX}, Threading::GetCurrentProcess};
+        let used = || unsafe {
+            let mut m: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+            K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
+            m.PrivateUsage as f64 / 1e6
+        };
+        let mut last = used();
+        let mut step = |name: &str| { let now = used(); println!("{name}: {:+.0} MB, together {now:.0} MB", now - last); last = now; };
+        let file = include_bytes!("../model/companion.vrm");
+        let model = crate::vrm::load(file).unwrap();
+        step("the model");
+        let body = crate::body::Body::new(model).unwrap();
+        step("her body");
+        let pictures = crate::vrm::textures(file, &body.model).unwrap();
+        println!("  pictures: {:?}", pictures.iter().flatten().map(|p| (p.width(), p.height())).collect::<Vec<_>>());
+        step("her pictures, unpacked");
+        drop(pictures);
+        step("given back");
+        let (mut device, mut context) = (None, None);
+        unsafe { D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), D3D11_CREATE_DEVICE_SINGLETHREADED, Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)).unwrap() };
+        step("an empty connection to the card");
+        drop((device, context));
+        step("given back");
+        let mut gpu = Gpu::new(&body.model, file).unwrap();
+        step("ready to draw");
+        for (name, height) in [("in her corner", 857), ("at full height", 1528), ("in her corner again", 857)] {
+            let mut map = Pixmap::new(745, height).unwrap();
+            for _ in 0..30 {
+                gpu.draw(&body.model, crate::draw::camera(745.0, 1528.0, 0.0), crate::draw::LIGHT, body.cheek(), &body.bones, &mut map, 1528.0).unwrap();
+            }
+            step(name);
+        }
+    }
 
     /// What one picture costs, in her corner and at full height. `CPU` is the work of this thread, the rest is waiting
     /// for the card. Run with: cargo test drawing_cost -- --ignored --nocapture
