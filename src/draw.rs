@@ -32,10 +32,11 @@ pub fn height_at(y: f32) -> f32 {
 pub fn camera(width: f32, height: f32, place: f32) -> Mat4 {
     const DISTANCE: f32 = 4.0;
     const EYE: f32 = 0.95;
-    let near = 0.5;
+    // She stays within an arm and a half of her place. A short range makes the depth exact.
+    let (near, far) = (DISTANCE - 1.3, DISTANCE + 1.3);
     let side = (TOP - BOTTOM) * width / height / 2.0;
     let k = near / DISTANCE;
-    Mat4::frustum_rh(-side * k, side * k, (BOTTOM - EYE) * k, (TOP - EYE) * k, near, 12.0) * Mat4::look_at_rh(Vec3::new(place, EYE, -DISTANCE), Vec3::new(place, EYE, 0.0), Vec3::Y)
+    Mat4::frustum_rh(-side * k, side * k, (BOTTOM - EYE) * k, (TOP - EYE) * k, near, far) * Mat4::look_at_rh(Vec3::new(place, EYE, -DISTANCE), Vec3::new(place, EYE, 0.0), Vec3::Y)
 }
 
 const LINE: u32 = 0x2b2130;

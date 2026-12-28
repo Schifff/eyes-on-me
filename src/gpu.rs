@@ -409,6 +409,7 @@ impl Gpu {
                 if at.w < 0.01 {
                     return (0, 0, w, h); // behind the camera, so better all of it
                 }
+                debug_assert!(at.z > 0.0 && at.z < at.w, "she reaches out of the depth: {}", at.z / at.w);
                 let to_picture = |x: f32, y: f32| glam::Vec2::new((x / at.w * 0.5 + 0.5) * w as f32, (0.5 - y / at.w * 0.5) * full_height);
                 low = low.min(to_picture(at.x - more_x, at.y + more_y));
                 high = high.max(to_picture(at.x + more_x, at.y - more_y));
@@ -621,7 +622,7 @@ impl Gpu {
         };
         let one = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
         let smooth = texture(DXGI_FORMAT_R8G8B8A8_UNORM, SAMPLES, D3D11_BIND_RENDER_TARGET.0, D3D11_USAGE_DEFAULT, 0)?;
-        let depth = texture(DXGI_FORMAT_D32_FLOAT, SAMPLES, D3D11_BIND_DEPTH_STENCIL.0, D3D11_USAGE_DEFAULT, 0)?;
+        let depth = texture(DXGI_FORMAT_D16_UNORM, SAMPLES, D3D11_BIND_DEPTH_STENCIL.0, D3D11_USAGE_DEFAULT, 0)?;
         let (mut target, mut depth_view) = (None, None);
         unsafe {
             self.device.CreateRenderTargetView(&smooth, None, Some(&mut target))?;
