@@ -6,6 +6,8 @@ mod brain;
 mod breaks;
 #[cfg(test)]
 mod chaos;
+#[allow(dead_code)]
+mod day;
 mod draw;
 mod exercise;
 mod gpu;
@@ -15,6 +17,7 @@ mod media;
 mod mood;
 mod night;
 mod rules;
+mod sites;
 mod sprint;
 mod video;
 mod voice;
@@ -35,7 +38,7 @@ use rules::Rules;
 use sprint::{Coach, Feed, News, Offences};
 use video::{Page, Question, Scout};
 use voice::Speech;
-use std::{cell::RefCell, collections::HashMap, fs, io, path::PathBuf, rc::Rc, mem::{size_of, zeroed}, ptr::{null, null_mut}};
+use std::{cell::RefCell, fs, io, path::PathBuf, mem::{size_of, zeroed}, ptr::{null, null_mut}};
 use tiny_skia::Pixmap;
 use windows_sys::{
     core::w,
@@ -71,9 +74,17 @@ const NAG_MS: u64 = 12_000;
 const HIDE_MS: u64 = 60 * 60 * 1000;
 const CALL_CHECK_MS: u64 = 2_000;
 
-/// Looking up a page takes up to about ten seconds on a bad line.
-const ASK_AGAIN_MS: u64 = 15_000;
-const RETRY_MS: u64 = 60_000;
+/// The address of the page in front is read again after this long, even if the title stays the same.
+const FRESH_MS: u64 = 2_000;
+/// Nothing is closed on the strength of an older look at the address than this.
+const JUST_NOW_MS: u64 = 700;
+/// An answer can get lost when you change pages at that moment. Asking a site takes longer.
+const ASK_AGAIN_MS: u64 = 1_000;
+const ASK_SITE_AGAIN_MS: u64 = 8_000;
+/// If the browser does not tell the address at all, the title has to do.
+const NO_ANSWER_MS: u64 = 4_000;
+/// A title this likely to be about studying needs no second look.
+const LEARNING: f32 = 0.6;
 /// Seconds without touching anything during a video, after which she no longer believes that you are watching.
 const LONGEST_VIDEO: u32 = 45 * 60;
 /// How often she looks for something banned in front.
@@ -123,6 +134,22 @@ impl Front {
     }
 }
 
+struct Seen {
+    window: isize,
+    title: String,
+    page: Page,
+    when: u64,
+}
+
+/// The page she is finding out about.
+struct Asked {
+    window: isize,
+    title: String,
+    site: bool,
+    first: u64,
+    last: u64,
+}
+
 /// Something she had to judge by herself.
 #[derive(Clone)]
 struct Guessed {
@@ -162,10 +189,9 @@ struct App {
     breaks_taken: usize,
     next_guard: u64,
     scout: Scout,
-    /// What she found out about pages, by title.
-    pages: HashMap<String, (Rc<Page>, u64)>,
-    /// The page she is finding out about, and since when.
-    asked: (String, u64),
+    /// The page in front, as she last saw it.
+    seen: Option<Seen>,
+    asked: Option<Asked>,
     offences: Offences,
     apps: Apps,
     rules: Rules,
@@ -296,8 +322,8 @@ fn run() {
             breaks_taken: 0,
             next_guard: 0,
             scout: Scout::start(),
-            pages: HashMap::new(),
-            asked: (String::new(), 0),
+            seen: None,
+            asked: None,
             offences: Offences::default(),
             apps: Apps::default(),
             lessons: rules.lessons(),
@@ -766,7 +792,7 @@ impl App {
         self.now = GetTickCount64();
         if self.now >= self.next_call_check {
             self.next_call_check = self.now + CALL_CHECK_MS;
-            self.in_call = in_call();
+            self.in_call = in_call() || self.is_serious();
             self.show_in_call &= self.in_call;
             self.silent = voice::is_silent(); // you may switch the sound off while she talks
         }
@@ -775,10 +801,7 @@ impl App {
             self.watch_the_clock();
         }
         while let Ok(answer) = self.scout.answers.try_recv() {
-            if self.pages.len() > 500 {
-                self.pages.clear();
-            }
-            self.pages.insert(answer.title, (Rc::new(answer.page), self.now));
+            self.seen = Some(Seen { window: answer.window, title: answer.title, page: answer.page, when: self.now });
         }
         let visible = !self.is_hidden();
         if visible != self.visible {
@@ -1014,6 +1037,20 @@ impl App {
         }
     }
 
+    /// An exam or a live lecture is in front. The microphone is often off there, but nothing may disturb it.
+    unsafe fn is_serious(&mut self) -> bool {
+        let front = front();
+        if !front.is_browser() {
+            return ["zoom.exe", "ms-teams.exe", "teams.exe", "webexmta.exe", "ciscocollabhost.exe"].iter().any(|p| front.is(p));
+        }
+        let title = mood::page_title(&front.title);
+        let site = match self.look(&front, &title, false) {
+            Some(Page::Site(site, _)) => site,
+            _ => String::new(),
+        };
+        sites::is_serious(&site, &title)
+    }
+
     /// By hand, or because of a call.
     fn is_hidden(&self) -> bool {
         self.now < self.hidden_until || (self.in_call && !self.show_in_call)
@@ -1109,19 +1146,88 @@ impl App {
         }
     }
 
-    /// What is known about the page in front. Asks for it the first time, and only in working hours:
-    /// in the evening it is nobody's business what you look at.
-    fn look_up(&mut self, front: &Front, doubtful: bool) -> Option<Rc<Page>> {
-        let title = mood::page_title(&front.title);
-        // An answer can get lost when you change pages at that moment, so ask again after a while.
-        let waiting = self.asked.0 == title && self.now - self.asked.1 < ASK_AGAIN_MS;
-        // Without an answer from the internet, only the title was judged. Try again a little later.
-        let known = self.pages.get(&title).is_some_and(|(page, when)| !matches!(**page, Page::Unknown) || self.now - when < RETRY_MS);
-        if !known && !waiting && mood::is_working_hour(unsafe { local_time() }.wHour) {
-            self.asked = (title.clone(), self.now);
-            self.scout.ask(Question { window: front.window as isize, title: title.clone(), doubtful });
+    /// Whether the address was read just now. If not, that happens first.
+    fn is_certain(&mut self, front: &Front) -> bool {
+        let (window, title) = (front.window as isize, mood::page_title(&front.title));
+        if self.seen.as_ref().is_some_and(|s| s.window == window && s.title == title && self.now - s.when < JUST_NOW_MS) {
+            return true;
         }
-        self.pages.get(&title).map(|p| p.0.clone())
+        self.ask(window, &title, false, JUST_NOW_MS / 2);
+        // Without any answer the title has already been accepted above.
+        self.asked.as_ref().is_some_and(|a| self.now - a.first > NO_ANSWER_MS)
+    }
+
+    /// Finds out about the page in front, at most every `again` milliseconds.
+    fn ask(&mut self, window: isize, title: &str, site: bool, again: u64) {
+        let same = self.asked.as_ref().filter(|a| a.window == window && a.title == title);
+        if same.is_some_and(|a| (a.site || !site) && self.now - a.last < again) {
+            return;
+        }
+        let first = same.map_or(self.now, |a| a.first);
+        self.asked = Some(Asked { window, title: title.to_string(), site, first, last: self.now });
+        self.scout.ask(Question { window, title: title.to_string(), ask_site: site });
+    }
+
+    /// What is known about the page in front, if anything.
+    fn look(&mut self, front: &Front, title: &str, site: bool) -> Option<Page> {
+        let window = front.window as isize;
+        let seen = self.seen.as_ref().filter(|s| s.window == window && s.title == title);
+        let fresh = seen.is_some_and(|s| self.now - s.when < FRESH_MS && !(site && matches!(s.page, Page::Site(_, None))));
+        let page = seen.map(|s| s.page.clone());
+        if !fresh {
+            self.ask(window, title, site, if site { ASK_SITE_AGAIN_MS } else { ASK_AGAIN_MS });
+        }
+        page
+    }
+
+    /// What a page is. The address decides, because titles can say anything: a project of yours on
+    /// localhost may well be called "Discord".
+    fn judge_page(&mut self, front: &Front) -> Activity {
+        let by_title = mood::classify(front.exe(), &front.title);
+        // In the evening it is nobody's business what you look at.
+        if !mood::is_working_hour(unsafe { local_time() }.wHour) {
+            return by_title;
+        }
+        let title = mood::page_title(&front.title);
+        let guess = self.lessons.read(&title);
+        let Some(page) = self.look(front, &title, guess.learn < LEARNING) else {
+            let silent = self.asked.as_ref().is_some_and(|a| self.now - a.first > NO_ANSWER_MS);
+            return if silent || by_title == Activity::Work { by_title } else { Activity::Unknown };
+        };
+        match &page {
+            Page::Local => Activity::Work,
+            Page::Video(v) => {
+                let rule = rules::channel(&v.channel);
+                let said = self.rules.get(&rule);
+                self.guessed = Some(Guessed { rule, name: v.channel.clone(), words: v.words() });
+                if said.unwrap_or_else(|| video::may_stay(&page, &title, &self.lessons)) { Activity::Work } else { Activity::Fun }
+            }
+            Page::Site(site, about) => match mood::known_site(site) {
+                // The start page is fine for a short search, but not to live there.
+                Some(Activity::YouTube) if mood::video_title(&front.title).is_none() && (self.feed.is_full() || self.coach.progress().is_some()) => Activity::Fun,
+                Some(known) => known,
+                None if sites::is_institution(site) => Activity::Work,
+                None => {
+                    let rule = rules::site(site);
+                    let said = self.rules.get(&rule);
+                    self.guessed = Some(Guessed { rule, name: site.clone(), words: title });
+                    let words = about.as_ref().map(|a| self.lessons.read(&a.words).fun);
+                    match said {
+                        Some(true) => Activity::Work,
+                        Some(false) => Activity::Fun,
+                        None if video::is_fun(guess.fun, words) => Activity::Fun,
+                        // Shopping is allowed, but it is not work.
+                        None if sites::is_known_shop(site) => Activity::Unknown,
+                        None if guess.learn < LEARNING && about.as_ref().is_some_and(|a| video::is_a_shop(a, &self.lessons)) => Activity::Unknown,
+                        None => Activity::Work,
+                    }
+                }
+            },
+            Page::Unknown => match mood::video_title(&front.title) {
+                Some(name) => if video::may_stay(&page, &name, &self.lessons) { Activity::Work } else { Activity::Fun },
+                None => by_title,
+            },
+        }
     }
 
     /// What you are doing. Things that are on no list are looked at more closely.
@@ -1131,45 +1237,10 @@ impl App {
         if front.is("focus-companion.exe") {
             return activity;
         }
+        if front.is_browser() {
+            return self.judge_page(front);
+        }
         match activity {
-            Activity::YouTube => {
-                let Some(name) = mood::video_title(&front.title) else {
-                    // The start page is fine for a short search, but not to live there.
-                    return if self.feed.is_full() || self.coach.progress().is_some() { Activity::Fun } else { activity };
-                };
-                let Some(page) = self.look_up(front, false) else { return activity };
-                let keep = match &*page {
-                    Page::Video(v) => {
-                        let rule = rules::channel(&v.channel);
-                        let said = self.rules.get(&rule);
-                        self.guessed = Some(Guessed { rule, name: v.channel.clone(), words: v.words() });
-                        said.unwrap_or_else(|| video::may_stay(&page, &name, &self.lessons))
-                    }
-                    // A search or a channel, not a video
-                    Page::Site(..) => return activity,
-                    Page::Unknown => video::may_stay(&page, &name, &self.lessons),
-                };
-                if keep { Activity::Work } else { Activity::Fun }
-            }
-            Activity::Work if front.is_browser() => {
-                // Most pages are clearly harmless. The others are looked at more closely.
-                let title = mood::page_title(&front.title);
-                let fun = self.lessons.read(&title).fun;
-                if fun < video::DOUBT {
-                    return activity;
-                }
-                let Some(page) = self.look_up(front, true) else { return activity };
-                let Page::Site(site, about) = &*page else { return activity };
-                let rule = rules::site(site);
-                let said = self.rules.get(&rule);
-                self.guessed = Some(Guessed { rule, name: site.clone(), words: title });
-                match said {
-                    Some(true) => activity,
-                    Some(false) => Activity::Fun,
-                    None if video::is_fun(fun, about.as_ref().map(|a| self.lessons.read(a).fun)) => Activity::Fun,
-                    None => activity,
-                }
-            }
             // Store apps all share one program, so only the title says what they are.
             Activity::Unknown if front.is("ApplicationFrameHost.exe") && self.lessons.read(&front.title).fun >= apps::SURE => Activity::Fun,
             Activity::Unknown if !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\") => {
@@ -1200,7 +1271,7 @@ impl App {
         let activity = self.judge(&front);
         let browser = front.is_browser();
         // In a sprint everything that is not work is put away. That loses nothing.
-        let puts_away = activity == Activity::Unknown && self.visible && self.coach.progress().is_some() && !front.is("focus-companion.exe") && !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\");
+        let puts_away = activity == Activity::Unknown && !browser && self.visible && self.coach.progress().is_some() && !front.is("focus-companion.exe") && !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\");
         if puts_away {
             self.next_guard = self.now + CLOSE_PAUSE_MS;
             if self.offences.is_new(front.exe(), self.now) {
@@ -1213,6 +1284,8 @@ impl App {
             close_program(front.exe())
         } else if !mood::forbidden(activity, hour) {
             return;
+        } else if browser && !self.is_certain(&front) {
+            return; // the address is being read once more
         } else if browser && !is_web_app(front.window) {
             if !close_tab(front.window, &front.title) {
                 return; // not a safe moment, try again in an instant

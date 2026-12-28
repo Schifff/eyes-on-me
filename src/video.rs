@@ -3,7 +3,7 @@
 
 use crate::{brain::{Guess, Lessons}, mood};
 use serde_json::Value;
-use std::{ptr::{null, null_mut}, sync::mpsc::{channel, Receiver, Sender}};
+use std::{collections::HashMap, ptr::{null, null_mut}, sync::{mpsc::{channel, Receiver, Sender}, Arc}, time::{Duration, Instant}};
 use windows::Win32::{
     Foundation::HWND,
     System::{Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED}, Variant::VARIANT},
@@ -112,14 +112,29 @@ pub fn fetch(id: &str) -> Option<Video> {
 }
 
 /// How a site describes itself on its start page.
-pub fn about(host: &str) -> Option<String> {
+#[derive(Clone, Debug)]
+pub struct About {
+    pub words: String,
+    /// You can buy things there.
+    pub shop: bool,
+}
+
+/// Signs of a shop: what it calls itself, and links to a basket. In the languages that are used here.
+fn is_shop(page: &str, words: &str) -> bool {
+    let (page, words) = (page.to_lowercase(), words.to_lowercase());
+    let calls_itself = ["магазин", "маркетплейс", "маркетплейз", "online shop", "onlineshop", "online-shop", "online store", "marketplace", "shop online", "online shopping", "online kaufen", "buy online", "купити онлайн", "купить онлайн", "free shipping", "versandkostenfrei", "оголошен", "объявлен", "kleinanzeigen"].iter().any(|w| words.contains(w));
+    let basket = ["/cart", "/basket", "/warenkorb", "/checkout", "/korzina", "/koszyk", "add-to-cart", "addtocart", "minicart", "cdn.shopify", "woocommerce", "schema.org/product", "\"product\""].iter().filter(|w| page.contains(*w)).count();
+    calls_itself || basket >= 2
+}
+
+pub fn about(host: &str) -> Option<About> {
     let page = download(host, "/", 1 << 20)?;
     let words = describe(&page);
     // Sites that check for robots first say nothing about themselves.
     if words.starts_with("Just a moment") || words.starts_with("Access denied") || words.starts_with("Attention Required") {
         return None;
     }
-    (words.chars().filter(|c| c.is_alphabetic()).count() >= 8).then_some(words)
+    (words.chars().filter(|c| c.is_alphabetic()).count() >= 8).then(|| About { shop: is_shop(&page, &words), words })
 }
 
 /// The title and the description that a page has for search engines.
@@ -213,20 +228,24 @@ const CLEARLY_FUN: f32 = 0.6;
 pub struct Question {
     pub window: isize,
     pub title: String,
-    /// The title sounds like entertainment, so the site itself should be asked as well.
-    pub doubtful: bool,
+    /// The title does not say enough, so the site itself should be asked as well.
+    pub ask_site: bool,
 }
 
 /// What she found out about a page.
+#[derive(Clone)]
 pub enum Page {
-    Video(Box<Video>),
-    /// Any other page, with the name of its site, and how the site describes itself if that was asked.
-    Site(String, Option<String>),
-    /// Offline, in full screen, or no address: only the title is known.
+    /// Your own machines and files. She never touches those.
+    Local,
+    Video(Arc<Video>),
+    /// Any other page: the name of its site, and how it describes itself if that was asked.
+    Site(String, Option<About>),
+    /// In full screen, or no address: only the title is known.
     Unknown,
 }
 
 pub struct Answer {
+    pub window: isize,
     pub title: String,
     pub page: Page,
 }
@@ -248,17 +267,47 @@ pub fn is_fun(title: f32, about: Option<f32>) -> bool {
     }
 }
 
+/// Places that sell courses have a basket too, but you learn there.
+pub fn is_a_shop(about: &About, lessons: &Lessons) -> bool {
+    about.shop && lessons.read(&about.words).learn < 0.5
+}
+
 /// Pages whose title is this likely to be entertainment are looked at more closely.
 pub const DOUBT: f32 = 0.6;
 
-/// The name of the site in an address.
-pub fn host(address: &str) -> Option<&str> {
-    let rest = address.trim_start_matches("https://").trim_start_matches("http://");
-    let host = rest.split(['/', '?', '#', ':']).next()?.trim_start_matches("www.");
-    // Not for addresses inside a network, like 192.168.0.1 or printer.local
-    let ending = host.rsplit('.').next()?;
-    let public = host.contains('.') && !host.contains(' ') && ending.len() >= 2 && ending.chars().all(char::is_alphabetic) && !["local", "lan", "internal", "home"].contains(&ending);
-    public.then_some(host)
+/// Where an address leads.
+#[derive(PartialEq, Debug)]
+pub enum Place<'a> {
+    Local,
+    Site(&'a str),
+    /// Something is being typed there at the moment.
+    Nowhere,
+}
+
+pub fn place(address: &str) -> Place<'_> {
+    let address = address.trim();
+    let is = |start: &str| address.get(..start.len()).is_some_and(|a| a.eq_ignore_ascii_case(start));
+    if ["file:", "about:", "moz-extension:", "view-source:", "data:", "blob:", "["].into_iter().any(is) {
+        return Place::Local;
+    }
+    let rest = ["https://", "http://"].into_iter().find(|s| is(s)).map_or(address, |s| &address[s.len()..]);
+    let server = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // user:password@server is possible too
+    let server = server.rsplit('@').next().unwrap_or_default();
+    if server.starts_with('[') {
+        return Place::Local;
+    }
+    let (host, port) = server.split_once(':').map_or((server, None), |(h, p)| (h, Some(p)));
+    let numbers = host.split('.').count() == 4 && host.split('.').all(|n| n.parse::<u8>().is_ok());
+    let ending = host.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    let inside = ["localhost", "local", "test", "lan", "internal", "home", "arpa", "example", "invalid"].contains(&ending.as_str());
+    let named = !host.is_empty() && !host.contains(' ');
+    if named && (numbers || inside || port.is_some_and(|p| p.parse::<u16>().is_ok()) && !host.contains('.')) {
+        return Place::Local;
+    }
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let public = named && host.contains('.') && ending.len() >= 2 && ending.chars().all(char::is_alphabetic);
+    if public { Place::Site(host) } else { Place::Nowhere }
 }
 
 fn window_title(window: isize) -> String {
@@ -283,25 +332,37 @@ impl Scout {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()
             };
+            // What was found out before, so that nobody is asked twice. Failures are tried again after a minute.
+            let mut videos: HashMap<String, (Option<Arc<Video>>, Instant)> = HashMap::new();
+            let mut sites: HashMap<String, (Option<About>, Instant)> = HashMap::new();
+            const AGAIN: Duration = Duration::from_secs(60);
             while let Ok(mut question) = questions.recv() {
                 // Only the newest page matters.
                 while let Ok(newer) = questions.try_recv() {
                     question = newer;
                 }
-                let address = tools.as_ref().and_then(|t| address(t, question.window));
+                let address = tools.as_ref().and_then(|t| address(t, question.window)).unwrap_or_default();
                 // You may have gone to another page meanwhile. Then this address belongs to that one.
                 if mood::page_title(&window_title(question.window)) != mood::page_title(&question.title) {
                     continue;
                 }
-                let page = match address.as_deref() {
-                    None => Page::Unknown,
-                    Some(a) => match (video_id(a), host(a)) {
-                        (Some(id), _) => fetch(id).map_or(Page::Unknown, |v| Page::Video(Box::new(v))),
-                        (None, Some(host)) => Page::Site(host.to_string(), if question.doubtful { about(host) } else { None }),
-                        (None, None) => Page::Unknown,
-                    },
+                let page = match (place(&address), video_id(&address)) {
+                    (Place::Local, _) => Page::Local,
+                    (_, Some(id)) => {
+                        if videos.get(id).is_none_or(|(v, when)| v.is_none() && when.elapsed() > AGAIN) {
+                            videos.insert(id.to_string(), (fetch(id).map(Arc::new), Instant::now()));
+                        }
+                        videos[id].0.clone().map_or(Page::Unknown, Page::Video)
+                    }
+                    (Place::Site(host), None) => {
+                        if question.ask_site && mood::known_site(host).is_none() && sites.get(host).is_none_or(|(a, when)| a.is_none() && when.elapsed() > AGAIN) {
+                            sites.insert(host.to_string(), (about(host), Instant::now()));
+                        }
+                        Page::Site(host.to_string(), sites.get(host).and_then(|s| s.0.clone()))
+                    }
+                    (Place::Nowhere, None) => Page::Unknown,
                 };
-                if reply.send(Answer { title: question.title, page }).is_err() {
+                if reply.send(Answer { window: question.window, title: question.title, page }).is_err() {
                     return;
                 }
             }
@@ -342,7 +403,7 @@ mod tests {
     #[test]
     fn judges_with_whatever_it_knows() {
         let lessons = Lessons::default();
-        let video = |title: &str, category: &str| may_stay(&Page::Video(Box::new(Video { title: title.into(), category: category.into(), channel: "C".into(), ..Video::default() })), "", &lessons);
+        let video = |title: &str, category: &str| may_stay(&Page::Video(Arc::new(Video { title: title.into(), category: category.into(), channel: "C".into(), ..Video::default() })), "", &lessons);
         assert!(video("Linux networking tutorial for beginners", "Education"));
         assert!(video("Лекція: алгоритми та структури даних", "People & Blogs"));
         assert!(!video("Funny cats compilation, try not to laugh", "Entertainment"));
@@ -351,7 +412,16 @@ mod tests {
         assert!(may_stay(&Page::Unknown, "Python tutorial: functions", &lessons));
         assert!(!may_stay(&Page::Unknown, "Minecraft funny moments compilation", &lessons));
         assert!(may_stay(&Page::Unknown, "", &lessons), "knowing nothing is no reason to close");
-        assert_eq!((host("https://www.netflix.com/browse?x"), host("uni-x.de"), host("about:config"), host("python tutorial"), host("192.168.0.1/admin"), host("nas.local"), host("")), (Some("netflix.com"), Some("uni-x.de"), None, None, None, None, None));
+        for local in ["localhost:3000/x", "http://localhost", "127.0.0.1:8080", "https://192.168.0.1/admin", "10.10.11.5", "nas.local", "shop.test/cart", "app.localhost:5173", "[::1]:3000", "http://[::1]/", "file:///C:/x.html", "about:config", "kali:8000", "user:pw@localhost:80"] {
+            assert_eq!(place(local), Place::Local, "{local}");
+        }
+        assert_eq!(place("https://www.netflix.com/browse?x"), Place::Site("netflix.com"));
+        assert_eq!(place("uni-x.de"), Place::Site("uni-x.de"));
+        assert_eq!(place("discord.com:443/app"), Place::Site("discord.com"));
+        // A local name inside a real address changes nothing.
+        assert_eq!(place("https://instagram.com/localhost:3000"), Place::Site("instagram.com"));
+        assert_eq!(place("https://localhost.evil.com/"), Place::Site("localhost.evil.com"));
+        assert!(["python tutorial", "", "insta", "http://"].iter().all(|a| place(a) == Place::Nowhere));
     }
 
     #[test]
@@ -364,6 +434,59 @@ mod tests {
         assert!(is_fun(0.75, Some(0.9)) && !is_fun(0.7, Some(0.75)) && !is_fun(0.99, Some(0.2)) && !is_fun(0.5, Some(1.0)) && !is_fun(0.9, None) && is_fun(0.95, None));
     }
 
+    /// Her judgement on the sites in SITES, one per line as {"host", "titles"}. Prints everything that is not plain work.
+    #[test]
+    #[ignore = "needs a list of sites"]
+    fn judges_a_list_of_sites() {
+        use crate::sites::{is_institution, is_known_shop, is_serious};
+        let text = std::fs::read_to_string(std::env::var("SITES").expect("SITES")).unwrap();
+        let rows: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let lessons = Lessons::default();
+        let judge = |v: &Value| {
+            let (host, title) = (v["host"].as_str().unwrap(), v["titles"][0].as_str().unwrap_or(""));
+            if place(host) == Place::Local { return "local".to_string() }
+            if is_serious(host, title) { return "SERIOUS".to_string() }
+            if let Some(a) = mood::known_site(host) { return format!("{a:?}") }
+            if is_institution(host) { return "institution".to_string() }
+            if is_known_shop(host) { return "shop".to_string() }
+            let g = lessons.read(title);
+            let about = if g.learn < 0.6 { about(host) } else { None };
+            let words = about.as_ref().map(|a| lessons.read(&a.words).fun);
+            if is_fun(g.fun, words) { format!("CLOSE {:.2} {:.2?}", g.fun, words) }
+            else if about.is_some_and(|a| is_a_shop(&a, &lessons)) { "shop".into() }
+            else if g.fun >= 0.6 { format!("work, doubtful {:.2} {:.2?}", g.fun, words) }
+            else { "work".into() }
+        };
+        let results: Vec<(String, String)> = rows.chunks(16).flat_map(|part| std::thread::scope(|s| {
+            let jobs: Vec<_> = part.iter().map(|v| s.spawn(|| (judge(v), v["host"].as_str().unwrap().to_string()))).collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect::<Vec<_>>()
+        })).collect();
+        let mut groups: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+        for (verdict, host) in &results {
+            let key = verdict.split(' ').next().unwrap();
+            groups.entry(if verdict.contains("doubtful") { "work, doubtful" } else { key }).or_default().push(if key == "CLOSE" || verdict.contains("doubtful") { format!("{host} ({})", &verdict[verdict.find(|c: char| c.is_ascii_digit()).unwrap_or(0)..]) } else { host.clone() });
+        }
+        groups.iter().for_each(|(k, v)| println!("== {k} {}: {}", v.len(), v.join(", ")));
+    }
+
+    #[test]
+    #[ignore = "asks about 40 sites"]
+    fn recognises_real_shops() {
+        let shops = "amazon.de rozetka.com.ua ebay.de zalando.de otto.de mediamarkt.de prom.ua aliexpress.com ikea.com thomann.de comfy.ua etsy.com olx.ua kleinanzeigen.de alternate.de notebooksbilliger.de foxtrot.com.ua saturn.de decathlon.de aboutyou.de";
+        let others = "github.com stackoverflow.com wikipedia.org docs.python.org hackthebox.com tryhackme.com portswigger.net tagesschau.de tu-berlin.de coursera.org udemy.com deepl.com kali.org owasp.org arxiv.org medium.com notion.so overleaf.com bbc.com cloudflare.com";
+        let lessons = Lessons::default();
+        let results: Vec<_> = std::thread::scope(|s| {
+            let jobs: Vec<_> = shops.split(' ').map(|h| (true, h)).chain(others.split(' ').map(|h| (false, h))).map(|(shop, h)| s.spawn(move || (shop, h, about(h)))).collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+        for (shop, host, a) in results {
+            let seen = a.as_ref().map(|a| is_a_shop(a, &lessons));
+            if seen != Some(shop) {
+                println!("{} {host}: {:?} learn {:.2} | {}", if shop { "SHOP" } else { "other" }, seen, a.as_ref().map_or(0.0, |a| lessons.read(&a.words).learn), a.map_or(String::new(), |a| a.words.chars().take(110).collect()));
+            }
+        }
+    }
+
     /// The whole judgement on real sites: they are asked how they describe themselves.
     #[test]
     #[ignore = "asks about 60 sites"]
@@ -372,14 +495,14 @@ mod tests {
         let lessons = Lessons::default();
         let check = |host: &str, title: &str| {
             let t = lessons.read(title).fun;
-            let a = if t >= DOUBT { about(host).map(|a| (lessons.read(&a).fun, a)) } else { None };
+            let a = if t >= DOUBT { about(host).map(|a| (lessons.read(&a.words).fun, a.words)) } else { None };
             (is_fun(t, a.as_ref().map(|a| a.0)), t, a)
         };
         let text = std::fs::read_to_string("tools/brain/data/pages.jsonl").unwrap();
         let mut jobs: Vec<(bool, String, String)> = fun.split(';').filter_map(|f| f.split_once('|')).map(|(h, t)| (true, h.to_string(), t.to_string())).collect();
         for v in text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).filter(|v| v["topic"] == "hacker news") {
             let (title, host) = v["title"].as_str().unwrap().rsplit_once(" | ").unwrap();
-            if lessons.read(title).fun >= DOUBT && super::host(host).is_some() {
+            if lessons.read(title).fun >= DOUBT && matches!(place(host), Place::Site(_)) {
                 jobs.push((false, host.to_string(), title.to_string()));
             }
         }

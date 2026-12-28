@@ -1,0 +1,72 @@
+//! What is certain about a site from its address alone.
+
+/// Whether a host is this site or a part of it.
+fn is(host: &str, site: &str) -> bool {
+    host == site || host.strip_suffix(site).is_some_and(|rest| rest.ends_with('.'))
+}
+
+/// Universities, schools, authorities and the like. She never closes them, whatever their titles say.
+pub fn is_institution(host: &str) -> bool {
+    let part = |p: &str| host.split('.').any(|label| label == p);
+    ["edu", "gov", "ac", "mil"].into_iter().any(part)
+        || ["uni-", "hochschule", "moodle", "ecampus", "classroom."].iter().any(|w| host.contains(w))
+        || ["rub.de", "kpi.ua", "bund.de", "europa.eu", "wikipedia.org", "archive.org", "prometheus.org.ua", "gradescope.eu", "gradescope.com", "turnitin.com"].iter().any(|s| is(host, s))
+}
+
+/// Exams and live lectures. Nothing may cover the screen there, so she disappears as in a call.
+pub fn is_serious(host: &str, title: &str) -> bool {
+    let title = title.to_lowercase();
+    let label = |w: &str| host.split('.').any(|l| l.trim_end_matches(|c: char| c.is_ascii_digit()) == w);
+    // Whole words only: example.com is no exam.
+    let word = |w: &str| host.split(['.', '-']).any(|part| part == w);
+    ["exam", "exams", "klausur", "klausuren", "proctor", "assessment"].into_iter().any(word)
+        || label("bbb")
+        || ["meet.google.com", "teams.microsoft.com", "teams.live.com", "webex.com", "meet.jit.si"].iter().any(|s| is(host, s))
+        || is(host, "zoom.us") && (title.contains("meeting") || title.contains("webinar"))
+        || ["online exam", "online-klausur", "e-klausur", "quiz attempt", "attempt quiz", "testversuch", "спроба тесту", "онлайн-іспит", "bigbluebutton"].iter().any(|w| title.contains(w))
+}
+
+/// Shops that do not answer programs, so they cannot be asked what they are.
+pub fn is_known_shop(host: &str) -> bool {
+    let shops = ["amazon", "rozetka", "zalando", "etsy", "aboutyou", "decathlon", "comfy", "foxtrot", "temu", "shein", "ebay", "otto", "ikea", "aliexpress", "notebooksbilliger", "mediamarkt", "saturn", "cropp", "dm", "netto-online"];
+    // The name of the shop is the label before the ending: amazon.de, rozetka.com.ua
+    let labels: Vec<&str> = host.split('.').collect();
+    let hard = labels.iter().rposition(|l| !["com", "co", "net", "org"].contains(l) && l.len() > 1 && Some(l) != labels.last().as_ref().map(|l| *l));
+    // aws.amazon.com and the like are tools, not the shop
+    !host.starts_with("aws.") && !host.contains("developer") && !host.contains("docs.") && hard.is_some_and(|i| shops.contains(&labels[i]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_what_must_not_be_touched() {
+        for host in ["moodle.ruhr-uni-bochum.de", "cloud.fsr.rub.de", "do.ipo.kpi.ua", "my.diia.gov.ua", "id.bund.de", "mit.edu", "cam.ac.uk", "classroom.google.com", "gradescope.eu", "uk.wikipedia.org"] {
+            assert!(is_institution(host), "{host}");
+        }
+        for host in ["education-games.com", "twitch.tv", "grub.de", "community.com", "universe.com", "netflix.com"] {
+            assert!(!is_institution(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn disappears_in_exams_and_live_lectures() {
+        for (host, title) in [("online-exam.ruhr-uni-bochum.de", "Test"), ("bbb02.kpi.ua", "Лекція"), ("bbb.kpi.ua", ""), ("us05web.zoom.us", "Zoom Meeting"), ("meet.google.com", "Meet"), ("moodle.uni.de", "Testversuch 1 (Seite 2 von 5)")] {
+            assert!(is_serious(host, title), "{host}");
+        }
+        for (host, title) in [("moodle.ruhr-uni-bochum.de", "Kurs: Kryptographie"), ("zoom.us", "Pricing"), ("example.com", "Exam tips"), ("youtube.com", "How to pass")] {
+            assert!(!is_serious(host, title), "{host}");
+        }
+    }
+
+    #[test]
+    fn knows_shops_but_not_their_tools() {
+        for host in ["amazon.de", "smile.amazon.co.uk", "rozetka.com.ua", "bt.rozetka.com.ua", "zalando.de", "cropp.com", "dm.de"] {
+            assert!(is_known_shop(host), "{host}");
+        }
+        for host in ["aws.amazon.com", "docs.aws.amazon.com", "developer.ebay.com", "github.com", "saturn-project.org", "x.com", "de", ""] {
+            assert!(!is_known_shop(host), "{host}");
+        }
+    }
+}

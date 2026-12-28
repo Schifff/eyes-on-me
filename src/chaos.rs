@@ -78,7 +78,9 @@ fn any_address_and_any_page() {
         if let Some(id) = video::video_id(&a) {
             assert!(id.len() == 11 && id.is_ascii() && !id.contains(['/', '&', '%']), "{a:?} gives {id:?}");
         }
-        assert!(video::host(&a).is_none_or(|h| h.contains('.') && !h.contains(['/', ' ', ':', '?'])), "{a:?}");
+        if let video::Place::Site(h) = video::place(&a) {
+            assert!(h.contains('.') && !h.contains(['/', ' ', ':', '?']), "{a:?}");
+        }
         let page = dice.text(&html, 14);
         assert!(video::describe(&page).chars().count() <= 500);
         video::read_page(&page);

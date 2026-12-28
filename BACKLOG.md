@@ -15,3 +15,7 @@ Simplest first version: she asks "How did you sleep?", you pick good, so-so or b
 
 ## Coins
 Switched off by `COINS` in src/mood.rs. The shop, the gifts and earning still exist and are tested.
+
+## Turning the PC off at 1:30
+Switched off by `POWER_OFF` in src/night.rs while the program is still being developed. Never tried for real:
+everything up to the moment of turning off is tested. Bring it back later.

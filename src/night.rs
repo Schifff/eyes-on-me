@@ -1,6 +1,10 @@
 //! Bedtime. She reminds you, warns you, and at half past one she turns the PC off.
 //! You can ask for 15 more minutes, once a night. No Windows calls here: hundreds of nights can be tested.
 
+/// Switched off for now, as asked on 28 December 2026: no turning off at 1:30 and no warnings about it.
+/// Only the evening reminder stays. The tests always use it, so that it keeps working. To bring it back: true.
+const POWER_OFF: bool = cfg!(test);
+
 const HOUR: u32 = 3600;
 /// Times are counted from noon, so that a night is not cut in two at midnight.
 const REMINDER: u32 = 11 * HOUR + HOUR / 2;
@@ -54,6 +58,9 @@ impl Night {
         if passed(REMINDER) {
             return Some(Event::Say(EVENING));
         }
+        if !POWER_OFF {
+            return None;
+        }
         let off = self.off();
         if in_call && t + GRACE >= off && t < MORNING {
             // After the call there are five minutes left, beginning with the next tick.
@@ -78,7 +85,7 @@ impl Night {
 
     /// Whether you may still ask for more time now.
     pub fn may_ask(&self) -> bool {
-        !self.extended && self.last.is_some_and(|t| t >= OFF - 1800 && t < MORNING && self.awake_since < OFF)
+        POWER_OFF && !self.extended && self.last.is_some_and(|t| t >= OFF - 1800 && t < MORNING && self.awake_since < OFF)
     }
 
     /// 15 more minutes. False if you have had them already.

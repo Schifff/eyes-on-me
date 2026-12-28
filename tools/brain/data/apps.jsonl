@@ -148,6 +148,11 @@
 {"label": "plain", "topic": "apps and pages: plain", "test": false, "title": "Firefox browser", "channel": ""}
 {"label": "plain", "topic": "apps and pages: plain", "test": false, "title": "Google Chrome browser", "channel": ""}
 {"label": "plain", "topic": "apps and pages: plain", "test": false, "title": "driver installer setup", "channel": ""}
+{"label": "plain", "topic": "apps and pages: plain", "test": false, "title": "Internet Archive: Digital Library of Free & Borrowable Books, Movies, Music & Wayback Machine", "channel": ""}
+{"label": "plain", "topic": "apps and pages: plain", "test": false, "title": "School timetable bells schedule", "channel": ""}
+{"label": "plain", "topic": "apps and pages: plain", "test": false, "title": "Розклад дзвінків уроків", "channel": ""}
+{"label": "plain", "topic": "apps and pages: plain", "test": false, "title": "Sign in to your Microsoft account", "channel": ""}
+{"label": "plain", "topic": "apps and pages: plain", "test": false, "title": "Tickets book event registration", "channel": ""}
 {"label": "plain", "topic": "apps and pages: plain", "test": true, "title": "Microsoft Edge Update", "channel": ""}
 {"label": "plain", "topic": "apps and pages: plain", "test": true, "title": "Kaspersky Security", "channel": ""}
 {"label": "plain", "topic": "apps and pages: plain", "test": true, "title": "Canon printer utility", "channel": ""}
@@ -219,6 +224,23 @@
 {"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Kinopoisk кино", "channel": ""}
 {"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "SoundCloud music", "channel": ""}
 {"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "YouTube Music", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Hearthstone - Blizzard Entertainment cards expansion", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Hearthstone decks meta statistics winrate", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Hearthstone deck guide streamer legend rank", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "HearthPwn Hearthstone decks forum", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Battle.net Shop games", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Blizzard Forums patch notes", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Supercell Store Clash Royale Brawl Stars Clash of Clans", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Clash Royale event rewards", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Facebook – log in or sign up", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Facebook friends feed watch", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Reddit - The heart of the internet", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Free personality test which character are you", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "League of Legends champion builds tier list", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Genshin Impact interactive map", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Valorant tracker stats", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Minecraft wiki crafting", "channel": ""}
+{"label": "fun", "topic": "apps and pages: fun", "test": false, "title": "Steam community market skins", "channel": ""}
 {"label": "fun", "topic": "apps and pages: fun", "test": true, "title": "Overwatch 2 Blizzard Entertainment", "channel": ""}
 {"label": "fun", "topic": "apps and pages: fun", "test": true, "title": "Elden Ring FromSoftware", "channel": ""}
 {"label": "fun", "topic": "apps and pages: fun", "test": true, "title": "Rockstar Games Launcher", "channel": ""}

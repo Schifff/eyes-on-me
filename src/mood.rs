@@ -93,6 +93,20 @@ pub fn page_title(title: &str) -> String {
     page_names(title).swap_remove(0)
 }
 
+/// What you decided about a site, by its address. This is certain, unlike the title of a page.
+pub fn known_site(host: &str) -> Option<Activity> {
+    let is = |site: &str| host == site || host.strip_suffix(site).is_some_and(|rest| rest.ends_with('.'));
+    if ["x.com", "twitter.com", "instagram.com", "discord.com"].into_iter().any(is) {
+        Some(Activity::Social)
+    } else if ["chess.com", "lichess.org", "chesspuzzle.net", "listudy.org", "chess24.com", "chesstempo.com"].into_iter().any(is) {
+        Some(Activity::Chess)
+    } else if host == "youtube.com" || host == "m.youtube.com" {
+        Some(Activity::YouTube)
+    } else {
+        None
+    }
+}
+
 /// What may be written into the diary. Pages in private windows stay private.
 pub fn title_for_diary(title: &str) -> &str {
     let private = title.rfind("Mozilla Firefox").is_some_and(|at| title[at..].len() > "Mozilla Firefox".len()) || title.contains("InPrivate");
@@ -372,6 +386,14 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
     use crate::{night, sprint};
     all.extend(night::LINES.map(|l| (l, Tone::Calm)));
     all.extend([(sprint::START, Tone::Angry), (sprint::HALFWAY, Tone::Proud), (sprint::FINISHED, Tone::Proud)]);
+    use crate::day::Grade;
+    all.extend(crate::day::lines().into_iter().map(|(l, g)| (l, match g {
+        Grade::Star | Grade::A => Tone::Proud,
+        Grade::B => Tone::Calm,
+        Grade::C => Tone::Annoyed,
+        Grade::D => Tone::Disappointed,
+        Grade::Nothing => Tone::Sad,
+    })));
     all.extend(ENOUGH_FEED.map(|l| (l, Tone::Annoyed)));
     let mut seen = std::collections::HashSet::new();
     all.retain(|l| seen.insert(l.0));
@@ -454,6 +476,13 @@ mod tests {
         for (hour, social, chess) in [(7, false, false), (8, true, true), (17, true, true), (18, true, false), (19, true, false), (20, false, false)] {
             assert_eq!(forbidden(Activity::Social, hour), social, "social at {hour}");
             assert_eq!(forbidden(Activity::Chess, hour), chess, "chess at {hour}");
+        }
+    }
+
+    #[test]
+    fn knows_sites_by_their_address() {
+        for (host, expected) in [("x.com", Some(Activity::Social)), ("mobile.x.com", Some(Activity::Social)), ("netflix.com", None), ("max.com", None), ("chess.com", Some(Activity::Chess)), ("lichess.org", Some(Activity::Chess)), ("mychess.com", None), ("youtube.com", Some(Activity::YouTube)), ("github.com", None), ("", None)] {
+            assert_eq!(known_site(host), expected, "{host}");
         }
     }
 
