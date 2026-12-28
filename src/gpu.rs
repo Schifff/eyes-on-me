@@ -377,7 +377,11 @@ pub struct Gpu {
     paints: Vec<Paint>,
     shapes: Vec<Shape>,
     /// These points tell how much room she needs, together with the number of bones of each mesh.
-    outposts: Vec<Vec<Outpost>>,
+    outposts: Vec<Outposts>,
+    /// The few that are asked first
+    scouts: Vec<Outposts>,
+    /// Where those were when her room was measured, that room, and for which picture size
+    roomed: (Vec<glam::Vec2>, Area, (u32, u32)),
     joints: Vec<usize>,
     /// Where they are in this moment, and where they were in the last picture.
     posts: Vec<glam::Vec2>,
@@ -387,7 +391,7 @@ pub struct Gpu {
     lit_for: Option<(u32, u32)>,
     /// Where the light stood then, and where she did
     sun: (Mat4, f32),
-    measured: Option<Area>,
+    measured: bool,
     /// Mesh and part, in drawing order.
     order: Vec<(usize, usize)>,
     canvas: Option<Canvas>,
@@ -547,29 +551,48 @@ fn filled_part(map: &Pixmap) -> Option<(Pixmap, Vec4)> {
 }
 
 /// A few points of a mesh that stand for all of them: from every small cube one. The others are not further away than
-/// `CUBE` in any direction.
-fn outposts(mesh: &Mesh) -> Vec<Outpost> {
+/// `cube` in any direction.
+fn outposts(mesh: &Mesh, cube: f32) -> Outposts {
     let mut seen = std::collections::HashSet::new();
-    let points = mesh.vertices.iter().filter(|v| seen.insert((v.position / CUBE).floor().as_ivec3()));
-    points.map(|v| {
-        // Most points hang on one or two bones, so the others need no work. Each place is multiplied beforehand.
-        let mut by: Vec<(f32, u16)> = v.weights.into_iter().zip(v.joints).filter(|b| b.0 > 0.0).collect();
-        by.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut post = Outpost { by: [(0, Vec4::ZERO); 4], bones: by.len() };
-        post.by.iter_mut().zip(&by).for_each(|(to, (weight, bone))| *to = (*bone, v.position.extend(1.0) * *weight));
-        post
-    }).collect()
+    let mut out = Outposts::default();
+    for v in mesh.vertices.iter().filter(|v| seen.insert((v.position / cube).floor().as_ivec3())) {
+        // Most points hang on one or two bones, so the others need no work.
+        let by = || v.weights.into_iter().zip(v.joints).filter(|b| b.0 > 0.0);
+        out.bones.push(by().count() as u8);
+        out.parts.extend(by().map(|(weight, bone)| (v.position.extend(1.0) * weight, bone)));
+    }
+    out
 }
 
-/// A point on her, as the bones that hold it, each with its share of the place.
-#[derive(Clone, Copy)]
-struct Outpost {
-    by: [(u16, Vec4); 4],
-    bones: usize,
+/// Points on her, packed closely, because they are looked at for every picture.
+#[derive(Default)]
+struct Outposts {
+    /// How many bones hold each point
+    bones: Vec<u8>,
+    /// For each of these its share of the place, multiplied beforehand, and which bone it is
+    parts: Vec<(Vec4, u16)>,
+}
+
+impl Outposts {
+    /// Every point where these bones put it
+    fn each(&self, bones: &[Mat4], mut then: impl FnMut(Vec4)) {
+        let mut parts = self.parts.iter();
+        for &n in &self.bones {
+            let mut at = Vec4::ZERO;
+            for (part, bone) in parts.by_ref().take(n as usize) {
+                at += bones[*bone as usize] * *part;
+            }
+            then(at);
+        }
+    }
 }
 
 /// In metres
 const CUBE: f32 = 0.02;
+/// Far fewer points, which only tell whether she has moved.
+const LARGE_CUBE: f32 = 0.055;
+/// Until she has moved by so many points of the screen, she needs the same room.
+const SAME_ROOM: f32 = 4.0;
 
 /// A part of the picture: left, top, width and height.
 type Area = (u32, u32, u32, u32);
@@ -636,9 +659,9 @@ impl Gpu {
 
     /// Nothing of her has moved by half a point since the last picture, so a new one would look the same.
     pub fn is_still(&mut self, camera: Mat4, bones: &[[Mat4; MAX_BONES]], size: (u32, u32), full_height: f32) -> bool {
-        let still = self.moved(camera, bones, size, full_height) < 0.5;
+        let still = self.moved(camera, bones, size, full_height) < 0.45;
         if still {
-            self.measured = None; // by the next picture she will be in another pose
+            self.measured = false; // by the next picture she will be in another pose
         }
         still
     }
@@ -646,15 +669,29 @@ impl Gpu {
     /// How far she has moved since the last picture: the largest way of any part of her, in points of the screen.
     /// Call it right before `draw`, which then need not look again.
     fn moved(&mut self, camera: Mat4, bones: &[[Mat4; MAX_BONES]], size: (u32, u32), full_height: f32) -> f32 {
-        self.measured = Some(self.room(camera, bones, size, full_height));
+        self.scout(camera, bones, size, full_height);
+        self.measured = true;
         if self.canvas.as_ref().is_none_or(|c| c.of != size) {
             return f32::INFINITY;
         }
         furthest(&self.posts, &self.posts_drawn)
     }
 
+    /// Finds out where the few points are now.
+    fn scout(&mut self, camera: Mat4, bones: &[[Mat4; MAX_BONES]], (w, _): (u32, u32), full_height: f32) {
+        let half = glam::Vec2::new(w as f32, -full_height) * 0.5;
+        let middle = glam::Vec2::new(w as f32, full_height) * 0.5;
+        self.posts.clear();
+        for (points, bones) in self.scouts.iter().zip(bones) {
+            points.each(bones, |at| {
+                let at = camera * at;
+                self.posts.push(glam::Vec2::new(at.x, at.y) / at.w.max(0.01) * half + middle);
+            });
+        }
+    }
+
     /// The part of the picture that she can fill in this pose.
-    fn room(&mut self, camera: Mat4, bones: &[[Mat4; MAX_BONES]], (w, h): (u32, u32), full_height: f32) -> Area {
+    fn room(&self, camera: Mat4, bones: &[[Mat4; MAX_BONES]], (w, h): (u32, u32), full_height: f32) -> Area {
         // Beside each of these points there are others, and her outline.
         // In points of the picture, for the part of her that is nearest
         let nearest = crate::draw::NEAREST;
@@ -662,19 +699,18 @@ impl Gpu {
         let half = glam::Vec2::new(w as f32, -full_height) * 0.5;
         let middle = glam::Vec2::new(w as f32, full_height) * 0.5;
         let (mut low, mut high) = (glam::Vec2::MAX, glam::Vec2::MIN);
-        self.posts.clear();
         for ((points, bones), mesh) in self.outposts.iter().zip(bones).zip(&self.joints) {
             let to_screen: Vec<Mat4> = bones[..*mesh].iter().map(|b| camera * *b).collect();
-            for v in points {
-                let at: Vec4 = v.by[..v.bones].iter().map(|(bone, part)| to_screen[*bone as usize] * *part).sum();
-                if at.w < 0.01 {
-                    return (0, 0, w, h); // behind the camera, so better all of it
-                }
+            let mut behind = false;
+            points.each(&to_screen, |at| {
+                behind |= at.w < 0.01;
                 debug_assert!(at.z > 0.0 && at.z < at.w, "she reaches out of the depth: {}", at.z / at.w);
                 let place = glam::Vec2::new(at.x, at.y) / at.w * half + middle;
-                self.posts.push(place);
                 low = low.min(place);
                 high = high.max(place);
+            });
+            if behind {
+                return (0, 0, w, h); // behind the camera, so better all of it
             }
         }
         (low, high) = (low - more, high + more);
@@ -841,7 +877,9 @@ impl Gpu {
                 frame: buffer(&device, &[FrameData { camera: Mat4::IDENTITY, light: Vec4::ZERO, cheek: Vec4::ZERO, sun: Mat4::IDENTITY }], D3D11_BIND_CONSTANT_BUFFER)?,
                 paints: model.materials.iter().map(paint).collect::<Result<_>>()?,
                 shapes: model.meshes.iter().map(shape).collect::<Result<_>>()?,
-                outposts: model.meshes.iter().map(outposts).collect(),
+                outposts: model.meshes.iter().map(|m| outposts(m, CUBE)).collect(),
+                scouts: model.meshes.iter().map(|m| outposts(m, LARGE_CUBE)).collect(),
+                roomed: (Vec::new(), (0, 0, 0, 0), (0, 0)),
                 joints: model.meshes.iter().map(|m| m.joints.len()).collect(),
                 order,
                 posts: Vec::new(),
@@ -849,7 +887,7 @@ impl Gpu {
                 posts_lit: Vec::new(),
                 lit_for: None,
                 sun: (Mat4::IDENTITY, 0.0),
-                measured: None,
+                measured: false,
                 canvas: None,
                 stage: None,
                 seen_at,
@@ -1096,7 +1134,15 @@ impl Gpu {
     /// Draws her on a canvas, with 8 points for each one that is shown. Gives the canvas and where it lies in the picture.
     #[allow(clippy::too_many_arguments)]
     fn render(&mut self, model: &Model, camera: Mat4, light: Vec3, cheek: Vec4, bones: &[[Mat4; MAX_BONES]], size: (u32, u32), full_height: f32) -> Result<(Canvas, Area)> {
-        let room = self.measured.take().unwrap_or_else(|| self.room(camera, bones, size, full_height));
+        if !std::mem::take(&mut self.measured) {
+            self.scout(camera, bones, size, full_height);
+        }
+        if self.roomed.2 != size || furthest(&self.posts, &self.roomed.0) >= SAME_ROOM {
+            let room = self.room(camera, bones, size, full_height);
+            self.roomed.0.clone_from(&self.posts);
+            (self.roomed.1, self.roomed.2) = (room, size);
+        }
+        let room = self.roomed.1;
         std::mem::swap(&mut self.posts, &mut self.posts_drawn);
         // While she only breathes, her shadows move by less than a point. Then the ones from before are good enough.
         let same_light = self.lit_for == Some(size) && (cheek.z - self.sun.1).abs() < 0.001 && furthest(&self.posts_drawn, &self.posts_lit) < 1.0;
@@ -1365,7 +1411,7 @@ mod tests {
         use crate::{body::{tests::ACT, Act, Gesture}, mood::Mood};
         let file = include_bytes!("../model/companion.vrm");
         let mut body = crate::body::Body::new(crate::vrm::load(file).unwrap()).unwrap();
-        let posts: Vec<_> = body.model.meshes.iter().map(outposts).collect();
+        let posts: Vec<_> = body.model.meshes.iter().map(|m| outposts(m, CUBE)).collect();
         let lips = |t: f32| crate::voice::Lips { open: (t * 9.0).sin().abs(), wide: (t * 5.0).sin() };
         let cases: [(&str, f32, Box<dyn Fn(f32) -> Act>); 6] = [
             ("standing in the corner", 30.0, Box::new(|t| Act { time: t, ..ACT })),
@@ -1389,10 +1435,10 @@ mod tests {
                 let mut starts = Vec::new();
                 for (posts, bones) in posts.iter().zip(&body.bones) {
                     starts.push(at.len());
-                    at.extend(posts.iter().map(|v| {
-                        let c = camera * v.by[..v.bones].iter().map(|(bone, part)| bones[*bone as usize] * *part).sum::<Vec4>();
-                        glam::Vec2::new(c.x / c.w * 372.5, c.y / c.w * 764.0)
-                    }));
+                    posts.each(bones, |p| {
+                        let c = camera * p;
+                        at.push(glam::Vec2::new(c.x / c.w * 372.5, c.y / c.w * 764.0));
+                    });
                 }
                 let far = |a: &[glam::Vec2], b: &[glam::Vec2]| a.iter().zip(b).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max);
                 if !shown.is_empty() {
@@ -1485,6 +1531,7 @@ mod tests {
                 assert!(other < 25, "{gesture:?} at {part} of 12, canvas {used} wide: {other} points differ");
             }
         }
+        println!("{} points, of these {} are asked first", gpu.outposts.iter().map(|o| o.bones.len()).sum::<usize>(), gpu.scouts.iter().map(|o| o.bones.len()).sum::<usize>());
         println!("widest canvas {widest} of {w}, at most {most} points differ");
     }
 

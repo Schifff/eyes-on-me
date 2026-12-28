@@ -625,7 +625,8 @@ impl Body {
                     let link = &mut self.links[l];
                     let spring = &self.model.springs[link.spring];
                     let base = parent.transform_point3(node.position);
-                    let still = parent.to_scale_rotation_translation().1 * rotation;
+                    let turned = parent.to_scale_rotation_translation().1;
+                    let still = turned * rotation;
                     let length = link.end.length();
                     let axis = link.end / length;
                     let momentum = (link.now - link.before) * (1.0 - spring.drag);
@@ -641,7 +642,7 @@ impl Body {
                     link.before = link.now;
                     link.now = next;
                     let bend = Quat::from_rotation_arc((still * axis).normalize(), ((next - base) / length).normalize());
-                    rotation = parent.to_scale_rotation_translation().1.inverse() * bend * still;
+                    rotation = turned.inverse() * bend * still;
                 }
                 self.world[n] = parent * Mat4::from_scale_rotation_translation(node.scale, rotation.normalize(), node.position);
             }
