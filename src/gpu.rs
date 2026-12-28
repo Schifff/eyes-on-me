@@ -609,7 +609,7 @@ impl Gpu {
     pub fn with_driver(model: &Model, file: &[u8], seen_at: f32, driver: D3D_DRIVER_TYPE) -> Result<Gpu> {
         let (mut device, mut context) = (None, None);
         unsafe {
-            D3D11CreateDevice(None, driver, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
+            D3D11CreateDevice(None, driver, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
             let (device, context) = (made(device)?, made(context)?);
 
             let shaders = |vertex: &str, pixel: &str| -> Result<_> {
