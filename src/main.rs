@@ -228,13 +228,16 @@ impl Screen {
 
     /// Takes the picture and leaves an empty one. It never waits: Windows may be asking this thread something
     /// meanwhile, and then both would wait forever.
-    fn show(&self, map: &mut Pixmap, pos: (i32, i32), scale: f32, text: Option<String>) {
+    /// False if it is still busy with the one before.
+    fn show(&self, map: &mut Pixmap, pos: (i32, i32), scale: f32, text: Option<String>) -> bool {
         let (w, h) = (map.width(), map.height());
         let next = self.used.try_iter().find(|m| (m.width(), m.height()) == (w, h)).or_else(|| Pixmap::new(w, h));
-        let Some(next) = next else { return };
+        let Some(next) = next else { return false };
         if let Err(mpsc::TrySendError::Full(late) | mpsc::TrySendError::Disconnected(late)) = self.pictures.try_send((std::mem::replace(map, next), pos, scale, text)) {
             *map = late.0;
+            return false;
         }
+        true
     }
 }
 
@@ -286,6 +289,18 @@ unsafe fn browser_windows() -> Vec<HWND> {
     let mut list: Vec<HWND> = Vec::new();
     EnumWindows(Some(each), &mut list as *mut _ as LPARAM);
     list
+}
+
+/// What is painted by hand around her: the bar at her feet, the bubble with its words, and hearts.
+#[derive(Clone, PartialEq, Default)]
+struct Extras {
+    /// In small steps, and whether it is a sprint
+    bar: Option<(u32, bool)>,
+    bubble: Option<String>,
+    /// The moment, because hearts always move
+    hearts: Option<u64>,
+    /// Where, if there is anything at all
+    place: Option<((i32, i32), (u32, u32))>,
 }
 
 /// The PC is locked, so nobody sees her.
@@ -461,6 +476,13 @@ struct App {
     /// What the last picture showed besides her, where it was, and for how many pictures that has been so.
     painted_on: Option<(bool, bool, bool, (u32, u32), (i32, i32))>,
     same_place: u32,
+    /// Her main window. It gets the messages, and shows what is painted by hand.
+    window: HWND,
+    stage: HWND,
+    /// Where the stage is: left, top, width and height
+    stage_area: (i32, i32, i32, i32),
+    /// What was painted by hand last, and where
+    extras: Option<Extras>,
     drawn_at: Instant,
     blush_drawn: f32,
     locked_since: Option<u64>,
@@ -565,7 +587,12 @@ fn run() {
         let body = vrm::load(HER).and_then(Body::new).expect("the model is built in and tested");
         // You see her, but screen shares, recordings and screenshots do not. Debug builds stay
         // capturable, so the drawing can be checked with a screenshot.
-        let private = cfg!(debug_assertions) || [hwnd, curtain, light, card, heart, orders].iter().all(|&w| SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE) != 0);
+        // She herself stands on a stage of her own, as wide as the screen. Windows fills it right from the graphics card, and
+        // clicks go through it. What is painted by hand stays in the window above.
+        let stage = CreateWindowExW(style | WS_EX_NOREDIRECTIONBITMAP, light_class.lpszClassName, w!("Stage"), WS_POPUP, 0, 0, 0, 0, curtain, null_mut(), instance, null());
+        assert!(!stage.is_null(), "could not create the stage");
+        SetLayeredWindowAttributes(stage, 0, 255, LWA_ALPHA);
+        let private = cfg!(debug_assertions) || [hwnd, stage, curtain, light, card, heart, orders].iter().all(|&w| SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE) != 0);
         let now = GetTickCount64();
         #[cfg(debug_assertions)]
         let breaks = std::env::var("TEST_BREAK").ok().and_then(|n| n.parse().ok()).map_or_else(Breaks::default, Breaks::due);
@@ -631,6 +658,10 @@ fn run() {
             full: false,
             enters: true,
             screen: Screen::new(hwnd),
+            window: hwnd,
+            stage,
+            stage_area: (0, 0, 0, 0),
+            extras: None,
             pos: (0, 0),
             lively: false,
             on_battery: false,
@@ -1243,6 +1274,9 @@ impl App {
             self.visible = visible;
             self.enters |= visible;
             ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            if !visible {
+                ShowWindow(self.stage, SW_HIDE); // it comes back with her first picture
+            }
         }
         if !visible {
             self.next_watch = self.now + 1000;
@@ -1486,33 +1520,67 @@ impl App {
             return;
         }
         self.drawn_at = Instant::now();
-        // A picture from a moment ago belongs where she was a moment ago.
-        let was = std::mem::replace(&mut self.pos, pos);
-        let pos = if journal::cost(" draw her", || self.draw_her()) { was } else { pos };
-        if self.full {
-            draw::floor_shadow(&mut self.map, self.scale);
-        }
-        if joyful {
-            draw::hearts(&mut self.map, self.scale, (JOY_MS - (self.joy_until - self.now)) as f32 / 1000.0);
-        }
-        if !self.full {
+        let bar = if self.full { None } else { self.coach.progress().map(|part| (part, true)).or_else(|| {
             let session = self.companion.worked % SESSION;
-            if let Some(part) = self.coach.progress() {
-                draw::progress(&mut self.map, self.scale, part, true);
-            } else if session >= 60 {
-                draw::progress(&mut self.map, self.scale, session as f32 / SESSION as f32, false);
+            (session >= 60).then_some((session as f32 / SESSION as f32, false))
+        }) };
+        if journal::cost(" draw her", || self.perform(&area, size, pos)) {
+            self.pos = pos;
+            let mut extras = Extras { bar: bar.map(|(part, sprint)| ((part * 300.0) as u32, sprint)), bubble: bubble.then(|| self.text.clone()), hearts: joyful.then_some(self.now), place: None };
+            if extras != Extras::default() {
+                extras.place = Some((pos, size));
             }
+            // Most of the time nothing of this changes for many seconds.
+            if self.extras.as_ref() != Some(&extras) {
+                self.map.fill(tiny_skia::Color::TRANSPARENT);
+                if joyful {
+                    draw::hearts(&mut self.map, self.scale, (JOY_MS - (self.joy_until - self.now)) as f32 / 1000.0);
+                }
+                if let Some((part, sprint)) = bar {
+                    draw::progress(&mut self.map, self.scale, part, sprint);
+                }
+                clear_right_of(&mut self.map, area.right - pos.0);
+                if bubble {
+                    draw::bubble(&mut self.map, self.scale);
+                }
+                // If the one before is still being shown, this one has to wait for the next picture.
+                if self.screen.show(&mut self.map, pos, self.scale, extras.bubble.clone()) {
+                    self.extras = Some(extras);
+                }
+            }
+        } else {
+            self.extras = None;
+            if IsWindowVisible(self.stage) != 0 {
+                ShowWindow(self.stage, SW_HIDE);
+            }
+            // A picture from a moment ago belongs where she was a moment ago.
+            let was = std::mem::replace(&mut self.pos, pos);
+            let pos = if journal::cost(" draw her", || self.draw_her()) { was } else { pos };
+            if self.full {
+                draw::floor_shadow(&mut self.map, self.scale);
+            }
+            if joyful {
+                draw::hearts(&mut self.map, self.scale, (JOY_MS - (self.joy_until - self.now)) as f32 / 1000.0);
+            }
+            if !self.full {
+                let session = self.companion.worked % SESSION;
+                if let Some(part) = self.coach.progress() {
+                    draw::progress(&mut self.map, self.scale, part, true);
+                } else if session >= 60 {
+                    draw::progress(&mut self.map, self.scale, session as f32 / SESSION as f32, false);
+                }
+            }
+            // Beside this screen there may be another one.
+            clear_right_of(&mut self.map, area.right - pos.0);
+            if bubble {
+                draw::bubble(&mut self.map, self.scale);
+            }
+            journal::cost(" hand over", || self.screen.show(&mut self.map, pos, self.scale, bubble.then(|| self.text.clone())));
         }
-        // Beside this screen there may be another one.
-        clear_right_of(&mut self.map, area.right - pos.0);
         self.draw_light(&area);
         self.draw_letter(&area);
-        if bubble {
-            draw::bubble(&mut self.map, self.scale);
-        }
         #[cfg(debug_assertions)]
         let painted = began.elapsed();
-        journal::cost(" hand over", || self.screen.show(&mut self.map, pos, self.scale, bubble.then(|| self.text.clone())));
         #[cfg(debug_assertions)]
         if std::env::var_os("TEST_PACE").is_some() {
             let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;
@@ -1542,6 +1610,31 @@ impl App {
 
     /// Draws the model. Graphics cards can vanish for a moment, for example during a driver update.
     /// Draws the model. True if the picture shows her a moment ago.
+    /// Draws her on the stage. False if this PC has none: then she is painted the long way.
+    unsafe fn perform(&mut self, area: &RECT, size: (u32, u32), pos: (i32, i32)) -> bool {
+        self.prepare_card();
+        // The stage never moves, only she does. Moving the window as well would make her tremble.
+        let high = (draw::FULL_HEIGHT * self.scale) as i32;
+        let place = (area.left, area.bottom - high, area.right - area.left, high);
+        let Some(gpu) = self.gpu.as_mut().filter(|g| g.is_on_stage()) else { return false };
+        for (mesh, points) in self.body.new_faces() {
+            gpu.reshape(mesh, points);
+        }
+        let full = draw::FULL_HEIGHT * self.scale;
+        let camera = draw::camera(size.0 as f32, full, self.body.place);
+        let at = (pos.0 - place.0, pos.1 - place.1);
+        if gpu.perform(&self.body.model, camera, draw::LIGHT, self.body.cheek(), &self.body.bones, size, full, at, self.full.then_some(self.scale)).is_err() {
+            self.gpu = None; // the card is gone for a moment, for example during an update of its driver
+            return true;
+        }
+        if self.stage_area != place || IsWindowVisible(self.stage) == 0 {
+            self.stage_area = place;
+            SetWindowPos(self.stage, HWND_TOPMOST, place.0, place.1, place.2, place.3, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetWindowPos(self.stage, self.window, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); // behind the bubble
+        }
+        true
+    }
+
     fn is_still(&mut self, size: (u32, u32)) -> bool {
         let full = draw::FULL_HEIGHT * self.scale;
         let camera = draw::camera(size.0 as f32, full, self.body.place);
@@ -1549,7 +1642,8 @@ impl App {
         self.gpu.as_mut().is_some_and(|g| (blush - self.blush_drawn).abs() < 0.02 && g.is_still(camera, &self.body.bones, size, full))
     }
 
-    fn draw_her(&mut self) -> bool {
+    /// Gets the graphics card ready, if that is needed.
+    fn prepare_card(&mut self) {
         self.blush_drawn = self.body.cheek().w;
         let full = draw::FULL_HEIGHT * self.scale;
         if self.gpu.as_ref().is_some_and(|g| g.seen_at < full * 0.95) {
@@ -1560,9 +1654,19 @@ impl App {
             self.gpu = Gpu::new(&self.body.model, HER, full).ok();
             if let Some(gpu) = &mut self.gpu {
                 gpu.ahead = true;
+                if std::env::var_os("TEST_NO_STAGE").is_none() {
+                    if let Err(e) = gpu.appear_in(self.stage) {
+                        journal::note(&format!("no stage on this PC, so she is painted the long way: {e}"));
+                    }
+                }
             }
             self.body.resend_faces();
         }
+    }
+
+    fn draw_her(&mut self) -> bool {
+        self.prepare_card();
+        let full = draw::FULL_HEIGHT * self.scale;
         let Some(gpu) = &mut self.gpu else {
             self.map.fill(tiny_skia::Color::TRANSPARENT);
             return false;

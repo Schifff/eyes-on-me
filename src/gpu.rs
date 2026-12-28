@@ -6,8 +6,8 @@ use glam::{Mat4, Vec3, Vec4};
 use std::{ffi::c_void, mem::size_of};
 use tiny_skia::Pixmap;
 use windows::{
-    core::{s, Result, PCSTR},
-    Win32::Graphics::{Direct3D::*, Direct3D11::*, Dxgi::Common::*},
+    core::{s, Interface, Result, PCSTR},
+    Win32::{Foundation::HWND, Graphics::{Direct3D::*, Direct3D11::*, DirectComposition::*, Dxgi::{Common::*, *}}},
 };
 
 #[cfg(test)]
@@ -244,6 +244,86 @@ struct Shape {
     bones: ID3D11Buffer,
 }
 
+/// A window that Windows fills right from the graphics card. Her picture never travels through the processor.
+struct Stage {
+    comp: IDCompositionDevice,
+    /// The window belongs to it as long as this lives.
+    _target: IDCompositionTarget,
+    /// Moves everything together, and in it her shadow on the floor and she herself
+    root: IDCompositionVisual,
+    shadow: IDCompositionVisual,
+    her: IDCompositionVisual,
+    chain: Option<(IDXGISwapChain1, (u32, u32))>,
+    /// The scale for which the shadow is painted, while there is one
+    shadow_for: Option<f32>,
+}
+
+impl Stage {
+    fn new(device: &ID3D11Device, window: HWND) -> Result<Stage> {
+        unsafe {
+            let comp: IDCompositionDevice = DCompositionCreateDevice(&device.cast::<IDXGIDevice>()?)?;
+            let target = comp.CreateTargetForHwnd(window, true)?;
+            let (root, shadow, her) = (comp.CreateVisual()?, comp.CreateVisual()?, comp.CreateVisual()?);
+            root.AddVisual(&shadow, false, None)?;
+            root.AddVisual(&her, true, &shadow)?;
+            target.SetRoot(&root)?;
+            Ok(Stage { comp, _target: target, root, shadow, her, chain: None, shadow_for: None })
+        }
+    }
+
+    /// Pictures of this size
+    fn chain(&mut self, device: &ID3D11Device, size: (u32, u32)) -> Result<(IDXGISwapChain1, bool)> {
+        if let Some((chain, _)) = self.chain.as_ref().filter(|c| c.1 == size) {
+            return Ok((chain.clone(), false));
+        }
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: size.0,
+            Height: size.1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            ..Default::default()
+        };
+        let chain = unsafe { device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent::<IDXGIFactory2>()?.CreateSwapChainForComposition(device, &desc, None)? };
+        self.chain = Some((chain.clone(), size));
+        Ok((chain, true))
+    }
+
+    /// Her shadow on the floor. It is painted once, and after that it only moves with her.
+    fn paint_shadow(&mut self, context: &ID3D11DeviceContext, scale: Option<f32>, size: (u32, u32)) -> Result<()> {
+        if self.shadow_for == scale {
+            return Ok(());
+        }
+        unsafe {
+            match scale {
+                None => self.shadow.SetContent(None)?,
+                Some(scale) => {
+                    // Only the strip at her feet
+                    let high = (24.0 * scale) as u32;
+                    let mut whole = made(Pixmap::new(size.0, size.1))?;
+                    crate::draw::floor_shadow(&mut whole, scale);
+                    let surface = self.comp.CreateSurface(size.0, high, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+                    let mut at = windows::Win32::Foundation::POINT::default();
+                    let to: ID3D11Texture2D = surface.BeginDraw(None, &mut at)?;
+                    let from = &whole.data()[((size.1 - high) * size.0 * 4) as usize..];
+                    let place = D3D11_BOX { left: at.x as u32, top: at.y as u32, front: 0, right: at.x as u32 + size.0, bottom: at.y as u32 + high, back: 1 };
+                    context.UpdateSubresource(&to, 0, Some(&place), from.as_ptr() as *const c_void, size.0 * 4, 0);
+                    surface.EndDraw()?;
+                    self.shadow.SetOffsetX2(0.0)?;
+                    self.shadow.SetOffsetY2((size.1 - high) as f32)?;
+                    self.shadow.SetContent(&surface)?;
+                }
+            }
+        }
+        self.shadow_for = scale;
+        Ok(())
+    }
+}
+
 /// Everything that depends on how much room she needs. It is only as large as that, not as large as the picture.
 struct Canvas {
     width: u32,
@@ -254,7 +334,8 @@ struct Canvas {
     /// Missing where the card shares its memory with the processor: then the result lands in `readable` at once.
     plain: Option<ID3D11Texture2D>,
     /// One is filled by the card while the other one is read.
-    readable: [ID3D11Texture2D; 2],
+    /// Made when it is needed first: on the stage nobody reads it.
+    readable: Option<[ID3D11Texture2D; 2]>,
     /// Which one is filled next, and what is in the other one: the size of the picture, and where in it she is.
     turn: usize,
     waiting: Option<((u32, u32), Area)>,
@@ -300,6 +381,7 @@ pub struct Gpu {
     /// Mesh and part, in drawing order.
     order: Vec<(usize, usize)>,
     canvas: Option<Canvas>,
+    stage: Option<Stage>,
     /// Her textures are fine enough for this height.
     pub seen_at: f32,
     /// Pictures since something was loaded or changed its size.
@@ -527,7 +609,7 @@ impl Gpu {
     pub fn with_driver(model: &Model, file: &[u8], seen_at: f32, driver: D3D_DRIVER_TYPE) -> Result<Gpu> {
         let (mut device, mut context) = (None, None);
         unsafe {
-            D3D11CreateDevice(None, driver, Default::default(), D3D11_CREATE_DEVICE_SINGLETHREADED, Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
+            D3D11CreateDevice(None, driver, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
             let (device, context) = (made(device)?, made(context)?);
 
             let shaders = |vertex: &str, pixel: &str| -> Result<_> {
@@ -678,6 +760,7 @@ impl Gpu {
                 posts_drawn: Vec::new(),
                 measured: None,
                 canvas: None,
+                stage: None,
                 seen_at,
                 drawn: 0,
                 ahead: false,
@@ -693,7 +776,6 @@ impl Gpu {
 
     /// The driver keeps what it needed for loading, and canvases that are gone. This asks it to give that back.
     fn tidy(&self) {
-        use windows::{core::Interface, Win32::Graphics::Dxgi::IDXGIDevice3};
         unsafe {
             self.context.ClearState();
             self.context.Flush();
@@ -727,7 +809,6 @@ impl Gpu {
             unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut out))? };
             made(out)
         };
-        let one = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
         let smooth = texture(DXGI_FORMAT_R8G8B8A8_UNORM, SAMPLES, D3D11_BIND_RENDER_TARGET.0, D3D11_USAGE_DEFAULT, 0)?;
         let depth = texture(DXGI_FORMAT_D16_UNORM, SAMPLES, D3D11_BIND_DEPTH_STENCIL.0, D3D11_USAGE_DEFAULT, 0)?;
         let (mut target, mut depth_view) = (None, None);
@@ -735,26 +816,13 @@ impl Gpu {
             self.device.CreateRenderTargetView(&smooth, None, Some(&mut target))?;
             self.device.CreateDepthStencilView(&depth, None, Some(&mut depth_view))?;
         }
-        let shared = || self.shared_picture(width, height);
-        let readable = match shared() {
-            Ok(first) => Some([first, shared()?]),
-            Err(_) => None,
-        };
-        let direct = readable.is_some();
-        let readable = match readable {
-            Some(readable) => readable,
-            None => {
-                let staging = || texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0);
-                [staging()?, staging()?]
-            }
-        };
         self.canvas = Some(Canvas {
             width,
             height,
             target: made(target)?,
             depth: made(depth_view)?,
-            plain: if direct { None } else { Some(texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_DEFAULT, 0)?) },
-            readable,
+            plain: None,
+            readable: None,
             turn: 0,
             waiting: None,
             of,
@@ -766,9 +834,71 @@ impl Gpu {
         Ok(())
     }
 
+    /// What is needed to read a picture back.
+    fn make_readable(&self, canvas: &mut Canvas) -> Result<[ID3D11Texture2D; 2]> {
+        if let Some(readable) = &canvas.readable {
+            return Ok(readable.clone());
+        }
+        let (width, height) = (canvas.width, canvas.height);
+        let texture = |usage, cpu: i32| {
+            let desc = D3D11_TEXTURE2D_DESC { Width: width, Height: height, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: usage, BindFlags: 0, CPUAccessFlags: cpu as u32, MiscFlags: 0 };
+            let mut out = None;
+            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut out))? };
+            made(out)
+        };
+        let shared = || self.shared_picture(width, height);
+        let readable = match shared() {
+            Ok(first) => [first, shared()?],
+            Err(_) => {
+                canvas.plain = Some(texture(D3D11_USAGE_DEFAULT, 0)?);
+                let staging = || texture(D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0);
+                [staging()?, staging()?]
+            }
+        };
+        canvas.readable = Some(readable.clone());
+        Ok(readable)
+    }
+
+    /// From now on she appears in this window, without a detour. Not every PC can do that.
+    pub fn appear_in(&mut self, window: windows_sys::Win32::Foundation::HWND) -> Result<()> {
+        self.stage = Some(Stage::new(&self.device, HWND(window))?);
+        Ok(())
+    }
+
+    pub fn is_on_stage(&self) -> bool {
+        self.stage.is_some()
+    }
+
+    /// Draws her on the stage. `at` is where the picture of this size lies in the window, and `shadow` the scale of the
+    /// shadow on the floor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn perform(&mut self, model: &Model, camera: Mat4, light: Vec3, cheek: Vec4, bones: &[[Mat4; MAX_BONES]], size: (u32, u32), full_height: f32, at: (i32, i32), shadow: Option<f32>) -> Result<()> {
+        let (canvas, area) = self.render(model, camera, light, cheek, bones, size, full_height)?;
+        let mut stage = made(self.stage.take())?;
+        let result = (|| unsafe {
+            let (chain, new) = stage.chain(&self.device, (canvas.width, canvas.height))?;
+            let to: ID3D11Texture2D = chain.GetBuffer(0)?;
+            self.context.ResolveSubresource(&to, 0, &canvas.smooth, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+            self.stamp(4);
+            stage.paint_shadow(&self.context, shadow, size)?;
+            crate::journal::cost("  present", || chain.Present(0, DXGI_PRESENT(0))).ok()?;
+            if new {
+                stage.her.SetContent(&chain)?;
+            }
+            stage.root.SetOffsetX2(at.0 as f32)?;
+            stage.root.SetOffsetY2(at.1 as f32)?;
+            stage.her.SetOffsetX2(area.0 as f32)?;
+            stage.her.SetOffsetY2(area.1 as f32)?;
+            crate::journal::cost("  commit", || stage.comp.Commit())?;
+            self.device.GetDeviceRemovedReason()
+        })();
+        self.stage = Some(stage);
+        self.canvas = Some(canvas);
+        result
+    }
+
     /// A picture that both the card and the processor can reach. Only cards without memory of their own have that.
     fn shared_picture(&self, width: u32, height: u32) -> Result<ID3D11Texture2D> {
-        use windows::core::Interface;
         let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
         unsafe {
             self.device.CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &mut options as *mut _ as *mut c_void, size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS2>() as u32)?;
@@ -803,6 +933,48 @@ impl Gpu {
     /// True if the picture is the one from the time before.
     pub fn draw(&mut self, model: &Model, camera: Mat4, light: Vec3, cheek: Vec4, bones: &[[Mat4; MAX_BONES]], map: &mut Pixmap, full_height: f32) -> Result<bool> {
         let size = (map.width(), map.height());
+        let (mut canvas, area) = self.render(model, camera, light, cheek, bones, size, full_height)?;
+        let readable = self.make_readable(&mut canvas)?;
+        let c = &self.context;
+        unsafe {
+            let result = &readable[canvas.turn];
+            c.ResolveSubresource(canvas.plain.as_ref().unwrap_or(result), 0, &canvas.smooth, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+            if let Some(plain) = &canvas.plain {
+                c.CopyResource(result, plain);
+            }
+            self.stamp(4);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            let before = canvas.waiting.filter(|w| self.ahead && w.0 == size);
+            let late = before.is_some();
+            let from = &readable[if late { 1 - canvas.turn } else { canvas.turn }];
+            canvas.turn = 1 - canvas.turn;
+            canvas.waiting = Some((size, area));
+            if late {
+                c.Flush(); // the card begins now, not when somebody asks for the picture
+            }
+            c.Map(from, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let (left, top, width, height) = before.map_or(area, |b| b.1);
+            let (left, right) = (left as usize * 4, (left + width).min(size.0) as usize * 4);
+            for (y, to) in map.data_mut().chunks_exact_mut(size.0 as usize * 4).enumerate() {
+                match (y as u32).checked_sub(top).filter(|y| *y < height) {
+                    Some(y) => {
+                        let pixels = (mapped.pData as *const u8).add(y as usize * mapped.RowPitch as usize);
+                        std::ptr::copy_nonoverlapping(pixels, to[left..right].as_mut_ptr(), right - left);
+                        to[..left].fill(0);
+                        to[right..].fill(0);
+                    }
+                    None => to.fill(0),
+                }
+            }
+            c.Unmap(from, 0);
+            self.canvas = Some(canvas);
+            self.device.GetDeviceRemovedReason().map(|_| late)
+        }
+    }
+
+    /// Draws her on a canvas, with 8 points for each one that is shown. Gives the canvas and where it lies in the picture.
+    #[allow(clippy::too_many_arguments)]
+    fn render(&mut self, model: &Model, camera: Mat4, light: Vec3, cheek: Vec4, bones: &[[Mat4; MAX_BONES]], size: (u32, u32), full_height: f32) -> Result<(Canvas, Area)> {
         let room = self.measured.take().unwrap_or_else(|| self.room(camera, bones, size, full_height));
         std::mem::swap(&mut self.posts, &mut self.posts_drawn);
         #[cfg(test)]
@@ -812,7 +984,7 @@ impl Gpu {
         if self.drawn == TIDY_AFTER {
             self.tidy(); // now the card is done with everything from before
         }
-        let Some(mut canvas) = self.canvas.take() else { return Ok(false) };
+        let canvas = made(self.canvas.take())?;
         // Where the canvas lies in the picture: around her. It may reach over the edges. The card works in blocks of points,
         // and only in steps of whole blocks every point stays exactly the same.
         let place = |from: u32, needed: u32, canvas: u32| from.saturating_sub((canvas - needed) / 2) / 8 * 8;
@@ -913,39 +1085,8 @@ impl Gpu {
                 }
             }
             self.stamp(3);
-            let result = &canvas.readable[canvas.turn];
-            c.ResolveSubresource(canvas.plain.as_ref().unwrap_or(result), 0, &canvas.smooth, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
-            if let Some(plain) = &canvas.plain {
-                c.CopyResource(result, plain);
-            }
-            self.stamp(4);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            let before = canvas.waiting.filter(|w| self.ahead && w.0 == size);
-            let late = before.is_some();
-            let from = &canvas.readable[if late { 1 - canvas.turn } else { canvas.turn }];
-            canvas.turn = 1 - canvas.turn;
-            canvas.waiting = Some((size, area));
-            if late {
-                c.Flush(); // the card begins now, not when somebody asks for the picture
-            }
-            c.Map(from, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let (left, top, width, height) = before.map_or(area, |b| b.1);
-            let (left, right) = (left as usize * 4, (left + width).min(size.0) as usize * 4);
-            for (y, to) in map.data_mut().chunks_exact_mut(size.0 as usize * 4).enumerate() {
-                match (y as u32).checked_sub(top).filter(|y| *y < height) {
-                    Some(y) => {
-                        let pixels = (mapped.pData as *const u8).add(y as usize * mapped.RowPitch as usize);
-                        std::ptr::copy_nonoverlapping(pixels, to[left..right].as_mut_ptr(), right - left);
-                        to[..left].fill(0);
-                        to[right..].fill(0);
-                    }
-                    None => to.fill(0),
-                }
-            }
-            c.Unmap(from, 0);
-            self.canvas = Some(canvas);
-            self.device.GetDeviceRemovedReason().map(|_| late)
         }
+        Ok((canvas, area))
     }
 
     #[cfg(test)]
@@ -960,7 +1101,6 @@ impl Gpu {
 
     #[cfg(test)]
     pub fn is_software(&self) -> bool {
-        use windows::{core::Interface, Win32::Graphics::Dxgi::IDXGIDevice};
         let name = || unsafe { self.device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc() };
         name().is_ok_and(|d| d.VendorId == 0x1414) // Microsoft
     }

@@ -70,6 +70,38 @@ pub fn size(window: Window) -> (i32, i32) {
     (r.right - r.left, r.bottom - r.top)
 }
 
+/// How many points of her red hair there are on the screen, in the part where she stands: the lower right one, or all of
+/// it. A window may say that it is visible and still show nothing.
+pub fn red_hair(everywhere: bool) -> usize {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe {
+        SetProcessDPIAware(); // otherwise Windows talks about smaller points than there are
+        let mut area = RECT::default();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut area as *mut RECT as _, 0);
+        let (all_w, all_h) = (area.right - area.left, area.bottom - area.top);
+        let (w, h) = if everywhere { (all_w, all_h) } else { (all_w / 4, all_h * 2 / 3) };
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+        let screen = GetDC(std::ptr::null_mut());
+        let (dc, mut bits) = (CreateCompatibleDC(screen), std::ptr::null_mut());
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let mut found = 0;
+        if !bitmap.is_null() {
+            let old = SelectObject(dc, bitmap);
+            BitBlt(dc, 0, 0, w, h, screen, area.right - w, area.bottom - h, SRCCOPY | CAPTUREBLT);
+            GdiFlush();
+            let points = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+            // Blue, green, red
+            found = points.chunks_exact(4).filter(|p| (120..235).contains(&p[2]) && (p[1] as i32 * 100 / p[2] as i32 - 48).abs() < 9 && (p[0] as i32 * 100 / p[2] as i32 - 34).abs() < 10).count();
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+        }
+        DeleteDC(dc);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        found
+    }
+}
+
 pub fn ask_to_close(window: Window) {
     unsafe { PostMessageW(window as HWND, WM_CLOSE, 0, 0) };
 }

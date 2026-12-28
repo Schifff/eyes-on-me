@@ -192,6 +192,19 @@ fn start(report: &mut Report, root: &Path) {
         her.stop()?;
         if time > Duration::from_millis(2_500) { Err(format!("only after {} ms", time.as_millis())) } else { Ok(format!("after {} ms", time.as_millis())) }
     });
+    for (name, env) in [("she can really be seen", &[NOON, CALM][..]), ("she can be seen on a PC without the short way", &[NOON, CALM, ("TEST_NO_STAGE", "1")][..])] {
+        twice(report, "start", name, || {
+            let without = pc::red_hair(false);
+            let her = Her::start(root, "", env)?;
+            std::thread::sleep(Duration::from_millis(3_500)); // she walks in
+            let with = pc::red_hair(false);
+            her.stop()?;
+            std::thread::sleep(Duration::from_millis(400));
+            let after = pc::red_hair(false);
+            let detail = format!("points of her hair on the screen: {without} before, {with} with her, {after} afterwards");
+            if with > without + 5_000 && with > after + 5_000 { Ok(detail) } else { Err(detail) }
+        });
+    }
     twice(report, "start", "a damaged save does no harm", || {
         let her = Her::start(root, "this is not a day", &[NOON])?;
         std::thread::sleep(Duration::from_secs(1));

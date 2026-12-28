@@ -37,8 +37,8 @@ impl Her {
         let pid = her.pid();
         let mut window = 0;
         let seen = pc::wait(Duration::from_secs(15), || {
-            window = pc::windows("FocusCompanion").into_iter().find(|&w| pc::process_of(w) == pid && pc::is_visible(w) && pc::size(w).0 > 50).unwrap_or(0);
-            window != 0
+            window = pc::windows("FocusCompanion").into_iter().find(|&w| pc::process_of(w) == pid && pc::is_visible(w)).unwrap_or(0);
+            window != 0 && (pc::size(window).0 > 50 || pc::windows("FocusCompanionLight").into_iter().any(|w| pc::process_of(w) == pid && pc::title(w) == "Stage" && pc::is_visible(w)))
         });
         her.window = window;
         her.visible_after = seen.ok_or("she did not appear within 15 s")?;
