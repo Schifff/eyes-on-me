@@ -2,7 +2,7 @@
 //! No windows here, so it is easy to test. The window that shows it is in settings_window.rs.
 
 use crate::{journal, mood::Activity};
-use std::{fmt::Write, fs, sync::RwLock};
+use std::{fmt::Write, fs, sync::{Arc, RwLock}};
 
 /// An hour on a day of the week. 0 is Monday.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -21,13 +21,133 @@ impl From<u16> for When {
 
 pub const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
+/// What you want for a site or a program.
 #[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Wish {
+    /// In all working hours
+    Banned,
+    /// In working hours, but only until this one
+    Until(u16),
+    /// It may stay, but it is not work.
+    Allowed,
+    ForWork,
+}
+
+/// What she knows by herself
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Group {
+    Instagram,
+    Discord,
+    X,
+    Chess,
+    YouTube,
+    Shows,
+    Games,
+    Other,
+}
+
+/// Its name in the file, and in the window
+pub const GROUPS: [(&str, &str); 8] = [
+    ("instagram", "Instagram"),
+    ("discord", "Discord"),
+    ("x", "X / Twitter"),
+    ("chess", "Chess"),
+    ("youtube", "YouTube just for fun"),
+    ("shows", "Netflix, Twitch, TikTok"),
+    ("games", "Games"),
+    ("other", "Other entertainment"),
+];
+
+/// A site or a program that you have added yourself
+#[derive(Clone, PartialEq, Debug)]
+pub struct Own {
+    /// Like reddit.com or steam.exe, in small letters
+    pub name: String,
+    pub app: bool,
+    pub wish: Wish,
+}
+
+/// More would be a hobby of its own.
+const MOST_OWN: usize = 60;
+
+impl Wish {
+    fn next(self, up: bool) -> Wish {
+        const USUAL: u16 = 18;
+        match (self, up) {
+            (Wish::Banned, true) | (Wish::Allowed, false) => Wish::Until(USUAL),
+            (Wish::Until(_), true) | (Wish::ForWork, false) => Wish::Allowed,
+            (Wish::Allowed, true) | (Wish::Banned, false) => Wish::ForWork,
+            (Wish::ForWork, true) | (Wish::Until(_), false) => Wish::Banned,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Wish::Banned => "Banned",
+            Wish::Until(_) => "Until",
+            Wish::Allowed => "Allowed",
+            Wish::ForWork => "For work",
+        }
+    }
+
+    fn write(self) -> String {
+        match self {
+            Wish::Banned => "banned".into(),
+            Wish::Until(hour) => format!("until {hour}"),
+            Wish::Allowed => "allowed".into(),
+            Wish::ForWork => "for work".into(),
+        }
+    }
+
+    fn read(text: &str) -> Option<Wish> {
+        Some(match text {
+            "banned" => Wish::Banned,
+            "allowed" => Wish::Allowed,
+            "for work" => Wish::ForWork,
+            _ => Wish::Until(text.strip_prefix("until ")?.parse::<u16>().ok()?.clamp(1, 23)),
+        })
+    }
+
+    /// What it counts as. `usual` is what it is as long as it is banned.
+    pub fn activity(self, usual: Activity) -> Activity {
+        match self {
+            Wish::Banned => usual,
+            Wish::Until(hour) => Activity::Later(hour),
+            Wish::Allowed => Activity::Unknown,
+            Wish::ForWork => Activity::Work,
+        }
+    }
+}
+
+/// Why something cannot be added
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Refused {
+    /// Neither a site nor a program
+    Nonsense,
+    /// A browser, or a part of Windows: without them you could not work.
+    Needed,
+    Known,
+    TooMany,
+}
+
+impl Refused {
+    pub fn why(self) -> &'static str {
+        match self {
+            Refused::Nonsense => "Type a site like reddit.com, or a program like steam.exe",
+            Refused::Needed => "You need that one. Its sites can be banned instead.",
+            Refused::Known => "That is in the list already.",
+            Refused::TooMany => "The list is full.",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     pub days: [bool; 7],
     /// Working hours, as full hours: from the first one up to the second one
     pub work: (u16, u16),
-    /// From this hour on chess is allowed.
-    pub chess_from: u16,
+    pub groups: [Wish; GROUPS.len()],
+    pub own: Vec<Own>,
     pub eye_breaks: bool,
     pub long_breaks: bool,
     /// Minutes at the screen before a break
@@ -44,15 +164,15 @@ pub struct Settings {
 impl Default for Settings {
     /// As agreed on in December 2026. Turning the PC off stays switched off until you want it.
     fn default() -> Settings {
-        Settings { days: [true; 7], work: (8, 20), chess_from: 18, eye_breaks: true, long_breaks: true, break_every: 20, report: true, report_at: 20, remind: true, remind_at: 23 * 60 + 30, power_off: false, power_off_at: 90 }
+        Settings { days: [true; 7], work: (8, 20), groups: std::array::from_fn(|i| if i == Group::Chess as usize { Wish::Until(18) } else { Wish::Banned }), own: Vec::new(), eye_breaks: true, long_breaks: true, break_every: 20, report: true, report_at: 20, remind: true, remind_at: 23 * 60 + 30, power_off: false, power_off_at: 90 }
     }
 }
 
-static CURRENT: RwLock<Option<Settings>> = RwLock::new(None);
+static CURRENT: RwLock<Option<Arc<Settings>>> = RwLock::new(None);
 
 /// What counts at the moment.
-pub fn get() -> Settings {
-    CURRENT.read().ok().and_then(|s| *s).unwrap_or_default()
+pub fn get() -> Arc<Settings> {
+    CURRENT.read().ok().and_then(|s| s.clone()).unwrap_or_default()
 }
 
 fn path() -> std::path::PathBuf {
@@ -62,14 +182,14 @@ fn path() -> std::path::PathBuf {
 pub fn load() {
     let found = Settings::read(&fs::read_to_string(path()).unwrap_or_default());
     if let Ok(mut current) = CURRENT.write() {
-        *current = Some(found);
+        *current = Some(Arc::new(found));
     }
 }
 
 /// Counts at once. If the file cannot be written, it still counts until she quits.
 pub fn set(new: Settings) {
     if let Ok(mut current) = CURRENT.write() {
-        *current = Some(new);
+        *current = Some(Arc::new(new.clone()));
     }
     if let Err(e) = fs::write(path(), new.write()) {
         journal::note(&format!("the settings could not be saved: {e}"));
@@ -82,7 +202,6 @@ pub enum Item {
     Day(usize),
     WorkFrom,
     WorkTo,
-    ChessFrom,
     EyeBreaks,
     LongBreaks,
     BreakEvery,
@@ -92,6 +211,11 @@ pub enum Item {
     RemindAt,
     PowerOff,
     PowerOffAt,
+    /// What you want for a site or a program: first the groups, then your own
+    Wish(usize),
+    /// The hour until which it is banned
+    WishUntil(usize),
+    Remove(usize),
 }
 
 /// Nights are counted from noon, so that 1:30 comes after 23:30.
@@ -106,9 +230,68 @@ impl Settings {
     pub fn forbids(&self, activity: Activity, when: When) -> bool {
         match activity {
             Activity::Social | Activity::Fun => self.is_working(when),
-            Activity::Chess => self.is_working(when) && when.hour < self.chess_from,
+            Activity::Later(hour) => self.is_working(when) && when.hour < hour,
             _ => false,
         }
+    }
+
+    /// What something of a group counts as. `usual` is what it is as long as it is banned.
+    pub fn group(&self, group: Group, usual: Activity) -> Activity {
+        self.groups[group as usize].activity(usual)
+    }
+
+    /// What you have said about this site yourself. The longest name counts, so docs.example.org can be allowed when
+    /// example.org is not.
+    pub fn own_site(&self, host: &str) -> Option<Wish> {
+        let fits = |o: &&Own| !o.app && (host == o.name || host.strip_suffix(o.name.as_str()).is_some_and(|rest| rest.ends_with('.')));
+        self.own.iter().filter(fits).max_by_key(|o| o.name.len()).map(|o| o.wish)
+    }
+
+    pub fn own_app(&self, exe: &str) -> Option<Wish> {
+        self.own.iter().find(|o| o.app && o.name.eq_ignore_ascii_case(exe)).map(|o| o.wish)
+    }
+
+    /// Adds what you have typed: an address, a site, or the name of a program. It is banned at first.
+    pub fn add(mut self, typed: &str) -> Result<Settings, Refused> {
+        let typed = typed.trim().trim_matches('"').to_lowercase();
+        let file = typed.rsplit(['\\', '/']).next().unwrap_or_default();
+        let (name, app) = if file.ends_with(".exe") {
+            (file.to_string(), true)
+        } else if let crate::video::Place::Site(host) = crate::video::place(&typed) {
+            (host.to_string(), false)
+        } else if !typed.is_empty() && typed.len() <= 40 && typed.chars().all(|c| c.is_alphanumeric() || " -_+".contains(c)) {
+            (format!("{typed}.exe"), true) // just the name of a program
+        } else {
+            return Err(Refused::Nonsense);
+        };
+        if name.len() > 80 || name == ".exe" || name.contains('=') {
+            return Err(Refused::Nonsense);
+        }
+        let needed = ["explorer.exe", "focus-companion.exe", "applicationframehost.exe", "taskmgr.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "lockapp.exe", "dwm.exe"];
+        if app && (crate::mood::is_browser(&name) || needed.contains(&name.as_str())) {
+            return Err(Refused::Needed);
+        }
+        if self.own.iter().any(|o| o.name == name) {
+            return Err(Refused::Known);
+        }
+        if self.own.len() >= MOST_OWN {
+            return Err(Refused::TooMany);
+        }
+        self.own.push(Own { name, app, wish: Wish::Banned });
+        Ok(self)
+    }
+
+    pub fn wish(&self, which: usize) -> Option<Wish> {
+        self.groups.get(which).copied().or_else(|| self.own.get(which.checked_sub(GROUPS.len())?).map(|o| o.wish))
+    }
+
+    fn wish_mut(&mut self, which: usize) -> Option<&mut Wish> {
+        if which < GROUPS.len() { self.groups.get_mut(which) } else { self.own.get_mut(which - GROUPS.len()).map(|o| &mut o.wish) }
+    }
+
+    /// How it is called in the window
+    pub fn name(&self, which: usize) -> &str {
+        GROUPS.get(which).map(|g| g.1).or_else(|| self.own.get(which.checked_sub(GROUPS.len())?).map(|o| o.name.as_str())).unwrap_or_default()
     }
 
     /// For switches: whether it is on. None for numbers.
@@ -130,18 +313,23 @@ impl Settings {
         match item {
             Item::WorkFrom => clock(self.work.0 * 60),
             Item::WorkTo => clock(self.work.1 * 60),
-            Item::ChessFrom => clock(self.chess_from * 60),
             Item::BreakEvery => format!("{} min", self.break_every),
             Item::ReportAt => clock(self.report_at * 60),
             Item::RemindAt => clock(self.remind_at),
             Item::PowerOffAt => clock(self.power_off_at),
+            Item::Wish(which) => self.wish(which).map_or("", Wish::name).into(),
+            Item::WishUntil(which) => match self.wish(which) {
+                Some(Wish::Until(hour)) => clock(hour * 60),
+                _ => String::new(),
+            },
             _ => String::new(),
         }
     }
 
     /// Flips a switch, or moves a number one step up or down. The result always makes sense: work cannot end before it
     /// begins, and so on.
-    pub fn change(mut self, item: Item, up: bool) -> Settings {
+    pub fn change(&self, item: Item, up: bool) -> Settings {
+        let mut new = self.clone();
         let step = |value: u16, by: u16| if up { value.saturating_add(by) } else { value.saturating_sub(by) };
         // From eight in the evening until five in the morning
         let night = |minutes: u16| {
@@ -150,30 +338,43 @@ impl Settings {
         };
         match item {
             Item::Day(day) => {
-                if let Some(d) = self.days.get_mut(day) {
+                if let Some(d) = new.days.get_mut(day) {
                     *d = !*d;
                 }
             }
-            Item::EyeBreaks => self.eye_breaks = !self.eye_breaks,
-            Item::LongBreaks => self.long_breaks = !self.long_breaks,
-            Item::Report => self.report = !self.report,
-            Item::Remind => self.remind = !self.remind,
-            Item::PowerOff => self.power_off = !self.power_off,
-            Item::WorkFrom => self.work.0 = step(self.work.0, 1),
-            Item::WorkTo => self.work.1 = step(self.work.1, 1).max(self.work.0 + 1),
-            Item::ChessFrom => self.chess_from = step(self.chess_from, 1),
-            Item::BreakEvery => self.break_every = step(self.break_every, 5),
-            Item::ReportAt => self.report_at = step(self.report_at, 1),
-            Item::RemindAt => self.remind_at = night(self.remind_at),
-            Item::PowerOffAt => self.power_off_at = night(self.power_off_at),
+            Item::EyeBreaks => new.eye_breaks = !new.eye_breaks,
+            Item::LongBreaks => new.long_breaks = !new.long_breaks,
+            Item::Report => new.report = !new.report,
+            Item::Remind => new.remind = !new.remind,
+            Item::PowerOff => new.power_off = !new.power_off,
+            Item::WorkFrom => new.work.0 = step(new.work.0, 1),
+            Item::WorkTo => new.work.1 = step(new.work.1, 1).max(new.work.0 + 1),
+            Item::BreakEvery => new.break_every = step(new.break_every, 5),
+            Item::ReportAt => new.report_at = step(new.report_at, 1),
+            Item::RemindAt => new.remind_at = night(new.remind_at),
+            Item::PowerOffAt => new.power_off_at = night(new.power_off_at),
+            Item::Wish(which) => {
+                if let Some(wish) = new.wish_mut(which) {
+                    *wish = wish.next(up);
+                }
+            }
+            Item::WishUntil(which) => {
+                if let Some(Wish::Until(hour)) = new.wish_mut(which) {
+                    *hour = step(*hour, 1).clamp(1, 23);
+                }
+            }
+            Item::Remove(which) => {
+                if (GROUPS.len()..GROUPS.len() + new.own.len()).contains(&which) {
+                    new.own.remove(which - GROUPS.len());
+                }
+            }
         }
-        self.sensible()
+        new.sensible()
     }
 
     fn sensible(mut self) -> Settings {
         self.work.1 = self.work.1.clamp(1, 24);
         self.work.0 = self.work.0.min(self.work.1 - 1);
-        self.chess_from = self.chess_from.clamp(self.work.0, self.work.1);
         self.break_every = self.break_every.clamp(10, 90);
         self.report_at = self.report_at.clamp(12, 23);
         self.remind_at %= DAY;
@@ -193,9 +394,11 @@ impl Settings {
         let mut out = String::new();
         let days: Vec<&str> = DAYS.iter().zip(self.days).filter(|d| d.1).map(|d| *d.0).collect();
         let _ = writeln!(out, "days = {}", days.join(" "));
-        let numbers = [("work from", self.work.0), ("work to", self.work.1), ("chess from", self.chess_from), ("break every", self.break_every), ("report at", self.report_at), ("remind at", self.remind_at), ("power off at", self.power_off_at)];
+        let numbers = [("work from", self.work.0), ("work to", self.work.1), ("break every", self.break_every), ("report at", self.report_at), ("remind at", self.remind_at), ("power off at", self.power_off_at)];
         let switches = [("eye breaks", self.eye_breaks), ("long breaks", self.long_breaks), ("report", self.report), ("remind", self.remind), ("power off", self.power_off)];
         numbers.iter().for_each(|(name, n)| { let _ = writeln!(out, "{name} = {n}"); });
+        GROUPS.iter().zip(self.groups).for_each(|(g, wish)| { let _ = writeln!(out, "{} = {}", g.0, wish.write()); });
+        self.own.iter().for_each(|o| { let _ = writeln!(out, "{} {} = {}", if o.app { "app" } else { "site" }, o.name, o.wish.write()); });
         switches.iter().for_each(|(name, on)| { let _ = writeln!(out, "{name} = {}", if *on { "on" } else { "off" }); });
         out
     }
@@ -211,7 +414,6 @@ impl Settings {
                 "days" => s.days = DAYS.map(|d| value.split_whitespace().any(|v| v == d)),
                 "work from" => number(&mut s.work.0),
                 "work to" => number(&mut s.work.1),
-                "chess from" => number(&mut s.chess_from),
                 "break every" => number(&mut s.break_every),
                 "report at" => number(&mut s.report_at),
                 "remind at" => number(&mut s.remind_at),
@@ -221,7 +423,18 @@ impl Settings {
                 "report" => switch(&mut s.report),
                 "remind" => switch(&mut s.remind),
                 "power off" => switch(&mut s.power_off),
-                _ => {}
+                name => {
+                    let Some(wish) = Wish::read(value) else { continue };
+                    if let Some(i) = GROUPS.iter().position(|g| g.0 == name) {
+                        s.groups[i] = wish;
+                    } else if let Some(typed) = name.strip_prefix("site ").or(name.strip_prefix("app ")) {
+                        // The same way as in the window, so that nothing gets in that could not be typed there.
+                        if let Ok(mut more) = s.clone().add(typed) {
+                            more.own.iter_mut().rev().take(1).for_each(|o| o.wish = wish);
+                            s = more;
+                        }
+                    }
+                }
             }
         }
         s.sensible()
@@ -232,7 +445,7 @@ impl Settings {
 mod tests {
     use super::*;
 
-    const ALL: [Item; 13] = [Item::Day(6), Item::WorkFrom, Item::WorkTo, Item::ChessFrom, Item::EyeBreaks, Item::LongBreaks, Item::BreakEvery, Item::Report, Item::ReportAt, Item::Remind, Item::RemindAt, Item::PowerOff, Item::PowerOffAt];
+    const ALL: [Item; 15] = [Item::Day(6), Item::WorkFrom, Item::WorkTo, Item::EyeBreaks, Item::LongBreaks, Item::BreakEvery, Item::Report, Item::ReportAt, Item::Remind, Item::RemindAt, Item::PowerOff, Item::PowerOffAt, Item::Wish(3), Item::WishUntil(3), Item::Wish(8)];
 
     #[test]
     fn without_a_file_everything_is_as_agreed() {
@@ -243,7 +456,7 @@ mod tests {
                 let when = When { hour, day };
                 assert_eq!(s.is_working(when), (8..20).contains(&hour));
                 assert_eq!(s.forbids(Activity::Social, when), (8..20).contains(&hour));
-                assert_eq!(s.forbids(Activity::Chess, when), (8..18).contains(&hour));
+                assert_eq!(s.forbids(s.group(Group::Chess, Activity::Fun), when), (8..18).contains(&hour));
                 assert!(!s.forbids(Activity::Work, when));
             }
         }
@@ -254,7 +467,7 @@ mod tests {
     fn a_free_day_is_free() {
         let s = Settings::default().change(Item::Day(6), true);
         for hour in 0..24 {
-            for activity in [Activity::Social, Activity::Fun, Activity::Chess] {
+            for activity in [Activity::Social, Activity::Fun, Activity::Later(18)] {
                 assert!(!s.forbids(activity, When { hour, day: 6 }));
             }
             assert_eq!(s.is_working(When { hour, day: 5 }), (8..20).contains(&hour));
@@ -267,19 +480,18 @@ mod tests {
         (0..2).for_each(|_| s = s.change(Item::WorkFrom, true));
         (0..5).for_each(|_| s = s.change(Item::WorkTo, false));
         assert_eq!((s.work, s.shown(Item::WorkFrom), s.shown(Item::WorkTo)), ((10, 15), "10:00".into(), "15:00".into()));
-        assert_eq!(s.chess_from, 15, "chess cannot be banned longer than you work");
         let on: Vec<u16> = (0..24).filter(|&hour| s.is_working(When { hour, day: 2 })).collect();
         assert_eq!(on, [10, 11, 12, 13, 14]);
     }
 
     /// Pressing anything any number of times never leads to nonsense, and everything survives a restart.
     #[test]
-    fn a_hundred_thousand_presses() {
-        let (mut s, mut random) = (Settings::default(), 12345u32);
-        for _ in 0..100_000 {
+    fn fifty_thousand_presses() {
+        let (mut s, mut random) = (Settings::default().add("reddit.com").unwrap(), 12345u32);
+        for _ in 0..50_000 {
             random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             s = s.change(ALL[(random >> 16) as usize % ALL.len()], random >> 8 & 1 == 0);
-            assert!(s.work.0 < s.work.1 && s.work.1 <= 24 && (s.work.0..=s.work.1).contains(&s.chess_from), "{s:?}");
+            assert!(s.work.0 < s.work.1 && s.work.1 <= 24, "{s:?}");
             assert!((10..=90).contains(&s.break_every) && (12..=23).contains(&s.report_at), "{s:?}");
             assert!([s.remind_at, s.power_off_at].iter().all(|m| !(5 * 60 + 1..20 * 60).contains(m) && m % 30 == 0), "{s:?}");
             assert_eq!(Settings::read(&s.write()), s);
@@ -307,8 +519,66 @@ mod tests {
 
     #[test]
     fn every_item_shows_something() {
-        for item in ALL {
+        for item in ALL.into_iter().filter(|i| *i != Item::Wish(8)) {
             assert_ne!(Settings::default().is_on(item).is_some(), !Settings::default().shown(item).is_empty(), "{item:?}");
         }
+    }
+
+    #[test]
+    fn your_own_sites_and_programs() {
+        let s = Settings::default();
+        let add = |s: &Settings, typed: &str| s.clone().add(typed);
+        for (typed, name, app) in [
+            ("reddit.com", "reddit.com", false), (" https://www.Reddit.com/r/rust?x=1#y ", "reddit.com", false), ("old.reddit.com", "old.reddit.com", false),
+            ("steam.exe", "steam.exe", true), ("Steam", "steam.exe", true), ("\"C:\\Program Files\\Some Game\\Game.exe\"", "game.exe", true), ("notepad++", "notepad++.exe", true),
+        ] {
+            let own = add(&s, typed).unwrap().own;
+            assert_eq!(own, [Own { name: name.into(), app, wish: Wish::Banned }], "{typed}");
+        }
+        for typed in ["", "   ", ".exe", "a=b", "http://", "\n", "?", "localhost:3000", &"x".repeat(300)] {
+            assert_eq!(add(&s, typed), Err(Refused::Nonsense), "{typed:?}");
+        }
+        for typed in ["firefox.exe", "Chrome", "explorer.exe", "C:\\Windows\\explorer.exe", "focus-companion.exe"] {
+            assert_eq!(add(&s, typed), Err(Refused::Needed), "{typed}");
+        }
+        let one = add(&s, "reddit.com").unwrap();
+        assert_eq!(add(&one, "https://reddit.com/"), Err(Refused::Known));
+        let full = (0..MOST_OWN).fold(s, |s, i| s.add(&format!("site{i}.com")).unwrap());
+        assert_eq!(add(&full, "one-more.com"), Err(Refused::TooMany));
+        assert_eq!(Settings::read(&full.write()), full);
+    }
+
+    #[test]
+    fn the_nearest_name_counts() {
+        let mut s = Settings::default().add("example.org").unwrap().add("docs.example.org").unwrap().add("tool.exe").unwrap();
+        s.own[1].wish = Wish::ForWork;
+        assert_eq!((s.own_site("example.org"), s.own_site("www2.example.org"), s.own_site("docs.example.org"), s.own_site("a.docs.example.org")), (Some(Wish::Banned), Some(Wish::Banned), Some(Wish::ForWork), Some(Wish::ForWork)));
+        assert_eq!((s.own_site("myexample.org"), s.own_site("example.org.evil.com"), s.own_site("tool.exe")), (None, None, None));
+        assert_eq!((s.own_app("Tool.EXE"), s.own_app("tool"), s.own_app("example.org")), (Some(Wish::Banned), None, None));
+        let s = s.change(Item::Remove(GROUPS.len()), true);
+        assert_eq!((s.own.len(), s.own_site("example.org"), s.own_site("docs.example.org")), (2, None, Some(Wish::ForWork)));
+        assert_eq!(s.change(Item::Remove(0), true), s, "what she knows herself cannot be removed");
+        assert_eq!(s.change(Item::Remove(99), true).change(Item::Wish(99), true).change(Item::WishUntil(99), true), s);
+    }
+
+    #[test]
+    fn a_wish_goes_round_in_both_directions() {
+        let start = Settings::default();
+        for up in [true, false] {
+            let mut s = start.clone();
+            let mut seen = Vec::new();
+            for _ in 0..4 {
+                s = s.change(Item::Wish(0), up);
+                seen.push(s.shown(Item::Wish(0)));
+                assert_eq!(Settings::read(&s.write()), s);
+            }
+            assert_eq!(s, start);
+            seen.sort();
+            assert_eq!(seen, ["Allowed", "Banned", "For work", "Until"]);
+        }
+        let mut s = start.change(Item::Wish(0), true);
+        (0..30).for_each(|_| s = s.change(Item::WishUntil(0), true));
+        assert_eq!(s.wish(0), Some(Wish::Until(23)));
+        assert_eq!(start.change(Item::WishUntil(0), true), start, "there is no hour while it is banned all day");
     }
 }

@@ -393,7 +393,7 @@ fn settings(report: &mut Report, root: &Path) {
         let comes = pc::wait(Duration::from_secs(8), || { pc::nudge(); her.shows("FocusCompanionLight", "Report") });
         report.check("settings", "no report on a free day", comes.is_none(), "");
     });
-    let late = "work from = 10\nwork to = 22\nchess from = 12\nreport at = 17\n";
+    let late = "work from = 10\nwork to = 22\nchess = until 12\nreport at = 17\n";
     with_her(report, "settings", root, "0 0 0 0 0 0 1", &[("TEST_HOUR", "9"), CALM, ("SETTINGS", late)], |report, _| check_app(report, "settings", &plain, "Discord.exe", false, " at 9:00, when you work from 10:00"));
     with_her(report, "settings", root, "21000 0 6 5 0 0 0", &[("TEST_HOUR", "17"), CALM, ("SETTINGS", late)], |report, her| {
         let comes = pc::wait(Duration::from_secs(15), || { pc::nudge(); her.shows("FocusCompanionLight", "Report") });
@@ -462,7 +462,7 @@ fn sprint(report: &mut Report, root: &Path) {
             gone.is_some() && lives
         });
         report.check("sprint", "other programs are put away, not closed", put_away.unwrap_or(false), "");
-        report.check("sprint", "strikes are counted for the evening", her.wrote("closed Social") && her.wrote("closed Chess"), "");
+        report.check("sprint", "strikes are counted for the evening", her.wrote("closed Social") && her.wrote("closed Later"), "");
     });
 }
 
@@ -514,15 +514,26 @@ fn breaks(report: &mut Report, root: &Path) {
 fn load(report: &mut Report, root: &Path) {
     let measure = |report: &mut Report, her: &Her, when: &str, secs: u32| {
         let (before, began) = (pc::usage(her.pid()).1, Instant::now());
+        let threads = pc::threads(her.pid());
         let g = pc::graphics(her.pid(), secs);
         let (memory, cycles) = pc::usage(her.pid());
+        let after = pc::threads(her.pid());
+        let time = began.elapsed().as_secs_f64();
         let cycles = (cycles - before) / began.elapsed().as_secs_f64();
         report.check("load", format!("memory {when}"), memory > 0.0 && memory <= MOST_MEMORY, format!("{memory:.0} MB of at most {MOST_MEMORY}"));
         report.check("load", format!("graphics memory {when}"), g.memory > 0.0 && g.memory <= MOST_GRAPHICS_MEMORY, format!("{:.0} MB of at most {MOST_GRAPHICS_MEMORY}", g.memory));
         report.check("load", format!("graphics chip {when}"), g.hers <= MOST_GRAPHICS, format!("{:.1} % on average, {:.1} % at most", g.hers, g.most));
         let others: Vec<String> = g.all.iter().take(4).map(|(name, used)| format!("{name} {used:.1} %")).collect();
         report.add("load", format!("who uses the graphics chip {when}"), Outcome::Info, others.join(", "));
-        report.add("load", format!("processor {when}"), Outcome::Info, format!("{cycles:.0} million cycles a second"));
+        // The first thread is hers, the ones without a name belong to Windows and the graphics driver.
+        let first = after.first().map_or(0, |t| t.0);
+        let mut by_thread: Vec<(f64, &str)> = after.iter().map(|(id, name, now)| {
+            let used = now - threads.iter().find(|t| t.0 == *id).map_or(0.0, |t| t.2);
+            (used / time, if *id == first { "she" } else if name.is_empty() { "driver" } else { name.as_str() })
+        }).collect();
+        by_thread.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let by_thread: Vec<String> = by_thread.iter().take(5).map(|(used, name)| format!("{name} {used:.0}")).collect();
+        report.add("load", format!("processor {when}"), Outcome::Info, format!("{cycles:.0} million cycles a second: {}", by_thread.join(", ")));
     };
     with_her(report, "load", root, "", &[NOON, CALM], |report, her| {
         std::thread::sleep(Duration::from_secs(12)); // her greeting is over

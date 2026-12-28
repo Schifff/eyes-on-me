@@ -22,10 +22,10 @@ impl Temptation {
         let what = what.to_lowercase();
         let has = |w: &str| what.contains(w);
         match activity {
-            Activity::Chess => Temptation::Chess,
-            Activity::Social if has("instagram") => Temptation::Instagram,
-            Activity::Social if has("discord") => Temptation::Discord,
-            Activity::Social => Temptation::X,
+            _ if ["chess", "lucasr", "listudy"].iter().any(|w| has(w)) => Temptation::Chess,
+            _ if has("instagram") => Temptation::Instagram,
+            _ if has("discord") => Temptation::Discord,
+            Activity::Social | Activity::Later(_) if ["x.com", "twitter"].iter().any(|w| has(w)) || activity == Activity::Social => Temptation::X,
             Activity::Fun if browser && ["youtube", "youtu.be", "twitch", "netflix", "tiktok"].iter().any(|w| has(w)) => Temptation::Video,
             Activity::Fun if !browser => Temptation::Game,
             _ => Temptation::Other,

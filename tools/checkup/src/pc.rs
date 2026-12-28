@@ -157,6 +157,34 @@ pub fn usage(pid: u32) -> (f64, f64) {
     }
 }
 
+/// Millions of cycles that each thread has used so far, by its number, with its name.
+pub fn threads(pid: u32) -> Vec<(u32, String, f64)> {
+    use windows_sys::Win32::System::{Diagnostics::ToolHelp::*, WindowsProgramming::QueryThreadCycleTime};
+    let mut all = Vec::new();
+    unsafe {
+        let list = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        let mut more = Thread32First(list, &mut entry);
+        while more != 0 {
+            if entry.th32OwnerProcessID == pid {
+                let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, entry.th32ThreadID);
+                let (mut cycles, mut name) = (0, std::ptr::null_mut());
+                if QueryThreadCycleTime(thread, &mut cycles) != 0 {
+                    GetThreadDescription(thread, &mut name);
+                    let len = if name.is_null() { 0 } else { (0..64).take_while(|&i| *name.add(i) != 0).count() };
+                    let name = if len == 0 { String::new() } else { String::from_utf16_lossy(std::slice::from_raw_parts(name, len)) };
+                    all.push((entry.th32ThreadID, name, cycles as f64 / 1e6));
+                }
+                CloseHandle(thread);
+            }
+            more = Thread32Next(list, &mut entry);
+        }
+        CloseHandle(list);
+    }
+    all
+}
+
 /// What the graphics chip did, in percent, and the graphics memory of one program in megabytes.
 #[derive(Default, Debug)]
 pub struct Graphics {

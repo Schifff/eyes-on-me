@@ -1,7 +1,7 @@
 //! What you are doing, and how she feels about it. No Windows calls here, so it is easy to test.
 
 
-use crate::settings::{self, When};
+use crate::settings::{self, Group, When};
 
 /// Trust is measured in seconds of work: 30 minutes makes her proud.
 const PROUD: i32 = 30 * 60;
@@ -44,7 +44,8 @@ pub enum Activity {
     Work,
     YouTube,
     Social,
-    Chess,
+    /// Banned only until this hour
+    Later(u16),
     /// Judged to be entertainment, without being on any list.
     Fun,
     Unknown,
@@ -67,12 +68,30 @@ pub fn classify(exe: &str, title: &str) -> Activity {
     let exe = exe.strip_suffix(".exe").unwrap_or(&exe);
     match exe {
         _ if is_browser(exe) => classify_page(title),
+        _ if let_you_decide(exe).is_some() => let_you_decide(exe).unwrap_or(Activity::Unknown),
         "code" | "claude" | "pycharm" | "pycharm64" | "windowsterminal" | "soffice" | "soffice.bin" | "xournalpp" | "mspaint" | "telegram" | "explorer" => Activity::Work,
         _ if exe.starts_with("whatsapp") || exe.starts_with("virtualbox") => Activity::Work,
-        _ if exe.starts_with("discord") => Activity::Social,
-        "lucasr" => Activity::Chess, // Lucas Chess
         _ => Activity::Unknown,
     }
+}
+
+/// Programs for which the settings say what they are. Without the ending .exe.
+fn let_you_decide(exe: &str) -> Option<Activity> {
+    let s = settings::get();
+    if let Some(wish) = s.own_app(&format!("{exe}.exe")) {
+        return Some(wish.activity(Activity::Fun));
+    }
+    if exe.starts_with("discord") {
+        return Some(s.group(Group::Discord, Activity::Social));
+    }
+    // Lucas Chess
+    (exe == "lucasr").then(|| s.group(Group::Chess, Activity::Fun))
+}
+
+/// The same for a program with its ending. Then nothing else needs to be asked.
+pub fn chosen_app(exe: &str) -> Option<Activity> {
+    let exe = exe.to_lowercase();
+    if is_browser(&exe) { None } else { let_you_decide(exe.strip_suffix(".exe").unwrap_or(&exe)) }
 }
 
 /// Programs that show pages in tabs. Firefox is the one that is used and tested here.
@@ -108,16 +127,28 @@ pub fn page_title(title: &str) -> String {
 
 /// What you decided about a site, by its address. This is certain, unlike the title of a page.
 pub fn known_site(host: &str) -> Option<Activity> {
-    let is = |site: &str| host == site || host.strip_suffix(site).is_some_and(|rest| rest.ends_with('.'));
-    if ["x.com", "twitter.com", "instagram.com", "discord.com"].into_iter().any(is) {
-        Some(Activity::Social)
-    } else if ["chess.com", "lichess.org", "chesspuzzle.net", "listudy.org", "chess24.com", "chesstempo.com"].into_iter().any(is) {
-        Some(Activity::Chess)
-    } else if host == "youtube.com" || host == "m.youtube.com" {
-        Some(Activity::YouTube)
-    } else {
-        None
+    let s = settings::get();
+    if let Some(wish) = s.own_site(host) {
+        return Some(wish.activity(Activity::Fun));
     }
+    let is = |sites: &[&str]| sites.iter().any(|site| host == *site || host.strip_suffix(site).is_some_and(|rest| rest.ends_with('.')));
+    let known = if is(&["instagram.com"]) {
+        s.group(Group::Instagram, Activity::Social)
+    } else if is(&["discord.com"]) {
+        s.group(Group::Discord, Activity::Social)
+    } else if is(&["x.com", "twitter.com"]) {
+        s.group(Group::X, Activity::Social)
+    } else if is(&["chess.com", "lichess.org", "chesspuzzle.net", "listudy.org", "chess24.com", "chesstempo.com"]) {
+        s.group(Group::Chess, Activity::Fun)
+    } else if host == "youtube.com" || host == "m.youtube.com" {
+        s.group(Group::YouTube, Activity::YouTube)
+    } else if crate::sites::is_known_fun(host) {
+        // What you told her in her menu counts here too, so an ordinary ban is decided there.
+        return Some(s.group(Group::Shows, Activity::Fun)).filter(|a| *a != Activity::Fun);
+    } else {
+        return None;
+    };
+    Some(known)
 }
 
 /// What may be written into the diary. Pages in private windows stay private.
@@ -167,12 +198,17 @@ fn known_page(page: &str) -> Option<Activity> {
     let twitter = page == "x" || page.ends_with(" / x") || page.ends_with(" / twitter");
     let instagram = page == "instagram" || page.contains("• instagram");
     let discord = page == "discord" || page.starts_with("discord |") || page.starts_with("• discord |");
-    if twitter || instagram || discord {
-        Some(Activity::Social)
+    let s = settings::get();
+    if twitter {
+        Some(s.group(Group::X, Activity::Social))
+    } else if instagram {
+        Some(s.group(Group::Instagram, Activity::Social))
+    } else if discord {
+        Some(s.group(Group::Discord, Activity::Social))
     } else if page.contains("chess.com") || page.contains("lichess") {
-        Some(Activity::Chess)
+        Some(s.group(Group::Chess, Activity::Fun))
     } else if page == "youtube" || page.ends_with("- youtube") {
-        Some(Activity::YouTube)
+        Some(s.group(Group::YouTube, Activity::YouTube))
     } else {
         None
     }
@@ -189,7 +225,8 @@ pub fn forbidden(activity: Activity, when: impl Into<When>) -> bool {
 
 /// Whether the whole program must be closed. Never true for a browser: there only one tab is the problem.
 pub fn must_close(exe: &str, when: impl Into<When>) -> bool {
-    forbidden(classify(exe, ""), when)
+    // What you have added yourself is closed gently, because it may hold work that is not saved.
+    settings::get().own_app(exe).is_none() && forbidden(classify(exe, ""), when)
 }
 
 /// The only praise after which she pets you.
@@ -374,7 +411,7 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
     let moods = [Mood::Proud, Mood::Happy, Mood::Suspicious, Mood::Angry, Mood::Disappointed];
     let mut all: Vec<(&str, Tone)> = Vec::new();
     for mood in moods {
-        for activity in [Activity::Work, Activity::YouTube, Activity::Social, Activity::Chess, Activity::Unknown] {
+        for activity in [Activity::Work, Activity::YouTube, Activity::Social, Activity::Later(18), Activity::Unknown] {
             all.extend(lines(mood, activity).iter().map(|&l| (l, tone(mood))));
         }
     }
@@ -417,7 +454,6 @@ pub fn line(mood: Mood, activity: Activity, n: usize) -> &'static str {
 
 fn lines(mood: Mood, activity: Activity) -> &'static [&'static str] {
     match (mood, activity) {
-        (Mood::Angry, Activity::Chess) => &["Chess, before six? You only get to lose to me, darling.", "Your next move is back to work. Check."],
         (Mood::Angry, _) => &[
             "Excuse me? You're supposed to be busy impressing me.",
             "Close that. I won't ask twice, and you know it.",
@@ -489,7 +525,7 @@ mod tests {
         assert_eq!(page("(3) Home / X"), Activity::Social);
         assert_eq!(page("Instagram"), Activity::Social);
         assert_eq!(page("(2) Discord | #general"), Activity::Social);
-        assert_eq!(page("Play Chess Online - Chess.com"), Activity::Chess);
+        assert_eq!(page("Play Chess Online - Chess.com"), Activity::Later(18));
         assert_eq!(page("Lecture 1 - YouTube"), Activity::YouTube);
         assert_eq!(page("How to use Discord webhooks"), Activity::Work);
         assert_eq!(classify("firefox.exe", "Mozilla Firefox"), Activity::Work);
@@ -499,7 +535,7 @@ mod tests {
             ("(2) Startseite / X — Originalprofil – Mozilla Firefox", Activity::Social),
             ("Startseite / X – Mozilla Firefox", Activity::Social),
             ("Lecture 1 - YouTube – Mozilla Firefox", Activity::YouTube),
-            ("Play Chess Online - Chess.com — Originalprofil – Mozilla Firefox", Activity::Chess),
+            ("Play Chess Online - Chess.com — Originalprofil – Mozilla Firefox", Activity::Later(18)),
             ("Why I left Instagram — My blog – Mozilla Firefox", Activity::Work),
             ("Originalprofil – Mozilla Firefox", Activity::Work),
         ] {
@@ -525,13 +561,13 @@ mod tests {
     fn respects_hours() {
         for (hour, social, chess) in [(7, false, false), (8, true, true), (17, true, true), (18, true, false), (19, true, false), (20, false, false)] {
             assert_eq!(forbidden(Activity::Social, hour), social, "social at {hour}");
-            assert_eq!(forbidden(Activity::Chess, hour), chess, "chess at {hour}");
+            assert_eq!(forbidden(Activity::Later(18), hour), chess, "chess at {hour}");
         }
     }
 
     #[test]
     fn knows_sites_by_their_address() {
-        for (host, expected) in [("x.com", Some(Activity::Social)), ("mobile.x.com", Some(Activity::Social)), ("netflix.com", None), ("max.com", None), ("chess.com", Some(Activity::Chess)), ("lichess.org", Some(Activity::Chess)), ("mychess.com", None), ("youtube.com", Some(Activity::YouTube)), ("github.com", None), ("", None)] {
+        for (host, expected) in [("x.com", Some(Activity::Social)), ("mobile.x.com", Some(Activity::Social)), ("netflix.com", None), ("max.com", None), ("chess.com", Some(Activity::Later(18))), ("lichess.org", Some(Activity::Later(18))), ("mychess.com", None), ("youtube.com", Some(Activity::YouTube)), ("github.com", None), ("", None)] {
             assert_eq!(known_site(host), expected, "{host}");
         }
     }

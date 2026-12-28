@@ -44,6 +44,7 @@ use memory::{Absence, Drift, Endurance, Presence, Stamina, Temptation, Temptatio
 use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
 use night::{Event, Night};
 use rules::Rules;
+use settings::Group;
 use sprint::{Coach, Feed, News, Offences};
 use video::{Page, Question, Scout, Seen};
 use voice::Speech;
@@ -185,6 +186,13 @@ struct Asked {
 
 /// Puts her on the screen. Windows takes most of a picture's time for that, so another thread does it
 /// while the next picture is being painted.
+/// Starts a thread with a name, so that the checkup can say which one works how much.
+pub fn named(name: &str, work: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
+        journal::note(&format!("the thread {name} could not be started: {e}"));
+    }
+}
+
 struct Screen {
     pictures: mpsc::SyncSender<(Pixmap, (i32, i32), f32, Option<String>)>,
     /// Pictures that were shown, to paint on them again.
@@ -195,7 +203,7 @@ impl Screen {
     fn new(window: HWND) -> Screen {
         let ((pictures, to_show), (done, used)) = (mpsc::sync_channel(1), mpsc::channel());
         let window = window as isize;
-        std::thread::spawn(move || {
+        named("screen", move || {
             for (map, pos, scale, text) in to_show {
                 let text: Option<String> = text;
                 let words = text.as_ref().map(|text| Label { text, area: draw::TEXT_BOX, size: 14.0, rgb: 0x3a2a4d, font: Font::Bold, align: Align::Middle, turn: 0.0 });
@@ -698,7 +706,7 @@ fn run() {
 fn judge_hidden(page: &Page, title: &str, rules: &Rules, lessons: &Lessons) -> Activity {
     let allowed = |yes: bool| if yes { Activity::Work } else { Activity::Fun };
     match page {
-        Page::Video(v) => allowed(rules.get(&rules::channel(&v.channel)).unwrap_or_else(|| video::may_stay(page, title, lessons))),
+        Page::Video(v) => for_fun(Group::YouTube, rules.get(&rules::channel(&v.channel)).unwrap_or_else(|| video::may_stay(page, title, lessons))),
         Page::Site(site, _) => match mood::known_site(site) {
             Some(Activity::YouTube) => Activity::Work, // the start page only matters while you scroll there
             Some(known) => known,
@@ -707,6 +715,11 @@ fn judge_hidden(page: &Page, title: &str, rules: &Rules, lessons: &Lessons) -> A
         },
         _ => Activity::Work,
     }
+}
+
+/// Entertainment, unless it is for studying. What that means for this group is up to you.
+fn for_fun(group: Group, studying: bool) -> Activity {
+    if studying { Activity::Work } else { settings::get().group(group, Activity::Fun) }
 }
 
 /// Hands a message to its window, or lets her look at what has changed.
@@ -718,6 +731,7 @@ unsafe fn dispatch(msg: &MSG) {
             }
         });
     } else {
+        TranslateMessage(msg); // for what you type into the settings
         DispatchMessageW(msg);
     }
 }
@@ -1798,7 +1812,7 @@ impl App {
         }
         // Outside the ban, a chess game may finish before the break.
         // shortcut: any open chess page counts as a game, until the Firefox extension can see the clocks.
-        let hold = self.report.is_some() || full_screen() || activity == Activity::Chess && !mood::forbidden(activity, when);
+        let hold = self.report.is_some() || full_screen() || matches!(activity, Activity::Later(_)) && !mood::forbidden(activity, when);
         if let Some(due) = self.breaks.tick(idle, hold, break_plan()) {
             self.start_rest(due);
             return;
@@ -2029,11 +2043,11 @@ impl App {
                 let rule = rules::channel(&v.channel);
                 let said = self.rules.get(&rule);
                 self.guessed = Some(Guessed { rule, name: v.channel.clone(), words: v.words() });
-                if said.unwrap_or_else(|| video::may_stay(&page, &title, &self.lessons)) { Activity::Work } else { Activity::Fun }
+                for_fun(Group::YouTube, said.unwrap_or_else(|| video::may_stay(&page, &title, &self.lessons)))
             }
             Page::Site(site, about) => match mood::known_site(site) {
                 // The start page is fine for a short search, but not to live there.
-                Some(Activity::YouTube) if mood::video_title(&front.title).is_none() && (self.feed.is_full() || self.coach.progress().is_some()) => Activity::Fun,
+                Some(Activity::YouTube) if mood::video_title(&front.title).is_none() && (self.feed.is_full() || self.coach.progress().is_some()) => for_fun(Group::YouTube, false),
                 Some(known) => known,
                 None if sites::is_institution(site) => Activity::Work,
                 None if sites::is_known_fun(site) && self.rules.get(&rules::site(site)).is_none() => {
@@ -2048,7 +2062,7 @@ impl App {
                     match said {
                         Some(true) => Activity::Work,
                         Some(false) => Activity::Fun,
-                        None if video::is_fun(guess.fun, words) => Activity::Fun,
+                        None if video::is_fun(guess.fun, words) => for_fun(Group::Other, false),
                         // Shopping is allowed, but it is not work.
                         None if sites::is_known_shop(site) => Activity::Unknown,
                         None if guess.learn < LEARNING && about.as_ref().is_some_and(|a| video::is_a_shop(a, &self.lessons)) => Activity::Unknown,
@@ -2057,7 +2071,7 @@ impl App {
                 }
             },
             Page::Unknown => match mood::video_title(&front.title) {
-                Some(name) => if video::may_stay(&page, &name, &self.lessons) { Activity::Work } else { Activity::Fun },
+                Some(name) => for_fun(Group::YouTube, video::may_stay(&page, &name, &self.lessons)),
                 None => by_title,
             },
         }
@@ -2073,9 +2087,12 @@ impl App {
         if front.is_browser() {
             return self.judge_page(front);
         }
+        if let Some(chosen) = mood::chosen_app(front.exe()) {
+            return chosen;
+        }
         match activity {
             // Store apps all share one program, so only the title says what they are.
-            Activity::Unknown if front.is("ApplicationFrameHost.exe") && self.lessons.read(&front.title).fun >= apps::SURE => Activity::Fun,
+            Activity::Unknown if front.is("ApplicationFrameHost.exe") && self.lessons.read(&front.title).fun >= apps::SURE => for_fun(Group::Games, false),
             Activity::Unknown if !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\") => {
                 let rule = rules::app(&front.path);
                 let known = self.rules.get(&rule);
@@ -2087,7 +2104,7 @@ impl App {
                     Some(true) => Activity::Work,
                     Some(false) => Activity::Fun,
                     None => match self.apps.judge(&front.path, &self.lessons) {
-                        Verdict::Fun(_) => Activity::Fun,
+                        Verdict::Fun(_) => for_fun(Group::Games, false),
                         Verdict::Work => Activity::Work,
                         Verdict::Fine => activity,
                     },
@@ -2150,7 +2167,7 @@ impl App {
                 return; // not a safe moment, try again in an instant
             }
             true
-        } else if matches!(self.apps.judge(&front.path, &self.lessons), Verdict::Fun(Clue::WindowsSaysGame | Clue::GameFiles)) {
+        } else if matches!(self.apps.judge(&front.path, &self.lessons), Verdict::Fun(Clue::WindowsSaysGame | Clue::GameFiles)) && settings::get().own_app(front.exe()).is_none() {
             close_program(front.exe())
         } else {
             // Only words gave it away, so be gentle: the program may still ask you to save.
@@ -2173,7 +2190,8 @@ impl App {
         self.day.caught += 1;
         let address = self.seen.get(&id).map(|s| s.answer.address.clone()).filter(|a| browser && !a.is_empty() && !a.starts_with("about:"));
         let remark = self.temptations.caught(Temptation::of(activity, address.as_deref().unwrap_or(if browser { &front.title } else { front.exe() }), browser), self.day.date, self.said_count);
-        journal::note(&format!("{} {activity:?}: {} | {}", if closed { "closed" } else { "could not close" }, front.exe(), mood::title_for_diary(&front.title)));
+        let kind = if let Activity::Later(_) = activity { "Later".to_string() } else { format!("{activity:?}") };
+        journal::note(&format!("{} {kind}: {} | {}", if closed { "closed" } else { "could not close" }, front.exe(), mood::title_for_diary(&front.title)));
         let usual = self.stamina.usual();
         if let Some(worked) = self.stamina.slipped() {
             journal::note(&format!("  that was after {} min of work{}", worked / 60, usual.map_or(String::new(), |u| format!(", usually it is {}", u / 60))));
@@ -2730,7 +2748,7 @@ mod tests {
     fn hidden_tabs_are_judged_only_when_certain() {
         let (rules, lessons) = (Rules::default(), Lessons::default());
         let site = |host: &str| judge_hidden(&Page::Site(host.into(), None), "Some title", &rules, &lessons);
-        assert_eq!([site("x.com"), site("discord.com"), site("chess.com"), site("twitch.tv")], [Activity::Social, Activity::Social, Activity::Chess, Activity::Fun]);
+        assert_eq!([site("x.com"), site("discord.com"), site("chess.com"), site("twitch.tv")], [Activity::Social, Activity::Social, Activity::Later(18), Activity::Fun]);
         for harmless in ["youtube.com", "moodle.ruhr-uni-bochum.de", "github.com", "amazon.de", "reddit.com", "example.org"] {
             assert!(!mood::forbidden(site(harmless), 12), "{harmless}");
         }

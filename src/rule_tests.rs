@@ -152,7 +152,7 @@ programs! {
 fn window_titles_in_every_dress() {
     use mood::Activity::*;
     let pages = [
-        ("Home / X", Social), ("Startseite / X", Social), ("Instagram", Social), ("Discord | #general", Social), ("Chess.com", Chess), ("lichess.org", Chess),
+        ("Home / X", Social), ("Startseite / X", Social), ("Instagram", Social), ("Discord | #general", Social), ("Chess.com", Later(18)), ("lichess.org", Later(18)),
         ("Lecture 1 - YouTube", YouTube), ("YouTube", YouTube), ("Лекція 3: Криптографія - YouTube", YouTube),
         ("Why Instagram is bad for you", Work), ("Discord webhooks explained", Work), ("Kurs: Kryptographie", Work), ("Домашнє завдання", Work), ("Mail", Work), ("X-Ray physics", Work), ("How chess engines work", Work),
     ];
