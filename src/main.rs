@@ -113,7 +113,7 @@ const ANGER_MS: u64 = 6_000;
 const ESCAPE_MS: u64 = 10_000;
 const BREAK_COINS: u32 = 5;
 /// How dark the screen gets during a break, out of 255.
-const DARKNESS: u64 = 235;
+const DARKNESS: u64 = 251;
 
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const MENU_QUIT: usize = 1;
@@ -1843,7 +1843,7 @@ impl App {
                 self.day.perfect += perfect as u32;
                 self.companion.earn(BREAK_COINS);
                 let _ = write_save(&self.companion);
-                self.pet_until = self.now + PET_MS;
+                // Following every step is the least she expects, so there is praise, but no petting.
                 self.say(if perfect { exercise::PERFECT } else { exercise::DONE });
             }
         }
