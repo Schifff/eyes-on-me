@@ -51,7 +51,7 @@ use windows_sys::{
         Foundation::*,
         Graphics::{Dwm::DwmFlush, Gdi::*},
         Security::*,
-        System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, Power::{GetSystemPowerStatus, IsPwrHibernateAllowed, SetSuspendState, SYSTEM_POWER_STATUS}, Shutdown::{InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED}, SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64}, Threading::*},
+        System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION}, Power::{GetSystemPowerStatus, IsPwrHibernateAllowed, SetSuspendState, SYSTEM_POWER_STATUS}, Shutdown::{InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED}, SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64}, Threading::*},
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
@@ -201,6 +201,9 @@ impl Screen {
         }
     }
 }
+
+/// The PC is locked, so nobody sees her.
+static LOCKED: AtomicBool = AtomicBool::new(false);
 
 /// Paints the heart on the letter 30 times a second, until this is dropped.
 struct Beating(Arc<AtomicBool>);
@@ -538,6 +541,7 @@ fn run() {
         app.say(if private { mood::HELLO } else { mood::NOT_PRIVATE });
         APP.set(Some(app));
         tray(hwnd, NIM_ADD);
+        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, 1, TICK_MS, None);
 
@@ -580,6 +584,8 @@ unsafe extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
         }),
         TRAY_MESSAGE if matches!(lp as u32, WM_LBUTTONUP | WM_RBUTTONUP) => tray_menu(hwnd),
+        // Locked or unlocked. This can arrive while she is busy, so it is only noted here.
+        WM_WTSSESSION_CHANGE if [WTS_SESSION_LOCK, WTS_SESSION_UNLOCK].contains(&(wp as u32)) => LOCKED.store(wp as u32 == WTS_SESSION_LOCK, Relaxed),
         // Windows is shutting down or you are signing out
         WM_ENDSESSION if wp != 0 => {
             save();
@@ -1115,6 +1121,12 @@ impl App {
         }
         let acts = self.gesture.is_some() || exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry || self.speech.is_some() || self.full || self.walked != 0.0;
         self.lively = acts || self.now < self.lively_until;
+        if LOCKED.load(Relaxed) {
+            // Nothing is painted. Whatever she was doing goes on where it was afterwards.
+            self.lively = false;
+            self.last_picture = Instant::now();
+            return;
+        }
         if !self.lively && self.now - self.last_tick < SAVING_FRAME_MS && self.on_battery {
             return;
         }
