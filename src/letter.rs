@@ -16,7 +16,7 @@ const RED: u32 = 0xd9304f;
 const PLUM: u32 = 0x3a1f3d;
 /// The middle of the big heart.
 pub const HEART: (f32, f32) = (128.0, 398.0);
-const STAMP: [f32; 4] = [232.0, 382.0, 412.0, 434.0];
+const STAMP: [f32; 4] = [222.0, 382.0, 402.0, 434.0];
 const STAMP_TURN: f32 = -11.0;
 
 /// The part of the letter that moves: heart, stamp and little hearts. It has a small window of its own, because
@@ -118,7 +118,7 @@ impl Letter {
             }
         }
         if step.closing {
-            kiss(map, at.pre_translate(362.0, 546.0).pre_concat(Transform::from_rotate(-16.0)).pre_scale(1.05, 1.05));
+            kiss(map, at.pre_translate(354.0, 540.0).pre_concat(Transform::from_rotate(-16.0)).pre_scale(1.3, 1.3));
         }
     }
 
@@ -134,7 +134,7 @@ impl Letter {
             let place = at.pre_translate((left + right) / 2.0, (top + bottom) / 2.0).pre_concat(Transform::from_rotate(STAMP_TURN)).pre_scale(size, size);
             let (w, h) = (right - left, bottom - top);
             if let Some(ground) = Rect::from_xywh(-w / 2.0, -h / 2.0, w, h).map(PathBuilder::from_rect) {
-                fill(map, &ground, 0xffebef, 0xffe8ed, place);
+                fill(map, &ground, 0xf9e3e8, 0xf8e0e6, place);
             }
             for (inset, width) in [(3.0, 3.2), (9.0, 1.2)] {
                 if let Some(frame) = Rect::from_xywh(inset - w / 2.0, inset - h / 2.0, w - 2.0 * inset, h - 2.0 * inset).map(PathBuilder::from_rect) {

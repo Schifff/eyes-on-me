@@ -332,6 +332,8 @@ struct App {
     /// 0 when you see her to the waist, 1 at her full height.
     /// All of her is shown. In her corner it is only half.
     full: bool,
+    /// She was not there, so she walks in instead of popping up.
+    enters: bool,
     /// She is moving, so pictures must come evenly.
     screen: Screen,
     pos: (i32, i32),
@@ -484,6 +486,7 @@ fn run() {
             silent: false,
             companion,
             full: false,
+            enters: true,
             screen: Screen::new(hwnd),
             pos: (0, 0),
             lively: false,
@@ -691,6 +694,21 @@ fn write_save(companion: &Companion) -> io::Result<()> {
     fs::rename(new, path)
 }
 
+/// Turns a picture into an icon for Windows. Null if that fails.
+unsafe fn to_icon(map: &Pixmap) -> HICON {
+    let mut icon = null_mut();
+    with_labels(map, 1.0, &[], |_, pixels| {
+        let (w, h) = (map.width() as i32, map.height() as i32);
+        let color = CreateBitmap(w, h, 1, 32, pixels.as_ptr() as _);
+        // Where the picture is transparent is said by the picture itself, but Windows wants a mask as well.
+        let mask = CreateBitmap(w, h, 1, 1, vec![0u8; ((w as usize + 15) / 16 * 2) * h as usize].as_ptr() as _);
+        icon = CreateIconIndirect(&ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color });
+        DeleteObject(color);
+        DeleteObject(mask);
+    });
+    icon
+}
+
 unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) {
     let mut icon: NOTIFYICONDATAW = zeroed();
     icon.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -698,11 +716,15 @@ unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) {
     icon.uID = 1;
     icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     icon.uCallbackMessage = TRAY_MESSAGE;
-    icon.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+    let own = draw::icon(GetSystemMetrics(SM_CXSMICON).max(16) as u32).map_or(null_mut(), |map| to_icon(&map));
+    icon.hIcon = if own.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { own };
     for (to, from) in icon.szTip.iter_mut().zip("Focus Companion".encode_utf16()) {
         *to = from;
     }
     Shell_NotifyIconW(action, &icon);
+    if !own.is_null() {
+        DestroyIcon(own); // the taskbar has its own copy
+    }
 }
 
 unsafe fn tray_menu(hwnd: HWND) {
@@ -1017,6 +1039,7 @@ impl App {
         let visible = !self.is_hidden();
         if visible != self.visible {
             self.visible = visible;
+            self.enters |= visible;
             ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
         if !visible {
@@ -1132,6 +1155,9 @@ impl App {
         // To show all of her she walks out of the picture, and comes back in from there. The same on her way home.
         let wants = exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry;
         let out = width as f32 * OUT;
+        if std::mem::take(&mut self.enters) {
+            (self.walked, self.speed) = (-out, 0.0);
+        }
         if self.full != wants && self.walked <= 1.0 - out {
             self.full = wants;
         }
@@ -1242,6 +1268,9 @@ impl App {
         // A picture from a moment ago belongs where she was a moment ago.
         let was = std::mem::replace(&mut self.pos, pos);
         let pos = if self.draw_her() { was } else { pos };
+        if self.full {
+            draw::floor_shadow(&mut self.map, self.scale);
+        }
         if joyful {
             draw::hearts(&mut self.map, self.scale, (JOY_MS - (self.joy_until - self.now)) as f32 / 1000.0);
         }
@@ -2118,6 +2147,16 @@ mod tests {
         let mut moving = Pixmap::new(909, 363).unwrap();
         time("heart and stamp", &mut || letter.paint_moving(&mut moving, scale, all));
         time("letter's texts", &mut || unsafe { with_labels(&paper, scale, &letter.labels(all), |_, _| ()); });
+    }
+
+    #[test]
+    fn makes_an_icon() {
+        unsafe {
+            let icon = to_icon(&draw::icon(32).unwrap());
+            assert!(!icon.is_null());
+            assert!(DestroyIcon(icon) != 0);
+        }
+        draw::icon(256).unwrap().save_png("target/icon.png").unwrap();
     }
 
     #[test]

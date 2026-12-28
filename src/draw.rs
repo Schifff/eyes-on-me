@@ -92,6 +92,30 @@ pub fn heart() -> Option<Path> {
     b.finish()
 }
 
+/// Her shadow on the floor, under everything that is already painted.
+pub fn floor_shadow(map: &mut Pixmap, scale: f32) {
+    let at = Transform::from_scale(scale, scale).pre_translate(WIDTH / 2.0, FULL_HEIGHT - 9.0).pre_scale(1.0, 0.085);
+    let fade = [(0.0, 105), (0.55, 60), (1.0, 0)].map(|(p, a)| GradientStop::new(p, Color::from_rgba8(0, 0, 0, a))).to_vec();
+    let shader = RadialGradient::new(Point::zero(), Point::zero(), 88.0, fade, SpreadMode::Pad, Transform::identity());
+    if let (Some(shader), Some(circle)) = (shader, PathBuilder::from_circle(0.0, 0.0, 88.0)) {
+        map.fill_path(&circle, &Paint { shader, anti_alias: true, blend_mode: BlendMode::DestinationOver, ..Paint::default() }, FillRule::Winding, at, None);
+    }
+}
+
+/// Her picture beside the clock: a red heart with a dark edge.
+pub fn icon(size: u32) -> Option<Pixmap> {
+    let mut map = Pixmap::new(size, size)?;
+    let at = Transform::from_scale(size as f32 / 27.0, size as f32 / 27.0).pre_translate(13.5, 6.2);
+    let heart = heart()?;
+    stroke(&mut map, &heart, 0x2a1a2c, 4.4, at);
+    fill(&mut map, &heart, 0xff7f9b, 0xc81e45, at);
+    let mut b = PathBuilder::new();
+    b.move_to(-6.6, 4.0);
+    b.quad_to(-6.4, 1.0, -3.8, 0.8);
+    stroke(&mut map, &b.finish()?, 0xffffff, 1.7, at);
+    Some(map)
+}
+
 /// Hearts that rise around her. `seconds` since they started.
 pub fn hearts(map: &mut Pixmap, scale: f32, seconds: f32) {
     let Some(heart) = heart() else { return };
@@ -202,6 +226,21 @@ mod tests {
                 assert_eq!(map.pixel(x, y).unwrap().alpha(), 255, "text must be inside the bubble");
             }
         }
+    }
+
+    #[test]
+    fn icon_fits_and_shadow_stays_under_her() {
+        for size in [16, 20, 24, 32, 48] {
+            let map = icon(size).unwrap();
+            assert!(map.pixel(size / 2, size / 2).unwrap().alpha() == 255 && map.pixel(0, size - 1).unwrap().alpha() == 0);
+            assert!((0..size).all(|i| [(i, 0), (i, size - 1), (0, i), (size - 1, i)].iter().all(|&(x, y)| map.pixel(x, y).unwrap().alpha() < 128)), "{size}");
+        }
+        let mut map = Pixmap::new(400, 820).unwrap();
+        map.fill_rect(Rect::from_xywh(190.0, 700.0, 20.0, 120.0).unwrap(), &Paint::default(), Transform::identity(), None);
+        let her = map.pixel(200, 810);
+        floor_shadow(&mut map, 1.0);
+        assert_eq!(map.pixel(200, 810), her);
+        assert!(map.pixel(170, 811).unwrap().alpha() > 30 && map.pixel(20, 811).unwrap().alpha() == 0);
     }
 
     #[test]
