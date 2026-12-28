@@ -27,9 +27,10 @@ const MOST_GRAPHICS: f64 = 25.0;
 const MOST_DIFFERENT: usize = 400;
 
 type Part = (&'static str, fn(&mut Report, &Path));
-const PARTS: [Part; 12] = [
+const PARTS: [Part; 13] = [
     ("code", code),
     ("pictures", pictures),
+    ("sound", sound),
     ("start", start),
     ("apps", apps),
     ("tabs", tabs),
@@ -57,7 +58,7 @@ fn main() {
         std::process::exit(2);
     }
     let parts: Vec<Part> = PARTS.into_iter().filter(|p| asked.is_empty() || asked.iter().any(|a| a.as_str() == p.0)).collect();
-    let live = parts.iter().any(|p| !["code", "pictures"].contains(&p.0));
+    let live = parts.iter().any(|p| !["code", "pictures", "sound"].contains(&p.0));
     let [y, m, d, hour, minute] = pc::now();
     // She believes that it is noon, and would close what you may use in the evening.
     if live && !(8..20).contains(&hour) && !anyway {
@@ -171,6 +172,17 @@ fn pictures(report: &mut Report, root: &Path) {
     for line in out.lines().filter(|l| l.contains("| all ")) {
         let (height, all) = (line.split(':').next().unwrap_or("?"), line.rsplit("all ").next().unwrap_or("?"));
         report.add("pictures", format!("graphics chip for a picture {height} points high"), Outcome::Info, all);
+    }
+}
+
+/// Her voice, and what it leaves behind in the sound process of Windows. She says one sentence twice.
+fn sound(report: &mut Report, root: &Path) {
+    for (test, name, line) in [("sounds_as_before", "a sentence is as loud and as long as it was recorded", "until (ms)"), ("leaves_nothing_behind", "thirty sentences leave nothing behind in Windows", "handles of")] {
+        twice(report, "sound", name, || {
+            let (ok, out) = run_cargo(root, &["test", "--", "--ignored", "--nocapture", test]);
+            let said = out.lines().find_map(|l| l.find(line).map(|at| l[at..].to_string())).unwrap_or_else(|| "no speakers?".into());
+            if ok { Ok(said) } else { Err(said) }
+        });
     }
 }
 

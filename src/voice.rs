@@ -1,10 +1,10 @@
 //! Her voice: recorded lines that are built into the program.
 
 use crate::voice_clips::CLIPS;
-use std::ptr::null_mut;
+use std::{ptr::null_mut, sync::{mpsc::{channel, Receiver, RecvTimeoutError, Sender}, OnceLock}, time::Duration};
 use windows::{core::Interface, Win32::{
-    Media::Audio::{eConsole, eRender, Endpoints::{IAudioEndpointVolume, IAudioMeterInformation}, IMMDeviceEnumerator, MMDeviceEnumerator},
-    System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED},
+    Media::Audio::{eConsole, eRender, Endpoints::{IAudioEndpointVolume, IAudioMeterInformation}, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM},
+    System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED},
 }};
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 
@@ -62,13 +62,148 @@ pub fn say(text: &str, now: u64) -> Option<Speech> {
     let (rate, sound) = samples(wav)?;
     let step = rate as usize * STEP_MS as usize / 1000;
     let mouth = lips(sound, step, rate);
-    // NODEFAULT: never play the Windows alert sound instead.
-    unsafe { PlaySoundW(wav.as_ptr() as *const u16, null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
+    let _ = player().send(Order::Play { wav, rate, sound });
     Some(Speech { mouth, started: now })
 }
 
 pub fn silence() {
-    unsafe { PlaySoundW(std::ptr::null(), null_mut(), 0) };
+    let _ = player().send(Order::Silence);
+}
+
+enum Order {
+    Play { wav: &'static [u8], rate: u32, sound: &'static [u8] },
+    Silence,
+}
+
+/// Without a word for so long she closes her channel, so that Windows can end its sound process.
+const QUIET: Duration = Duration::from_secs(5 * 60);
+
+/// The effects of some sound drivers (Realtek with DTS) lose a megabyte in the sound process of Windows whenever a
+/// program opens a channel. So she opens one and says everything through it.
+fn player() -> &'static Sender<Order> {
+    static PLAYER: OnceLock<Sender<Order>> = OnceLock::new();
+    PLAYER.get_or_init(|| {
+        let (orders, todo) = channel();
+        crate::named("voice", move || speak_all(todo));
+        orders
+    })
+}
+
+fn speak_all(todo: Receiver<Order>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let mut channel: Option<Channel> = None;
+    let mut next: Option<Order> = None;
+    loop {
+        let order = match next.take().map_or_else(|| todo.recv_timeout(QUIET), Ok) {
+            Ok(order) => order,
+            Err(RecvTimeoutError::Timeout) => {
+                channel = None;
+                match todo.recv() {
+                    Ok(order) => order,
+                    Err(_) => return,
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let Order::Play { wav, rate, sound } = order else { continue };
+        // She may speak through other speakers than the last time, or those may just be gone.
+        let is_right = channel.as_ref().is_some_and(|c| c.rate == rate && default_device().is_ok_and(|d| d.1 == c.device));
+        if !is_right {
+            drop(channel.take()); // first the old one, then the new one
+            channel = Channel::open(rate).ok();
+        }
+        let played = channel.as_ref().map(|c| c.play(sound, &todo));
+        match played {
+            Some(Ok(more)) => next = more,
+            // The simple way still works where this one does not. NODEFAULT: never the Windows alert sound instead.
+            _ => unsafe {
+                channel = None;
+                PlaySoundW(wav.as_ptr() as *const u16, null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+                next = todo.recv().ok();
+                PlaySoundW(std::ptr::null(), null_mut(), 0);
+                if next.is_none() {
+                    return;
+                }
+            },
+        }
+    }
+}
+
+/// The speakers that Windows uses now, and their name.
+fn default_device() -> windows::core::Result<(IMMDevice, String)> {
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let id = device.GetId()?;
+        let name = id.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(id.0 as _));
+        Ok((device, name))
+    }
+}
+
+struct Channel {
+    client: IAudioClient,
+    out: IAudioRenderClient,
+    /// Samples that fit into it
+    room: u32,
+    rate: u32,
+    device: String,
+}
+
+impl Channel {
+    fn open(rate: u32) -> windows::core::Result<Channel> {
+        unsafe {
+            let (device, name) = default_device()?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            // As the recordings are: 16 bits, one ear. Windows turns that into what the speakers want.
+            let format = WAVEFORMATEX { wFormatTag: WAVE_FORMAT_PCM as u16, nChannels: 1, nSamplesPerSec: rate, nAvgBytesPerSec: rate * 2, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };
+            const FIFTH_OF_A_SECOND: i64 = 2_000_000;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, FIFTH_OF_A_SECOND, 0, &format, None)?;
+            Ok(Channel { out: client.GetService()?, room: client.GetBufferSize()?, client, rate, device: name })
+        }
+    }
+
+    /// Plays all of it, or until there is something else to do. Gives that.
+    fn play(&self, sound: &[u8], todo: &Receiver<Order>) -> windows::core::Result<Option<Order>> {
+        let result = self.feed(sound, todo);
+        // Standing still it costs nothing, and the next sentence begins with an empty channel.
+        unsafe {
+            let _ = self.client.Stop();
+            let _ = self.client.Reset();
+        }
+        result
+    }
+
+    fn feed(&self, mut sound: &[u8], todo: &Receiver<Order>) -> windows::core::Result<Option<Order>> {
+        let mut started = false;
+        loop {
+            unsafe {
+                let waiting = self.client.GetCurrentPadding()?;
+                let samples = (self.room - waiting).min(sound.len() as u32 / 2);
+                if samples > 0 {
+                    let to = self.out.GetBuffer(samples)?;
+                    let (now, later) = sound.split_at(samples as usize * 2);
+                    std::ptr::copy_nonoverlapping(now.as_ptr(), to, now.len());
+                    self.out.ReleaseBuffer(samples, 0)?;
+                    sound = later;
+                } else if waiting == 0 && sound.len() < 2 {
+                    return Ok(None); // everything has been heard
+                }
+                if !started {
+                    self.client.Start()?;
+                    started = true;
+                }
+            }
+            // Four fifths of the channel are still full by then.
+            match todo.recv_timeout(Duration::from_millis(40)) {
+                Ok(order) => return Ok(Some(order)),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            }
+        }
+    }
 }
 
 fn speakers<T: Interface>() -> windows::core::Result<T> {
@@ -112,6 +247,61 @@ impl Speech {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    /// The same sentence the simple way and through the channel. It must be as loud and as long. You hear it twice.
+    /// Run with: cargo test sounds_as_before -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs speakers, and speaks"]
+    fn sounds_as_before() {
+        let (_, wav) = CLIPS[0];
+        let (rate, sound) = samples(wav).unwrap();
+        let meter: IAudioMeterInformation = speakers().unwrap();
+        let listen = || {
+            let (began, mut last, mut sum, mut most) = (std::time::Instant::now(), 0, 0.0, 0.0f32);
+            while began.elapsed().as_millis() < sound.len() as u128 * 1000 / 2 / rate as u128 + 700 {
+                let peak = unsafe { meter.GetPeakValue() }.unwrap();
+                if peak > 0.002 {
+                    last = began.elapsed().as_millis();
+                }
+                sum += peak;
+                most = most.max(peak);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (last as i64, sum / (began.elapsed().as_millis() as f32 / 5.0), most)
+        };
+        unsafe { PlaySoundW(wav.as_ptr() as *const u16, null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
+        let simple = listen();
+        player().send(Order::Play { wav, rate, sound }).unwrap();
+        let channel = listen();
+        println!("until (ms), average, loudest: simple {simple:?}, channel {channel:?}");
+        assert!(channel.2 > 0.01, "nothing was heard");
+        assert!((channel.0 - simple.0).abs() < 250 && (channel.2 / simple.2 - 1.0).abs() < 0.15 && (channel.1 / simple.1 - 1.0).abs() < 0.2);
+    }
+
+    /// Thirty sentences must not leave anything behind in the sound process of Windows. Silent, but it needs real speakers.
+    /// Run with: cargo test leaves_nothing_behind -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs speakers"]
+    fn leaves_nothing_behind() {
+        let handles = || {
+            let out = std::process::Command::new("powershell").args(["-NoProfile", "-Command", "(Get-Process audiodg | Measure-Object HandleCount -Sum).Sum"]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().parse::<i64>().unwrap_or(0)
+        };
+        static QUIET_SOUND: [u8; 7_200] = [0; 7_200];
+        let play = || player().send(Order::Play { wav: &QUIET_SOUND, rate: 24_000, sound: &QUIET_SOUND }).unwrap();
+        play();
+        std::thread::sleep(Duration::from_secs(2));
+        let before = handles();
+        for i in 0..30 {
+            play();
+            std::thread::sleep(Duration::from_millis(if i % 3 == 0 { 30 } else { 400 })); // some are cut short
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        let after = handles();
+        println!("handles of the sound process: {before} before, {after} after 30 sentences");
+        assert!(before > 0 && after - before < 100, "with a new channel for each it would be about 1000 more");
+    }
 
     #[test]
     fn every_line_is_recorded() {
