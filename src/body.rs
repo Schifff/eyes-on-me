@@ -735,7 +735,7 @@ pub mod tests {
     /// Saves pictures to target/, to look at after changing poses.
     #[test]
     fn draws_poses() {
-        let mut gpu = Gpu::new(&her().model, include_bytes!("../model/companion.vrm")).unwrap();
+        let mut gpu = Gpu::new(&her().model, include_bytes!("../model/companion.vrm"), 1528.0).unwrap();
         let mut sheet = |name: &str, acts: Vec<(Act, f32)>| {
             let (w, h) = ((crate::draw::WIDTH) as u32, crate::draw::FULL_HEIGHT as u32);
             let mut out = Pixmap::new(w * acts.len() as u32, h).unwrap();
@@ -813,7 +813,7 @@ pub mod tests {
     #[ignore = "a measurement, not a check"]
     fn body_speed() {
         let mut body = her();
-        let mut gpu = Gpu::new(&body.model, include_bytes!("../model/companion.vrm")).unwrap();
+        let mut gpu = Gpu::new(&body.model, include_bytes!("../model/companion.vrm"), 1528.0).unwrap();
         let (w, h) = (744, 857);
         let mut map = Pixmap::new(w, h).unwrap();
         for (name, act) in [("calm", ACT), ("talking", Act { talking: true, lips: Lips { open: 0.7, wide: 0.4 }, ..ACT }), ("blinking", Act { eyes_closed: 1.0, ..ACT })] {

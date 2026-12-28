@@ -1464,9 +1464,13 @@ impl App {
     /// Draws the model. Graphics cards can vanish for a moment, for example during a driver update.
     /// Draws the model. True if the picture shows her a moment ago.
     fn draw_her(&mut self) -> bool {
+        let full = draw::FULL_HEIGHT * self.scale;
+        if self.gpu.as_ref().is_some_and(|g| g.seen_at < full * 0.95) {
+            (self.gpu, self.next_gpu) = (None, 0); // a larger screen needs finer textures
+        }
         if self.gpu.is_none() && self.now >= self.next_gpu {
             self.next_gpu = self.now + GPU_RETRY_MS;
-            self.gpu = Gpu::new(&self.body.model, HER).ok();
+            self.gpu = Gpu::new(&self.body.model, HER, full).ok();
             if let Some(gpu) = &mut self.gpu {
                 gpu.ahead = true;
             }
@@ -1479,7 +1483,6 @@ impl App {
         for (mesh, points) in self.body.new_faces() {
             gpu.reshape(mesh, points);
         }
-        let full = draw::FULL_HEIGHT * self.scale;
         let camera = draw::camera(self.map.width() as f32, full, self.body.place);
         match gpu.draw(&self.body.model, camera, draw::LIGHT, self.body.cheek(), &self.body.bones, &mut self.map, full) {
             Ok(late) => late,
@@ -2568,7 +2571,7 @@ mod tests {
         };
         let mut body = Body::new(vrm::load(HER).unwrap()).unwrap();
         let began = Instant::now();
-        let mut gpu = Gpu::new(&body.model, HER).unwrap();
+        let mut gpu = Gpu::new(&body.model, HER, 1528.0).unwrap();
         println!("getting ready: {} ms", began.elapsed().as_millis());
         let mut map = Pixmap::new(745, 1528).unwrap();
         let act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Default::default(), talking: false, pet: None, point: None, thumb: false, eyes_only: false, blush: 0.0, look: (0.0, 0.0), speed: 0.5, gesture: None, time: 0.0 };

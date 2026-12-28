@@ -295,6 +295,8 @@ pub struct Gpu {
     /// Mesh and part, in drawing order.
     order: Vec<(usize, usize)>,
     canvas: Option<Canvas>,
+    /// Her textures are fine enough for this height.
+    pub seen_at: f32,
     /// Pictures since something was loaded or changed its size.
     drawn: u32,
     /// Do not wait for the card: `draw` gives the picture from the time before.
@@ -357,6 +359,29 @@ fn texture(device: &ID3D11Device, map: &Pixmap, relief: bool) -> Result<ID3D11Sh
         device.CreateShaderResourceView(&made(texture)?, None, Some(&mut view))?;
     }
     made(view)
+}
+
+/// How many points of this picture lie on one point of the screen, where it is seen largest, along one side. From 2 on
+/// its finest version is never looked at. A small part of the surface may be a little below that.
+fn fineness(model: &Model, texture: usize, map: &Pixmap, pixels_per_metre: f32) -> f32 {
+    let size = glam::Vec2::new(map.width() as f32, map.height() as f32);
+    let uses = |p: &crate::vrm::Part| { let m = &model.materials[p.material]; [m.texture, m.shade_texture, m.relief, m.shine].contains(&Some(texture)) };
+    let mut all: Vec<(f32, f32)> = Vec::new();
+    for mesh in &model.meshes {
+        for part in mesh.parts.iter().filter(|p| uses(p)) {
+            for t in mesh.indices[part.start as usize..(part.start + part.count) as usize].chunks_exact(3) {
+                let [a, b, c] = [t[0], t[1], t[2]].map(|i| &mesh.vertices[i as usize]);
+                let surface = (b.position - a.position).cross(c.position - a.position).length();
+                let points = ((b.uv - a.uv) * size).perp_dot((c.uv - a.uv) * size).abs();
+                if surface > 1e-9 {
+                    all.push(((points / surface).sqrt() / pixels_per_metre, surface));
+                }
+            }
+        }
+    }
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut rest = 0.02 * all.iter().map(|a| a.1).sum::<f32>();
+    all.iter().find(|a| { rest -= a.1; rest < 0.0 }).map_or(0.0, |a| a.0)
 }
 
 /// Some pictures are almost empty: her clothes fill a few corners of a large sheet. Gives the filled part and where it
@@ -427,11 +452,12 @@ impl Gpu {
         (left, top, width, height)
     }
 
-    pub fn new(model: &Model, file: &[u8]) -> Result<Gpu> {
-        Self::with_driver(model, file, D3D_DRIVER_TYPE_HARDWARE).or_else(|_| Self::with_driver(model, file, D3D_DRIVER_TYPE_WARP))
+    /// `seen_at` is the height of the whole view in points, so that nothing finer than that is kept.
+    pub fn new(model: &Model, file: &[u8], seen_at: f32) -> Result<Gpu> {
+        Self::with_driver(model, file, seen_at, D3D_DRIVER_TYPE_HARDWARE).or_else(|_| Self::with_driver(model, file, seen_at, D3D_DRIVER_TYPE_WARP))
     }
 
-    pub fn with_driver(model: &Model, file: &[u8], driver: D3D_DRIVER_TYPE) -> Result<Gpu> {
+    pub fn with_driver(model: &Model, file: &[u8], seen_at: f32, driver: D3D_DRIVER_TYPE) -> Result<Gpu> {
         let (mut device, mut context) = (None, None);
         unsafe {
             D3D11CreateDevice(None, driver, Default::default(), D3D11_CREATE_DEVICE_SINGLETHREADED, Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
@@ -525,7 +551,16 @@ impl Gpu {
             parts.iter().enumerate().for_each(|(i, p)| if let Some((p, _)) = p { println!("  picture {i} is cut to {}x{}", p.width(), p.height()) });
             let textures = pictures.iter().zip(&parts).enumerate().map(|(i, (t, part))| {
                 let map = part.as_ref().map(|p| &p.0).or(t.as_ref());
-                map.map(|t| texture(&device, t, is_relief(i))).transpose()
+                let Some(map) = map else { return Ok(None) };
+                // What is finer than the screen is never looked at. A relief only moves the light a little.
+                let mut fine = t.as_ref().map_or(0.0, |t| fineness(model, i, t, seen_at / (crate::draw::METRES * crate::draw::FULL_HEIGHT)));
+                let enough = if is_relief(i) { 1.2 } else { 2.0 };
+                let mut smaller = None;
+                while fine >= enough && map.width() > 64 {
+                    smaller = crate::vrm::half(smaller.as_ref().unwrap_or(map)).or(smaller);
+                    fine /= 2.0;
+                }
+                texture(&device, smaller.as_ref().unwrap_or(map), is_relief(i)).map(Some)
             }).collect::<Result<Vec<_>>>()?;
             // Materials without a picture are plain white.
             let mut white = Pixmap::new(1, 1).expect("one pixel");
@@ -573,6 +608,7 @@ impl Gpu {
                 joints: model.meshes.iter().map(|m| m.joints.len()).collect(),
                 order,
                 canvas: None,
+                seen_at,
                 drawn: 0,
                 ahead: false,
                 #[cfg(test)]
@@ -889,7 +925,7 @@ mod tests {
         step("an empty connection to the card");
         drop((device, context));
         step("given back");
-        let mut gpu = Gpu::new(&body.model, file).unwrap();
+        let mut gpu = Gpu::new(&body.model, file, 1528.0).unwrap();
         step("ready to draw");
         for (name, height) in [("in her corner", 857), ("at full height", 1528), ("in her corner again", 857)] {
             let mut map = Pixmap::new(745, height).unwrap();
@@ -918,7 +954,7 @@ mod tests {
         for _ in 0..60 {
             body.rest_for_test();
         }
-        let mut gpu = Gpu::new(&body.model, file).unwrap();
+        let mut gpu = Gpu::new(&body.model, file, 1528.0).unwrap();
         for (name, height) in [("corner", 857), ("full height", 1528)] {
             let mut map = Pixmap::new(745, height).unwrap();
             let camera = crate::draw::camera(745.0, 1528.0, body.place);
@@ -939,7 +975,7 @@ mod tests {
         let file = include_bytes!("../model/companion.vrm");
         let mut body = crate::body::Body::new(crate::vrm::load(file).unwrap()).unwrap();
         (0..60).for_each(|_| body.rest_for_test());
-        let mut gpu = Gpu::new(&body.model, file).unwrap();
+        let mut gpu = Gpu::new(&body.model, file, 1528.0).unwrap();
         let query = |kind| {
             let mut out = None;
             unsafe { gpu.device.CreateQuery(&D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 }, Some(&mut out)).unwrap() };
@@ -980,7 +1016,7 @@ mod tests {
         use crate::body::{Act, Gesture};
         let file = include_bytes!("../model/companion.vrm");
         let mut body = crate::body::Body::new(crate::vrm::load(file).unwrap()).unwrap();
-        let mut gpu = Gpu::new(&body.model, file).unwrap();
+        let mut gpu = Gpu::new(&body.model, file, 1528.0).unwrap();
         let (w, h) = (373, 764);
         let (mut small, mut large) = (Pixmap::new(w, h).unwrap(), Pixmap::new(w, h).unwrap());
         let moods = [crate::mood::Mood::Angry, crate::mood::Mood::Delighted, crate::mood::Mood::Happy];
@@ -1015,7 +1051,7 @@ mod tests {
     fn works_one_picture_ahead() {
         let file = include_bytes!("../model/companion.vrm");
         let model = crate::vrm::load(file).unwrap();
-        let mut gpu = Gpu::new(&model, file).unwrap();
+        let mut gpu = Gpu::new(&model, file, 1528.0).unwrap();
         gpu.all_of_it = true; // the camera jumps here, and she would need another canvas
         let bones = vec![[Mat4::IDENTITY; MAX_BONES]; model.meshes.len()];
         let draw = |gpu: &mut Gpu, x: f32, height: u32| {
@@ -1039,7 +1075,7 @@ mod tests {
         let model = crate::vrm::load(file).unwrap();
         let camera = Mat4::perspective_rh(0.45, 0.6, 0.1, 20.0) * Mat4::look_at_rh(Vec3::new(0.0, 0.85, -4.0), Vec3::new(0.0, 0.85, 0.0), Vec3::Y);
         let bones = vec![[Mat4::IDENTITY; MAX_BONES]; model.meshes.len()];
-        for (name, gpu) in [("card", Gpu::new(&model, file)), ("software", Gpu::with_driver(&model, file, D3D_DRIVER_TYPE_WARP))] {
+        for (name, gpu) in [("card", Gpu::new(&model, file, 1000.0)), ("software", Gpu::with_driver(&model, file, 1000.0, D3D_DRIVER_TYPE_WARP))] {
             let mut gpu = gpu.unwrap();
             let mut map = Pixmap::new(600, 1000).unwrap();
             for _ in 0..3 {
