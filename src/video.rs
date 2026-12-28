@@ -236,15 +236,25 @@ struct Shown {
 }
 
 /// The address comes from the page itself. The address bar may already belong to another tab, or you are typing there.
+#[cfg(test)]
 fn shown_page(tools: &IUIAutomation, window: isize) -> Option<Shown> {
+    find_page(tools, window).map(|(shown, _)| shown)
+}
+
+fn read_shown(page: &IUIAutomationElement, visible: bool) -> Option<(Shown, IUIAutomationElement)> {
+    unsafe {
+        let value: IUIAutomationValuePattern = page.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+        Some((Shown { name: page.CurrentName().ok()?.to_string(), address: value.CurrentValue().ok()?.to_string(), visible }, page.clone()))
+    }
+}
+
+/// Searches the whole window. That is work for the browser too, so `Work::page` avoids it when nothing has changed.
+fn find_page(tools: &IUIAutomation, window: isize) -> Option<(Shown, IUIAutomationElement)> {
     unsafe {
         let root = tools.ElementFromHandle(HWND(window as _)).ok()?;
         let page = tools.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0)).ok()?;
         let on_screen = tools.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false)).ok()?;
-        let read = |page: &IUIAutomationElement, visible| {
-            let value: IUIAutomationValuePattern = page.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
-            Some(Shown { name: page.CurrentName().ok()?.to_string(), address: value.CurrentValue().ok()?.to_string(), visible })
-        };
+        let read = |page: &IUIAutomationElement, visible| read_shown(page, visible);
         if let Ok(shown) = root.FindFirst(TreeScope_Descendants, &tools.CreateAndCondition(&page, &on_screen).ok()?) {
             return read(&shown, true);
         }
@@ -282,7 +292,7 @@ fn fits(page: &Shown, title: &str) -> bool {
 
 /// Presses the close button of the tab that shows this spot. That needs no keyboard. The page, the selected tab and
 /// the title of the window must agree, or it would hit another tab.
-fn close_shown_tab(tools: &IUIAutomation, window: isize, spot: &str) -> Closing {
+fn close_shown_tab(tools: &IUIAutomation, window: isize, spot: &str, page: impl FnOnce() -> Option<Shown>) -> Closing {
     let find = || unsafe {
         let root = tools.ElementFromHandle(HWND(window as _)).ok()?;
         // Tabs can have more classes, for example those in a container like the one for Facebook and Instagram.
@@ -294,7 +304,7 @@ fn close_shown_tab(tools: &IUIAutomation, window: isize, spot: &str) -> Closing 
     };
     // First the button, then the last look: in between you could have changed to another tab.
     let found = find();
-    let Some(page) = shown_page(tools, window) else { return Closing::NotYet };
+    let Some(page) = page().filter(|p| p.visible) else { return Closing::NotYet };
     let title = window_title(window);
     if !fits(&page, &title) {
         crate::journal::trace(|| format!("    not pressed: page {:?} in window {title:?}", page.name));
@@ -646,13 +656,93 @@ struct Work {
     again: Vec<(Order, u32)>,
     /// Hidden tabs to close: window, name and address. What you see comes first, so this is done one by one in between.
     hidden: VecDeque<(isize, String, String)>,
+    /// The page and the row of tabs found last in each window, and which tabs were there when all of them were checked.
+    pages: HashMap<isize, IUIAutomationElement>,
+    strips: HashMap<isize, IUIAutomationElement>,
+    checked: HashMap<isize, (Vec<String>, Instant)>,
+    /// Windows in which no page was found: their title, how often, and when last.
+    empty: HashMap<isize, (String, u32, Instant)>,
+    /// How long the browser needed for the last search.
+    last_search: Duration,
 }
+
+/// Windows without a page are searched again after this.
+const EMPTY_AGAIN: Duration = Duration::from_secs(3);
+/// So many tries are as quick as possible. After that a busy browser gets as much time to itself as it needed.
+const QUICK_TRIES: u32 = 3;
+
+/// Tabs whose names stay the same are still checked this often. A page can change without changing its name.
+const CHECK_ANYWAY: Duration = Duration::from_secs(60);
 
 /// How long to wait before trying again, and how often.
 const AGAIN_AFTER: Duration = Duration::from_millis(25);
 const TRIES: u32 = 24;
 
 impl Work {
+    /// The page of a window. The one from last time is simply asked again, as long as it is still the one you see.
+    fn page(&mut self, window: isize) -> Option<Shown> {
+        let title = window_title(window);
+        if let Some(page) = self.pages.get(&window) {
+            let same = unsafe { page.CurrentIsOffscreen() }.is_ok_and(|hidden| !hidden.as_bool());
+            if let Some((shown, _)) = read_shown(page, true).filter(|(shown, _)| same && !shown.name.is_empty() && fits(shown, &title)) {
+                return Some(shown);
+            }
+        }
+        self.pages.remove(&window);
+        if self.empty.get(&window).is_some_and(|(before, times, when)| *before == title && *times >= 3 && when.elapsed() < EMPTY_AGAIN) {
+            return None; // a small window without any page
+        }
+        let began = Instant::now();
+        let found = find_page(self.tools.as_ref()?, window);
+        self.last_search = began.elapsed();
+        let Some((shown, page)) = found else {
+            let times = self.empty.get(&window).filter(|(before, ..)| *before == title).map_or(0, |e| e.1);
+            self.empty.insert(window, (title, times + 1, Instant::now()));
+            return None;
+        };
+        self.empty.remove(&window);
+        if shown.visible {
+            self.pages.insert(window, page);
+        }
+        Some(shown)
+    }
+
+    /// All tabs of a window, but only if there is something new about them.
+    fn new_tabs(&mut self, window: isize) -> Vec<(IUIAutomationElement, String, String)> {
+        let Some(tools) = &self.tools else { return Vec::new() };
+        let names = || unsafe {
+            let strip = match self.strips.get(&window) {
+                Some(strip) => strip.clone(),
+                None => {
+                    let list = tools.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from("tabbrowser-tabs")).ok()?;
+                    tools.ElementFromHandle(HWND(window as _)).ok()?.FindFirst(TreeScope_Descendants, &list).ok()?
+                }
+            };
+            let tab = tools.CreatePropertyConditionEx(UIA_ClassNamePropertyId, &VARIANT::from("tabbrowser-tab"), PropertyConditionFlags_MatchSubstring).ok()?;
+            let tabs = strip.FindAll(TreeScope_Descendants, &tab).ok()?;
+            let names: Vec<String> = (0..tabs.Length().ok()?).filter_map(|i| Some(tabs.GetElement(i).ok()?.CurrentName().ok()?.to_string())).collect();
+            Some((strip, names))
+        };
+        match names().filter(|(_, names)| !names.is_empty()) {
+            Some((strip, names)) => {
+                self.strips.insert(window, strip);
+                let same = self.checked.get(&window).is_some_and(|(before, when)| *before == names && when.elapsed() < CHECK_ANYWAY);
+                if same {
+                    return Vec::new();
+                }
+                let tabs = all_tabs(tools, window).unwrap_or_default();
+                self.checked.insert(window, (names, Instant::now()));
+                tabs
+            }
+            // Another browser, or the strip has changed: the long way.
+            None => {
+                self.strips.remove(&window);
+                self.checked.remove(&window);
+                all_tabs(tools, window).unwrap_or_default()
+            }
+        }
+    }
+
     /// What a tab in the background shows, if that is known without asking its site.
     fn hidden_page(&mut self, address: &str) -> Option<Page> {
         if let Some(id) = video_id(address) {
@@ -674,7 +764,9 @@ impl Work {
     /// None if the answer has to wait.
     fn look(&mut self, question: Question, tried: u32) -> Option<Answer> {
         crate::journal::trace(|| format!("  begins to read window {:x}", question.window));
-        let page = self.tools.as_ref().and_then(|t| shown_page(t, question.window));
+        let began = Instant::now();
+        let page = self.page(question.window);
+        crate::journal::trace(|| format!("  page of {:x} took {} ms", question.window, began.elapsed().as_millis()));
         let whole = window_title(question.window);
         let title = mood::page_title(&whole);
         let certain = page.as_ref().is_some_and(|p| fits(p, &whole));
@@ -751,10 +843,10 @@ impl Scout {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()
             };
-            let mut work = Work { tools, orders: own, videos: Known { found: HashMap::new() }, sites: Known { found: HashMap::new() }, waiting: Vec::new(), again: Vec::new(), hidden: VecDeque::new() };
+            let mut work = Work { tools, orders: own, videos: Known { found: HashMap::new() }, sites: Known { found: HashMap::new() }, waiting: Vec::new(), again: Vec::new(), hidden: VecDeque::new(), pages: HashMap::new(), strips: HashMap::new(), checked: HashMap::new(), empty: HashMap::new(), last_search: Duration::ZERO };
             loop {
                 let mut todo_now: Vec<(Order, u32)> = std::mem::take(&mut work.again);
-                let first = if !work.hidden.is_empty() { todo.try_recv().map_err(|e| if e == TryRecvError::Empty { RecvTimeoutError::Timeout } else { RecvTimeoutError::Disconnected }) } else if todo_now.is_empty() { todo.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { todo.recv_timeout(AGAIN_AFTER) };
+                let first = if !work.hidden.is_empty() { todo.try_recv().map_err(|e| if e == TryRecvError::Empty { RecvTimeoutError::Timeout } else { RecvTimeoutError::Disconnected }) } else if todo_now.is_empty() { todo.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { todo.recv_timeout(if todo_now.iter().all(|(_, tried)| *tried > QUICK_TRIES) { AGAIN_AFTER.max(work.last_search.min(Duration::from_millis(250))) } else { AGAIN_AFTER }) };
                 match first {
                     Ok(order) => todo_now.push((order, 0)),
                     Err(RecvTimeoutError::Timeout) => {}
@@ -762,6 +854,7 @@ impl Scout {
                 }
                 todo_now.extend(todo.try_iter().map(|order| (order, 0)));
                 let mut looks: Vec<(Question, u32)> = Vec::new();
+                let mut closes: Vec<(isize, String, u32)> = Vec::new();
                 for (order, tried) in todo_now {
                     match order {
                         // Only the newest question about a window matters. It goes on counting, or it could go on forever.
@@ -770,28 +863,35 @@ impl Scout {
                             let tried = before.filter(|(q, _)| q.title == question.title).map_or(tried, |(_, t)| t.max(tried));
                             looks.push((question, tried));
                         }
+                        // One at a time for each window. The newest address counts, and the tries go on.
                         Order::Close { window, address } => {
-                            let done = work.tools.as_ref().map_or(Closing::NotYet, |t| close_shown_tab(t, window, &address));
-                            crate::journal::trace(|| format!("  closing in window {window:x}: {done:?}, try {tried}"));
-                            if done == Closing::NotYet && tried < TRIES {
-                                work.again.push((Order::Close { window, address }, tried + 1));
-                            } else if done == Closing::NotYet {
-                                let _ = reply.send(Reply::NotClosed(window));
-                                wake();
-                            }
+                            let before = closes.iter().position(|c| c.0 == window).map(|i| closes.remove(i));
+                            let tried = before.filter(|c| is_same_spot(&c.1, &address)).map_or(tried, |c| c.2.max(tried));
+                            closes.push((window, address, tried));
                         }
                         Order::Sweep(window) => {
                             let began = Instant::now();
-                            let tabs = work.tools.as_ref().and_then(|t| all_tabs(t, window)).unwrap_or_default();
+                            let tabs = work.new_tabs(window);
                             crate::journal::trace(|| format!("  swept window {window:x}: {} tabs in {} ms", tabs.len(), began.elapsed().as_millis()));
                             // A video that is still unknown is looked up now and judged in the next round.
-                            let known: Vec<_> = tabs.into_iter().filter_map(|(_, name, address)| Some((name, work.hidden_page(&address)?)).map(|(n, p)| (n, address, p))).collect();
+                            let mut unknown = false;
+                            let known: Vec<_> = tabs.into_iter().filter_map(|(_, name, address)| {
+                                let page = work.hidden_page(&address);
+                                unknown |= page.is_none() && video_id(&address).is_some();
+                                Some((name, address, page?))
+                            }).collect();
+                            if unknown {
+                                work.checked.remove(&window);
+                            }
                             if !known.is_empty() {
                                 let _ = reply.send(Reply::Tabs(window, known));
                                 wake();
                             }
                         }
-                        Order::CloseHidden { window, name, address } => work.hidden.push_back((window, name, address)),
+                        Order::CloseHidden { window, name, address } => {
+                            work.checked.remove(&window); // to see whether it is gone
+                            work.hidden.push_back((window, name, address));
+                        }
                         Order::Video(id, video) => {
                             work.videos.found.insert(id, Some((video.map(Arc::new), Instant::now())));
                             looks.extend(work.waiting.drain(..).map(|q| (q, 0)));
@@ -800,6 +900,16 @@ impl Scout {
                             work.sites.found.insert(host, Some((site, Instant::now())));
                             looks.extend(work.waiting.drain(..).map(|q| (q, 0)));
                         }
+                    }
+                }
+                for (window, address, tried) in closes {
+                    let done = work.tools.clone().map_or(Closing::NotYet, |t| close_shown_tab(&t, window, &address, || work.page(window)));
+                    crate::journal::trace(|| format!("  closing in window {window:x}: {done:?}, try {tried}"));
+                    if done == Closing::NotYet && tried < TRIES {
+                        work.again.push((Order::Close { window, address }, tried + 1));
+                    } else if done == Closing::NotYet {
+                        let _ = reply.send(Reply::NotClosed(window));
+                        wake();
                     }
                 }
                 for (question, tried) in looks {
