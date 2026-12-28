@@ -659,7 +659,7 @@ struct Work {
     /// The page and the row of tabs found last in each window, and which tabs were there when all of them were checked.
     pages: HashMap<isize, IUIAutomationElement>,
     strips: HashMap<isize, IUIAutomationElement>,
-    checked: HashMap<isize, (Vec<String>, Instant)>,
+    checked: HashMap<isize, Checked>,
     /// Windows in which no page was found: their title, how often, and when last.
     empty: HashMap<isize, (String, u32, Instant)>,
     /// How long the browser needed for the last search.
@@ -670,6 +670,27 @@ struct Work {
 const EMPTY_AGAIN: Duration = Duration::from_secs(3);
 /// So many tries are as quick as possible. After that a busy browser gets as much time to itself as it needed.
 const QUICK_TRIES: u32 = 3;
+
+/// A look at all tabs of a window: their names, and how many of them had a certain address.
+struct Checked {
+    names: Vec<String>,
+    found: usize,
+    /// The look before found the same. Just after the start Firefox only knows a few of the addresses.
+    settled: bool,
+    when: Instant,
+}
+
+impl Checked {
+    fn after(before: Option<&Checked>, names: Vec<String>, found: usize) -> Checked {
+        let settled = before.is_some_and(|b| b.names == names && b.found == found);
+        Checked { names, found, settled, when: Instant::now() }
+    }
+
+    /// With these names there is no need to look again.
+    fn is_enough(&self, names: &[String]) -> bool {
+        self.settled && self.names == names && self.when.elapsed() < CHECK_ANYWAY
+    }
+}
 
 /// Tabs whose names stay the same are still checked this often. A page can change without changing its name.
 const CHECK_ANYWAY: Duration = Duration::from_secs(60);
@@ -726,12 +747,12 @@ impl Work {
         match names().filter(|(_, names)| !names.is_empty()) {
             Some((strip, names)) => {
                 self.strips.insert(window, strip);
-                let same = self.checked.get(&window).is_some_and(|(before, when)| *before == names && when.elapsed() < CHECK_ANYWAY);
-                if same {
+                if self.checked.get(&window).is_some_and(|c| c.is_enough(&names)) {
                     return Vec::new();
                 }
                 let tabs = all_tabs(tools, window).unwrap_or_default();
-                self.checked.insert(window, (names, Instant::now()));
+                let checked = Checked::after(self.checked.get(&window), names, tabs.len());
+                self.checked.insert(window, checked);
                 tabs
             }
             // Another browser, or the strip has changed: the long way.
@@ -960,6 +981,17 @@ mod tests {
 
     fn answer(page: Page, certain: bool) -> Answer {
         Answer { window: 1, title: "Startseite / X".into(), page, address: String::new(), visible: true, certain }
+    }
+
+    #[test]
+    fn trusts_a_look_at_the_tabs_only_when_it_is_settled() {
+        let names = || vec!["Mail".to_string(), "Instagram".to_string()];
+        let first = Checked::after(None, names(), 0);
+        assert!(!first.is_enough(&names()), "Firefox was still waking up");
+        let second = Checked::after(Some(&first), names(), 2);
+        assert!(!second.is_enough(&names()), "more addresses than before");
+        let third = Checked::after(Some(&second), names(), 2);
+        assert!(third.is_enough(&names()) && !third.is_enough(&names()[..1]));
     }
 
     #[test]
