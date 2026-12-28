@@ -16,7 +16,7 @@ const PENALTY: i32 = 10;
 const CAUGHT: i32 = 60;
 /// A focus session is 25 minutes of real work.
 pub const SESSION: u32 = 25 * 60;
-const IDLE_SECS: u32 = 60;
+const IDLE_SECS: u32 = crate::memory::AWAY_SECS;
 
 /// Switch this on to bring back coins: earning them, and the shop in her menu. Nothing else has to change.
 /// The tests always use them, so that the switched-off code keeps working.
@@ -276,6 +276,11 @@ impl Companion {
     /// She had to close something. That costs trust, however quickly it was gone.
     pub fn caught(&mut self) {
         self.trust = (self.trust - CAUGHT).max(MIN_TRUST);
+    }
+
+    /// You were not there, so this work does not count. A session that is over stays over, or it would be praised twice.
+    pub fn take_back(&mut self, secs: u32) {
+        self.worked -= secs.min(self.worked % SESSION);
     }
 
     /// Call after `tick`. Pays a surprise bonus if this second completed a focus session.

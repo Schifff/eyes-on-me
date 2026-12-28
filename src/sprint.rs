@@ -52,6 +52,13 @@ impl Coach {
         true
     }
 
+    /// You were not there, so this work does not count.
+    pub fn take_back(&mut self, secs: u32) {
+        if let Some(s) = &mut self.sprint {
+            s.worked = s.worked.saturating_sub(secs);
+        }
+    }
+
     /// You told her that she was wrong, so that strike does not count.
     pub fn forgive(&mut self) {
         self.strikes.pop();

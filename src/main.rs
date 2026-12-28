@@ -36,7 +36,7 @@ use draw::{Align, Font, Label};
 use gpu::Gpu;
 use letter::{Letter, Step};
 use keeper::{Leaving, Reply};
-use memory::{Drift, Temptation, Temptations};
+use memory::{Drift, Presence, Temptation, Temptations};
 use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
 use night::{Event, Night};
 use rules::Rules;
@@ -389,6 +389,7 @@ struct App {
     feed: Feed,
     temptations: Temptations,
     drift: Drift,
+    presence: Presence,
     /// When you usually slip, and the hour she has warned you about last.
     weak_hours: Vec<u16>,
     weak_hours_of: u32,
@@ -567,6 +568,7 @@ fn run() {
             feed: Feed::default(),
             temptations: Temptations::default(),
             drift: Drift::default(),
+            presence: Presence::default(),
             weak_hours: Vec::new(),
             weak_hours_of: 0,
             warned: None,
@@ -1703,7 +1705,7 @@ impl App {
             idle = 0;
         }
         let working_hour = mood::is_working_hour(now.wHour);
-        let working = activity == Activity::Work && idle < 60;
+        let working = activity == Activity::Work && idle < memory::AWAY_SECS;
         if working && !front.is("explorer.exe") {
             self.last_work = front.window;
         }
@@ -1731,6 +1733,12 @@ impl App {
         let before = self.companion.worked;
         let mood = self.companion.tick(activity, now.wHour, idle);
         self.day.worked += self.companion.worked - before;
+        let away = self.presence.tick(idle, self.companion.worked != before);
+        if away > 0 {
+            self.companion.take_back(away);
+            self.coach.take_back(away);
+            self.day.worked = self.day.worked.saturating_sub(away);
+        }
         if self.day.worked % 60 == 59 {
             let _ = fs::write(day_path(), self.day.write());
         }
@@ -1758,7 +1766,7 @@ impl App {
             self.warned = Some(now.wHour);
             self.say(memory::WEAK_HOUR[now.wDay as usize % memory::WEAK_HOUR.len()]);
         }
-        if self.drift.tick(activity, working_hour && idle < 60) && finished {
+        if self.drift.tick(activity, working_hour && idle < memory::AWAY_SECS) && finished {
             journal::note("drifting");
             self.say(memory::DRIFTING[self.said_count % memory::DRIFTING.len()]);
             self.said_count += 1;

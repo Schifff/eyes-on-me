@@ -128,6 +128,28 @@ pub fn trend(history: &str, today: &Day) -> Trend {
     }
 }
 
+/// Neither the mouse nor a key for this long means that you are not there.
+pub const AWAY_SECS: u32 = 2 * 60;
+
+/// Work is counted right away, but it is only certain that you were there once you touch something again.
+#[derive(Default)]
+pub struct Presence {
+    /// Counted since you last touched something.
+    unsure: u32,
+}
+
+impl Presence {
+    /// Call once per second. Gives the seconds to take back, because you were away all along.
+    pub fn tick(&mut self, idle: u32, counted: bool) -> u32 {
+        if idle >= AWAY_SECS {
+            return std::mem::take(&mut self.unsure);
+        }
+        // The clocks do not tick together, so one second may still be the last touch.
+        self.unsure = if idle <= 1 { 0 } else { self.unsure + counted as u32 };
+        0
+    }
+}
+
 /// Seconds you were busy with things that are neither banned nor work.
 #[derive(Default)]
 pub struct Drift {
@@ -210,6 +232,19 @@ mod tests {
         assert_eq!([is(5.0), is(4.0), is(2.0)], [Trend::Better, Trend::Usual, Trend::Worse]);
         assert_eq!(trend(&day(1, 4.0).write(), &day(9, 9.0)), Trend::Usual, "one day is no habit");
         assert_eq!(trend("broken\n\n1 2 3", &day(9, 9.0)), Trend::Usual);
+    }
+
+    #[test]
+    fn time_away_does_not_count() {
+        let mut p = Presence::default();
+        // Every second counts at first, as in the program. Returns what is left in the end.
+        let mut run = |idle: &mut dyn Iterator<Item = u32>| idle.fold(0i32, |sum, idle| {
+            let counted = idle < AWAY_SECS;
+            sum + counted as i32 - p.tick(idle, counted) as i32
+        });
+        assert_eq!(run(&mut (0..600).map(|_| 0)), 600);
+        assert!(run(&mut (0..600)) <= 2, "you left, so nothing of it counts");
+        assert_eq!(run(&mut (0..300).map(|s| s % 100)), 300, "reading, with a touch now and then");
     }
 
     #[test]
