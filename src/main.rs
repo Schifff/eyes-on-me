@@ -106,8 +106,10 @@ const LONGEST_VIDEO: u32 = 45 * 60;
 const GUARD_MS: u64 = 200;
 /// And how often in the other windows that you can see. Mostly Windows tells her earlier.
 const GUARD_ALL_MS: u64 = 1_000;
-/// How often she goes through the tabs that you do not see.
-const SWEEP_MS: u64 = 3_000;
+/// How often she goes through the tabs that you do not see. With large pages that takes a quarter of a second, so it
+/// waits while a new page appears.
+const SWEEP_MS: u64 = 8_000;
+const NEW_PAGE_MS: u64 = 1_500;
 /// She waits this long for news about a hidden tab before she tries again.
 const SWEEP_AGAIN_MS: u64 = 15_000;
 /// One window is not told to close a tab more often than this.
@@ -1799,7 +1801,8 @@ impl App {
                 self.guard(window, false);
             }
         }
-        if self.now >= self.next_sweep && mood::is_working_hour(local_time().wHour) {
+        let page_appears = self.asked.values().any(|a| self.now - a.first < NEW_PAGE_MS);
+        if self.now >= self.next_sweep && !page_appears && mood::is_working_hour(local_time().wHour) {
             self.next_sweep = self.now + SWEEP_MS;
             for window in browser_windows().into_iter().filter(|&w| describe(w).is_browser()) {
                 self.scout.sweep(window as isize);

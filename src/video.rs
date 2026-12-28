@@ -3,7 +3,7 @@
 
 use crate::{brain::{Guess, Lessons}, mood};
 use serde_json::Value;
-use std::{collections::HashMap, ptr::{null, null_mut}, sync::{mpsc::{channel, Receiver, RecvTimeoutError, Sender}, Arc, LazyLock}, time::{Duration, Instant}};
+use std::{collections::{HashMap, VecDeque}, ptr::{null, null_mut}, sync::{mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError}, Arc, LazyLock}, time::{Duration, Instant}};
 use windows::Win32::{
     Foundation::HWND,
     System::{Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED}, Variant::VARIANT},
@@ -644,6 +644,8 @@ struct Work {
     waiting: Vec<Question>,
     /// What did not work because the browser was just changing something, and how often it was tried.
     again: Vec<(Order, u32)>,
+    /// Hidden tabs to close: window, name and address. What you see comes first, so this is done one by one in between.
+    hidden: VecDeque<(isize, String, String)>,
 }
 
 /// How long to wait before trying again, and how often.
@@ -749,10 +751,10 @@ impl Scout {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()
             };
-            let mut work = Work { tools, orders: own, videos: Known { found: HashMap::new() }, sites: Known { found: HashMap::new() }, waiting: Vec::new(), again: Vec::new() };
+            let mut work = Work { tools, orders: own, videos: Known { found: HashMap::new() }, sites: Known { found: HashMap::new() }, waiting: Vec::new(), again: Vec::new(), hidden: VecDeque::new() };
             loop {
                 let mut todo_now: Vec<(Order, u32)> = std::mem::take(&mut work.again);
-                let first = if todo_now.is_empty() { todo.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { todo.recv_timeout(AGAIN_AFTER) };
+                let first = if !work.hidden.is_empty() { todo.try_recv().map_err(|e| if e == TryRecvError::Empty { RecvTimeoutError::Timeout } else { RecvTimeoutError::Disconnected }) } else if todo_now.is_empty() { todo.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { todo.recv_timeout(AGAIN_AFTER) };
                 match first {
                     Ok(order) => todo_now.push((order, 0)),
                     Err(RecvTimeoutError::Timeout) => {}
@@ -779,7 +781,9 @@ impl Scout {
                             }
                         }
                         Order::Sweep(window) => {
+                            let began = Instant::now();
                             let tabs = work.tools.as_ref().and_then(|t| all_tabs(t, window)).unwrap_or_default();
+                            crate::journal::trace(|| format!("  swept window {window:x}: {} tabs in {} ms", tabs.len(), began.elapsed().as_millis()));
                             // A video that is still unknown is looked up now and judged in the next round.
                             let known: Vec<_> = tabs.into_iter().filter_map(|(_, name, address)| Some((name, work.hidden_page(&address)?)).map(|(n, p)| (n, address, p))).collect();
                             if !known.is_empty() {
@@ -787,14 +791,7 @@ impl Scout {
                                 wake();
                             }
                         }
-                        Order::CloseHidden { window, name, address } => {
-                            let done = work.tools.as_ref().map_or(Closing::NotYet, |t| close_hidden_tab(t, window, &name, &address));
-                            crate::journal::trace(|| format!("  hidden tab in window {window:x}: {done:?}"));
-                            if done != Closing::Gone {
-                                let _ = reply.send(Reply::Hidden(window, name, done == Closing::Done));
-                                wake();
-                            }
-                        }
+                        Order::CloseHidden { window, name, address } => work.hidden.push_back((window, name, address)),
                         Order::Video(id, video) => {
                             work.videos.found.insert(id, Some((video.map(Arc::new), Instant::now())));
                             looks.extend(work.waiting.drain(..).map(|q| (q, 0)));
@@ -810,6 +807,14 @@ impl Scout {
                         if reply.send(Reply::Page(answer)).is_err() {
                             return;
                         }
+                        wake();
+                    }
+                }
+                if let Some((window, name, address)) = work.hidden.pop_front() {
+                    let done = work.tools.as_ref().map_or(Closing::NotYet, |t| close_hidden_tab(t, window, &name, &address));
+                    crate::journal::trace(|| format!("  hidden tab in window {window:x}: {done:?}"));
+                    if done != Closing::Gone {
+                        let _ = reply.send(Reply::Hidden(window, name, done == Closing::Done));
                         wake();
                     }
                 }
