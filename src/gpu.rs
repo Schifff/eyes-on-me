@@ -45,7 +45,7 @@ Point shadow_vertex(Input v) {
 }
 void shadow_pixel(Point p) { clip(lit_map.Sample(smooth_sampler, p.uv).a - 0.5); }
 
-// Where a picture has no holes the card may skip everything that is hidden, before it is painted.
+// Where a picture has no holes, or they are in the depth already, the card may skip everything that is hidden, before it is painted.
 #ifdef SOLID
 struct Shown { float4 color : SV_Target; };
 #define EARLY [earlydepthstencil]
@@ -62,6 +62,7 @@ float4 solid(float4 t, float4 tint, out uint samples) {
     t *= float4(tint.rgb * tint.a, tint.a);
     samples = 0xffffffff;
 #ifdef SOLID
+    if (cutoff > 0) t = float4(t.rgb / max(t.a, 0.001), 1);
     return t;
 #endif
     if (cutoff > 0) {
@@ -166,7 +167,13 @@ EARLY Shown body_pixel(Point p, bool front : SV_IsFrontFace) {
     o.color = float4(min(seen, bright.a), bright.a);
     return o;
 }
-EARLY Shown outline_pixel(Point p) {
+// Only the holes, for the depth that is drawn before everything else
+uint holes_pixel(Point p) : SV_Coverage {
+    uint samples;
+    solid(lit_map.Sample(smooth_sampler, p.uv), color, samples);
+    return samples;
+}
+Shown outline_pixel(Point p) {
     Shown o;
     uint unused_samples;
     float4 t = solid(lit_map.Sample(smooth_sampler, p.uv), color, SAMPLES_OF(o));
@@ -247,11 +254,15 @@ pub struct Gpu {
     layout: ID3D11InputLayout,
     sampler: ID3D11SamplerState,
     shadow: (ID3D11VertexShader, [ID3D11PixelShader; 2]),
+    /// Finds out what is in front, so that nothing hidden is painted.
+    depth_only: (ID3D11VertexShader, [ID3D11PixelShader; 2]),
     shadow_sampler: ID3D11SamplerState,
     /// What the light sees: to write and to read.
     shadow_map: (ID3D11DepthStencilView, ID3D11ShaderResourceView),
     blend: ID3D11BlendState,
     solid_depth: ID3D11DepthStencilState,
+    /// Only what is in front, once the depth is known.
+    front_depth: ID3D11DepthStencilState,
     blended_depth: ID3D11DepthStencilState,
     /// Hide the back, hide nothing, hide the front.
     sides: [ID3D11RasterizerState; 3],
@@ -344,6 +355,7 @@ impl Gpu {
             let (outline, _) = shaders(s!("outline_vertex"), s!("outline_pixel"))?;
 
             let (shadow, _) = shaders(s!("shadow_vertex"), s!("shadow_pixel"))?;
+            let (depth_only, _) = shaders(s!("body_vertex"), s!("holes_pixel"))?;
             let shadow_map = {
                 let desc = D3D11_TEXTURE2D_DESC { Width: SHADOW_SIZE, Height: SHADOW_SIZE, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_R16_TYPELESS, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BindFlags: (D3D11_BIND_DEPTH_STENCIL.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, ..Default::default() };
                 let (mut map, mut write, mut read) = (None, None, None);
@@ -392,9 +404,9 @@ impl Gpu {
             let mut blend = None;
             device.CreateBlendState(&blend_desc, Some(&mut blend))?;
 
-            let depth = |write| {
+            let depth = |write, compare| {
                 let mut out = None;
-                device.CreateDepthStencilState(&D3D11_DEPTH_STENCIL_DESC { DepthEnable: true.into(), DepthWriteMask: write, DepthFunc: D3D11_COMPARISON_LESS_EQUAL, ..Default::default() }, Some(&mut out))?;
+                device.CreateDepthStencilState(&D3D11_DEPTH_STENCIL_DESC { DepthEnable: true.into(), DepthWriteMask: write, DepthFunc: compare, ..Default::default() }, Some(&mut out))?;
                 made(out)
             };
             let side = |hidden| {
@@ -435,11 +447,13 @@ impl Gpu {
                 layout: made(layout)?,
                 sampler: made(sampler)?,
                 shadow,
+                depth_only,
                 shadow_sampler: made(shadow_sampler)?,
                 shadow_map,
                 blend: made(blend)?,
-                solid_depth: depth(D3D11_DEPTH_WRITE_MASK_ALL)?,
-                blended_depth: depth(D3D11_DEPTH_WRITE_MASK_ZERO)?,
+                solid_depth: depth(D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_LESS_EQUAL)?,
+                front_depth: depth(D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_EQUAL)?,
+                blended_depth: depth(D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_LESS_EQUAL)?,
                 sides: [side(D3D11_CULL_BACK)?, side(D3D11_CULL_NONE)?, side(D3D11_CULL_FRONT)?],
                 frame: buffer(&device, &[FrameData { camera: Mat4::IDENTITY, light: Vec4::ZERO, cheek: Vec4::ZERO, sun: Mat4::IDENTITY }], D3D11_BIND_CONSTANT_BUFFER)?,
                 paints: model.materials.iter().map(paint).collect::<Result<_>>()?,
@@ -563,6 +577,29 @@ impl Gpu {
             c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: canvas.width as f32, Height: full_height, MinDepth: 0.0, MaxDepth: 1.0 }]));
             c.PSSetShaderResources(4, Some(&[Some(self.shadow_map.1.clone())]));
             self.stamp(2);
+            c.OMSetDepthStencilState(&self.solid_depth, 0);
+            // The same vertex shader as below, or the depth would not be exactly the same.
+            c.VSSetShader(&self.body.0, None);
+            for &(m, p) in &self.order {
+                let (shape, part) = (&self.shapes[m], &model.meshes[m].parts[p]);
+                let paint = &self.paints[part.material];
+                if paint.blended {
+                    continue;
+                }
+                c.IASetVertexBuffers(0, 1, Some(&Some(shape.points.clone())), Some(&(size_of::<Vertex>() as u32)), Some(&0));
+                c.IASetIndexBuffer(&shape.indices, DXGI_FORMAT_R32_UINT, 0);
+                let constants = [Some(self.frame.clone()), Some(paint.look.clone()), Some(shape.bones.clone())];
+                c.VSSetConstantBuffers(0, Some(&constants));
+                if paint.solid {
+                    c.PSSetShader(None, None);
+                } else {
+                    c.PSSetConstantBuffers(0, Some(&constants));
+                    c.PSSetShaderResources(0, Some(&paint.textures));
+                    c.PSSetShader(&self.depth_only.1[0], None);
+                }
+                c.RSSetState(&self.sides[paint.two_sided as usize]);
+                c.DrawIndexed(part.count, part.start, 0);
+            }
             for &(m, p) in &self.order {
                 let (shape, part) = (&self.shapes[m], &model.meshes[m].parts[p]);
                 let paint = &self.paints[part.material];
@@ -572,16 +609,17 @@ impl Gpu {
                 c.VSSetConstantBuffers(0, Some(&constants));
                 c.PSSetConstantBuffers(0, Some(&constants));
                 c.PSSetShaderResources(0, Some(&paint.textures));
-                c.OMSetDepthStencilState(if paint.blended { &self.blended_depth } else { &self.solid_depth }, 0);
-                let pass = |shaders: &(ID3D11VertexShader, [ID3D11PixelShader; 2]), side: usize| {
+                c.OMSetDepthStencilState(if paint.blended { &self.blended_depth } else { &self.front_depth }, 0);
+                let pass = |shaders: &(ID3D11VertexShader, [ID3D11PixelShader; 2]), side: usize, early: bool| {
                     c.VSSetShader(&shaders.0, None);
-                    c.PSSetShader(&shaders.1[paint.solid as usize], None);
+                    c.PSSetShader(&shaders.1[early as usize], None);
                     c.RSSetState(&self.sides[side]);
                     c.DrawIndexed(part.count, part.start, 0);
                 };
-                pass(&self.body, paint.two_sided as usize);
+                pass(&self.body, paint.two_sided as usize, true);
                 if paint.outlined {
-                    pass(&self.outline, 2);
+                    c.OMSetDepthStencilState(&self.solid_depth, 0);
+                    pass(&self.outline, 2, paint.solid);
                 }
             }
             self.stamp(3);
