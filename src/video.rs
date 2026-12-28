@@ -250,6 +250,66 @@ pub struct Answer {
     pub page: Page,
 }
 
+impl Page {
+    /// Whether both are the same place, whatever else is known about it.
+    fn is_same_place(&self, other: &Page) -> bool {
+        match (self, other) {
+            (Page::Local, Page::Local) | (Page::Unknown, Page::Unknown) => true,
+            (Page::Video(a), Page::Video(b)) => Arc::ptr_eq(a, b) || a.title == b.title && a.channel == b.channel,
+            (Page::Site(a, _), Page::Site(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// What the page in front was found to be. Firefox shows the title of a new tab a moment before its address, so
+/// the first answer may still be about the tab before. It is only certain once it was the same twice.
+pub struct Seen {
+    pub window: isize,
+    pub title: String,
+    pub page: Page,
+    /// When this title was heard of first, when this place was, and when it was confirmed last.
+    first: u64,
+    since: u64,
+    when: u64,
+}
+
+/// Two equal answers this far apart are enough.
+const CONFIRMED_MS: u64 = 200;
+/// How long an answer is good for, and how long while the page is new.
+const FRESH_MS: u64 = 2_000;
+const NEW_FRESH_MS: u64 = 250;
+const NEW_MS: u64 = 1_500;
+/// Closing needs an address that was read this recently.
+const JUST_NOW_MS: u64 = 700;
+
+impl Seen {
+    pub fn hear(before: Option<Seen>, answer: Answer, now: u64) -> Seen {
+        let same = before.filter(|b| b.window == answer.window && b.title == answer.title);
+        let first = same.as_ref().map_or(now, |b| b.first);
+        let since = same.filter(|b| b.page.is_same_place(&answer.page)).map_or(now, |b| b.since);
+        Seen { window: answer.window, title: answer.title, page: answer.page, first, since, when: now }
+    }
+
+    pub fn is_about(&self, window: isize, title: &str) -> bool {
+        self.window == window && self.title == title
+    }
+
+    /// Does not have to be read again yet.
+    pub fn is_fresh(&self, now: u64) -> bool {
+        now - self.when < if self.is_new(now) { NEW_FRESH_MS } else { FRESH_MS }
+    }
+
+    pub fn is_new(&self, now: u64) -> bool {
+        now - self.first < NEW_MS
+    }
+
+    /// Good enough to close something.
+    pub fn is_certain(&self, now: u64) -> bool {
+        now - self.when < JUST_NOW_MS && self.when - self.since >= CONFIRMED_MS
+    }
+}
+
 /// Whether a video may stay. `title` is used if nothing else is known.
 pub fn may_stay(page: &Page, title: &str, lessons: &Lessons) -> bool {
     match page {
@@ -378,6 +438,35 @@ impl Scout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads every 250 ms. The first answers may be about the tab before.
+    fn hear_all(pages: &[Page]) -> Vec<(Seen, u64)> {
+        let (mut out, mut now): (Vec<(Seen, u64)>, _) = (Vec::new(), 10_000);
+        for page in pages {
+            let copy = out.last().map(|(s, _)| Seen { window: s.window, title: s.title.clone(), page: s.page.clone(), ..*s });
+            out.push((Seen::hear(copy, Answer { window: 1, title: "(4) Startseite / X".into(), page: page.clone() }, now), now));
+            now += 250;
+        }
+        out
+    }
+
+    #[test]
+    fn the_address_of_the_tab_before_is_not_believed() {
+        let site = |name: &str| Page::Site(name.into(), None);
+        // From localhost to X: the first answer is still localhost.
+        let heard = hear_all(&[Page::Local, site("x.com"), site("x.com")]);
+        assert_eq!(heard.iter().map(|(s, now)| s.is_certain(*now)).collect::<Vec<_>>(), [false, false, true]);
+        assert!(heard.iter().all(|(s, now)| !s.is_fresh(now + 260)), "a new page is read again at once");
+        // From X to something harmless: X must never become certain.
+        assert!(!hear_all(&[site("x.com"), Page::Local, Page::Local]).iter().any(|(s, now)| s.is_certain(*now) && matches!(s.page, Page::Site(..))));
+        // Later it is read less often, and an old answer is not enough to close anything.
+        let (last, now) = hear_all(&vec![site("x.com"); 12]).pop().unwrap();
+        assert!(last.is_fresh(now + 1_900) && !last.is_fresh(now + 2_100) && !last.is_certain(now + 800));
+        // Another title or window starts from the beginning.
+        let (last, now) = hear_all(&vec![site("x.com"); 5]).pop().unwrap();
+        let other = Seen::hear(Some(last), Answer { window: 1, title: "Mail".into(), page: site("x.com") }, now + 10);
+        assert!(!other.is_certain(now + 10) && other.is_about(1, "Mail") && !other.is_about(2, "Mail"));
+    }
 
     #[test]
     fn finds_the_video_in_an_address() {

@@ -39,7 +39,7 @@ use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
 use night::{Event, Night};
 use rules::Rules;
 use sprint::{Coach, Feed, News, Offences};
-use video::{Page, Question, Scout};
+use video::{Seen, Page, Question, Scout};
 use voice::Speech;
 use std::sync::{atomic::{AtomicBool, Ordering::Relaxed}, mpsc, Arc};
 use std::time::Instant;
@@ -92,13 +92,10 @@ const NAG_MS: u64 = 12_000;
 const HIDE_MS: u64 = 60 * 60 * 1000;
 const CALL_CHECK_MS: u64 = 2_000;
 
-/// The address of the page in front is read again after this long, even if the title stays the same.
-const FRESH_MS: u64 = 2_000;
-/// Nothing is closed on the strength of an older look at the address than this.
-const JUST_NOW_MS: u64 = 700;
 /// An answer can get lost when you change pages at that moment. Asking a site takes longer.
 const ASK_AGAIN_MS: u64 = 1_000;
-const ASK_SITE_AGAIN_MS: u64 = 8_000;
+/// The address of a page that has just appeared is read this often.
+const ASK_NEW_MS: u64 = 250;
 /// If the browser does not tell the address at all, the title has to do.
 const NO_ANSWER_MS: u64 = 4_000;
 /// A title this likely to be about studying needs no second look.
@@ -151,13 +148,6 @@ impl Front {
     fn is(&self, exe: &str) -> bool {
         self.exe().eq_ignore_ascii_case(exe)
     }
-}
-
-struct Seen {
-    window: isize,
-    title: String,
-    page: Page,
-    when: u64,
 }
 
 /// The page she is finding out about.
@@ -1037,7 +1027,7 @@ impl App {
             self.watch_the_clock();
         }
         while let Ok(answer) = self.scout.answers.try_recv() {
-            self.seen = Some(Seen { window: answer.window, title: answer.title, page: answer.page, when: self.now });
+            self.seen = Some(Seen::hear(self.seen.take(), answer, self.now));
         }
         if LOCKED.load(Relaxed) {
             self.wait_until_unlocked();
@@ -1633,12 +1623,14 @@ impl App {
     /// Whether the address was read just now. If not, that happens first.
     fn is_certain(&mut self, front: &Front) -> bool {
         let (window, title) = (front.window as isize, mood::page_title(&front.title));
-        if self.seen.as_ref().is_some_and(|s| s.window == window && s.title == title && self.now - s.when < JUST_NOW_MS) {
+        let seen = self.seen.as_ref().filter(|s| s.is_about(window, &title));
+        if seen.is_some_and(|s| s.is_certain(self.now)) {
             return true;
         }
-        self.ask(window, &title, false, JUST_NOW_MS / 2);
+        let nothing_yet = seen.is_none();
+        self.ask(window, &title, false, ASK_NEW_MS);
         // Without any answer the title has already been accepted above.
-        self.asked.as_ref().is_some_and(|a| self.now - a.first > NO_ANSWER_MS)
+        nothing_yet && self.asked.as_ref().is_some_and(|a| self.now - a.first > NO_ANSWER_MS)
     }
 
     /// Finds out about the page in front, at most every `again` milliseconds.
@@ -1655,11 +1647,14 @@ impl App {
     /// What is known about the page in front, if anything.
     fn look(&mut self, front: &Front, title: &str, site: bool) -> Option<Page> {
         let window = front.window as isize;
-        let seen = self.seen.as_ref().filter(|s| s.window == window && s.title == title);
-        let fresh = seen.is_some_and(|s| self.now - s.when < FRESH_MS && !(site && matches!(s.page, Page::Site(_, None))));
+        let seen = self.seen.as_ref().filter(|s| s.is_about(window, title));
+        let fresh = seen.is_some_and(|s| s.is_fresh(self.now) && !(site && matches!(s.page, Page::Site(_, None))));
+        // Reading the address costs nothing, and what a site says about itself is remembered. So always ask soon:
+        // the first address may still be the one of the tab before.
+        let again = if seen.is_none_or(|s| s.is_new(self.now)) { ASK_NEW_MS } else { ASK_AGAIN_MS };
         let page = seen.map(|s| s.page.clone());
         if !fresh {
-            self.ask(window, title, site, if site { ASK_SITE_AGAIN_MS } else { ASK_AGAIN_MS });
+            self.ask(window, title, site, again);
         }
         page
     }
