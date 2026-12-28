@@ -416,7 +416,7 @@ fn outposts(mesh: &Mesh) -> Vec<Vertex> {
 }
 
 /// In metres
-const CUBE: f32 = 0.012;
+const CUBE: f32 = 0.02;
 
 /// A part of the picture: left, top, width and height.
 type Area = (u32, u32, u32, u32);
