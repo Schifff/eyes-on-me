@@ -579,12 +579,27 @@ fn load(report: &mut Report, root: &Path) {
     let measure = |report: &mut Report, her: &Her, when: &str, secs: u32| {
         let (before, began) = (pc::usage(her.pid()).1, Instant::now());
         let threads = pc::threads(her.pid());
-        let g = pc::graphics(her.pid(), secs);
-        let (memory, cycles) = pc::usage(her.pid());
+        // The most counts, not what it happens to be at the end.
+        let watching = std::sync::atomic::AtomicBool::new(true);
+        let (g, seen) = std::thread::scope(|s| {
+            let seen = s.spawn(|| {
+                let mut seen = Vec::new();
+                while watching.load(std::sync::atomic::Ordering::Relaxed) {
+                    seen.push(pc::usage(her.pid()).0);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                seen
+            });
+            let g = pc::graphics(her.pid(), secs);
+            watching.store(false, std::sync::atomic::Ordering::Relaxed);
+            (g, seen.join().unwrap_or_default())
+        });
+        let memory = seen.iter().copied().fold(0.0, f64::max);
+        let cycles = pc::usage(her.pid()).1;
         let after = pc::threads(her.pid());
         let time = began.elapsed().as_secs_f64();
         let cycles = (cycles - before) / began.elapsed().as_secs_f64();
-        report.check("load", format!("memory {when}"), memory > 0.0 && memory <= MOST_MEMORY, format!("{memory:.0} MB of at most {MOST_MEMORY}"));
+        report.check("load", format!("memory {when}"), memory > 0.0 && memory <= MOST_MEMORY, format!("{memory:.0} MB of at most {MOST_MEMORY}, {:.0} at the end", seen.last().unwrap_or(&0.0)));
         report.check("load", format!("graphics memory {when}"), g.memory > 0.0 && g.memory <= MOST_GRAPHICS_MEMORY, format!("{:.0} MB of at most {MOST_GRAPHICS_MEMORY}", g.memory));
         report.check("load", format!("graphics chip {when}"), g.hers <= MOST_GRAPHICS, format!("{:.1} % on average, {:.1} % at most", g.hers, g.most));
         let others: Vec<String> = g.all.iter().take(4).map(|(name, used)| format!("{name} {used:.1} %")).collect();

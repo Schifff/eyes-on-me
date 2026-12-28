@@ -1501,6 +1501,10 @@ impl App {
             gesture: self.gesture.map(|(g, since)| (g, (self.now - since) as f32 / 1000.0 / g.seconds())),
             time: self.seconds,
         };
+        if self.painted_on.is_none() {
+            // Before anybody sees her, her arms come down, and her hair comes to rest.
+            (0..30).for_each(|_| self.body.update(&act, 0.033));
+        }
         journal::cost(" body", || self.body.update(&act, dt));
 
         if (self.map.width(), self.map.height()) != size {

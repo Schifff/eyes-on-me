@@ -197,6 +197,9 @@ fn room_for(needed: u32) -> u32 {
     (needed + 8).next_multiple_of(32)
 }
 
+/// So much more than needed when it has to grow
+const MORE_ROOM: u32 = 96;
+
 /// So many pictures after a change the driver is asked to give memory back.
 const TIDY_AFTER: u32 = 20;
 /// The size of the bone list in the shader.
@@ -372,7 +375,7 @@ pub struct Gpu {
     paints: Vec<Paint>,
     shapes: Vec<Shape>,
     /// These points tell how much room she needs, together with the number of bones of each mesh.
-    outposts: Vec<Vec<Vertex>>,
+    outposts: Vec<Vec<Outpost>>,
     joints: Vec<usize>,
     /// Where they are in this moment, and where they were in the last picture.
     posts: Vec<glam::Vec2>,
@@ -538,9 +541,24 @@ fn filled_part(map: &Pixmap) -> Option<(Pixmap, Vec4)> {
 
 /// A few points of a mesh that stand for all of them: from every small cube one. The others are not further away than
 /// `CUBE` in any direction.
-fn outposts(mesh: &Mesh) -> Vec<Vertex> {
+fn outposts(mesh: &Mesh) -> Vec<Outpost> {
     let mut seen = std::collections::HashSet::new();
-    mesh.vertices.iter().filter(|v| seen.insert((v.position / CUBE).floor().as_ivec3())).copied().collect()
+    let points = mesh.vertices.iter().filter(|v| seen.insert((v.position / CUBE).floor().as_ivec3()));
+    points.map(|v| {
+        // Most points hang on one or two bones, so the others need no work. Each place is multiplied beforehand.
+        let mut by: Vec<(f32, u16)> = v.weights.into_iter().zip(v.joints).filter(|b| b.0 > 0.0).collect();
+        by.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut post = Outpost { by: [(0, Vec4::ZERO); 4], bones: by.len() };
+        post.by.iter_mut().zip(&by).for_each(|(to, (weight, bone))| *to = (*bone, v.position.extend(1.0) * *weight));
+        post
+    }).collect()
+}
+
+/// A point on her, as the bones that hold it, each with its share of the place.
+#[derive(Clone, Copy)]
+struct Outpost {
+    by: [(u16, Vec4); 4],
+    bones: usize,
 }
 
 /// In metres
@@ -578,8 +596,7 @@ impl Gpu {
         for ((points, bones), mesh) in self.outposts.iter().zip(bones).zip(&self.joints) {
             let to_screen: Vec<Mat4> = bones[..*mesh].iter().map(|b| camera * *b).collect();
             for v in points {
-                let position = v.position.extend(1.0);
-                let at: Vec4 = v.joints.iter().zip(v.weights).map(|(&j, w)| to_screen[j as usize] * position * w).sum();
+                let at: Vec4 = v.by[..v.bones].iter().map(|(bone, part)| to_screen[*bone as usize] * *part).sum();
                 if at.w < 0.01 {
                     return (0, 0, w, h); // behind the camera, so better all of it
                 }
@@ -774,6 +791,27 @@ impl Gpu {
         }
     }
 
+    /// The old canvas is only free once the card has finished with it. Otherwise there would be two for a moment.
+    fn let_go(&self) {
+        unsafe {
+            self.context.ClearState();
+            let mut done = None;
+            if self.device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut done)).is_err() {
+                return;
+            }
+            let Some(done) = done else { return };
+            self.context.End(&done);
+            self.context.Flush();
+            let began = std::time::Instant::now();
+            // S_FALSE means "not yet", and looks like success. Then nothing has been written.
+            let mut ready = 0i32;
+            while ready == 0 && began.elapsed().as_millis() < 20 {
+                let _ = self.context.GetData(&done, Some(&mut ready as *mut _ as *mut c_void), 4, 0);
+                std::thread::yield_now();
+            }
+        }
+    }
+
     /// The driver keeps what it needed for loading, and canvases that are gone. This asks it to give that back.
     fn tidy(&self) {
         unsafe {
@@ -799,9 +837,12 @@ impl Gpu {
                 return Ok(());
             }
         }
-        // Growing, it keeps the size it has in the other direction.
+        // Growing, it keeps the size it has in the other direction. An arm that goes up will go further up, so there is
+        // more room than needed now, or it would be replaced several times in a row.
         let before = self.canvas.take().filter(|c| c.of == of && (c.width < needed.0 || c.height < needed.1)).map_or((0, 0), |c| (c.width, c.height));
-        let (width, height) = (room_for(needed.0).max(before.0), room_for(needed.1).max(before.1));
+        let grown = |needed: u32, before: u32, all: u32| if before > 0 && needed > before { room_for((needed + MORE_ROOM).min(all)) } else { room_for(needed).max(before) };
+        let (width, height) = (grown(needed.0, before.0, of.0), grown(needed.1, before.1, of.1));
+        self.let_go();
         self.drawn = 0;
         let texture = |format, samples, bind: i32, usage, cpu: i32| {
             let desc = D3D11_TEXTURE2D_DESC { Width: width, Height: height, MipLevels: 1, ArraySize: 1, Format: format, SampleDesc: samples, Usage: usage, BindFlags: bind as u32, CPUAccessFlags: cpu as u32, MiscFlags: 0 };
@@ -1237,8 +1278,7 @@ mod tests {
                 for (posts, bones) in posts.iter().zip(&body.bones) {
                     starts.push(at.len());
                     at.extend(posts.iter().map(|v| {
-                        let p: Vec3 = v.joints.iter().zip(v.weights).map(|(&j, w)| bones[j as usize].transform_point3(v.position) * w).sum();
-                        let c = camera * p.extend(1.0);
+                        let c = camera * v.by[..v.bones].iter().map(|(bone, part)| bones[*bone as usize] * *part).sum::<Vec4>();
                         glam::Vec2::new(c.x / c.w * 372.5, c.y / c.w * 764.0)
                     }));
                 }
