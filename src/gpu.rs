@@ -213,7 +213,11 @@ struct Canvas {
     target: ID3D11RenderTargetView,
     depth: ID3D11DepthStencilView,
     plain: ID3D11Texture2D,
-    readable: ID3D11Texture2D,
+    /// One is filled by the card while the other one is read.
+    readable: [ID3D11Texture2D; 2],
+    /// Which one is filled next, and the size of the picture in the other one.
+    turn: usize,
+    waiting: Option<(u32, u32)>,
 }
 
 pub struct Gpu {
@@ -238,6 +242,8 @@ pub struct Gpu {
     /// Mesh and part, in drawing order.
     order: Vec<(usize, usize)>,
     canvas: Option<Canvas>,
+    /// Do not wait for the card: `draw` gives the picture from the time before.
+    pub ahead: bool,
 }
 
 /// Takes the object that a Direct3D call has just created.
@@ -408,6 +414,7 @@ impl Gpu {
                 shapes: model.meshes.iter().map(shape).collect::<Result<_>>()?,
                 order,
                 canvas: None,
+                ahead: false,
                 device,
                 context,
             })
@@ -439,7 +446,9 @@ impl Gpu {
             target: made(target)?,
             depth: made(depth_view)?,
             plain: texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_DEFAULT, 0)?,
-            readable: texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0)?,
+            readable: [texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0)?, texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0)?],
+            turn: 0,
+            waiting: None,
             smooth,
         });
         Ok(())
@@ -451,10 +460,11 @@ impl Gpu {
     }
 
     /// Draws her into `map`. `full_height` is the height of the whole view: a shorter map shows its top.
-    pub fn draw(&mut self, model: &Model, camera: Mat4, light: Vec3, cheek: Vec4, bones: &[[Mat4; MAX_BONES]], map: &mut Pixmap, full_height: f32) -> Result<()> {
+    /// True if the picture is the one from the time before.
+    pub fn draw(&mut self, model: &Model, camera: Mat4, light: Vec3, cheek: Vec4, bones: &[[Mat4; MAX_BONES]], map: &mut Pixmap, full_height: f32) -> Result<bool> {
         // Always her full height: a new canvas for every step of standing up would be slow.
         self.canvas(map.width(), (full_height as u32).max(map.height()))?;
-        let Some(canvas) = &self.canvas else { return Ok(()) };
+        let Some(canvas) = &mut self.canvas else { return Ok(false) };
         let c = &self.context;
         unsafe {
             let light = light.normalize();
@@ -518,16 +528,24 @@ impl Gpu {
             }
             c.ResolveSubresource(&canvas.plain, 0, &canvas.smooth, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
             let seen = D3D11_BOX { left: 0, top: 0, front: 0, right: map.width(), bottom: map.height(), back: 1 };
-            c.CopySubresourceRegion(&canvas.readable, 0, 0, 0, 0, &canvas.plain, 0, Some(&seen));
+            c.CopySubresourceRegion(&canvas.readable[canvas.turn], 0, 0, 0, 0, &canvas.plain, 0, Some(&seen));
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            c.Map(&canvas.readable, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let size = (map.width(), map.height());
+            let late = self.ahead && canvas.waiting == Some(size);
+            let from = &canvas.readable[if late { 1 - canvas.turn } else { canvas.turn }];
+            canvas.turn = 1 - canvas.turn;
+            canvas.waiting = Some(size);
+            if late {
+                c.Flush(); // the card begins now, not when somebody asks for the picture
+            }
+            c.Map(from, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let row = canvas.width as usize * 4;
             for (y, to) in map.data_mut().chunks_exact_mut(row).enumerate() {
-                let from = (mapped.pData as *const u8).add(y * mapped.RowPitch as usize);
-                std::ptr::copy_nonoverlapping(from, to.as_mut_ptr(), row);
+                let pixels = (mapped.pData as *const u8).add(y * mapped.RowPitch as usize);
+                std::ptr::copy_nonoverlapping(pixels, to.as_mut_ptr(), row);
             }
-            c.Unmap(&canvas.readable, 0);
-            self.device.GetDeviceRemovedReason()
+            c.Unmap(from, 0);
+            self.device.GetDeviceRemovedReason().map(|_| late)
         }
     }
 
@@ -542,6 +560,27 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn works_one_picture_ahead() {
+        let file = include_bytes!("../model/companion.vrm");
+        let model = crate::vrm::load(file).unwrap();
+        let mut gpu = Gpu::new(&model, file).unwrap();
+        let bones = vec![[Mat4::IDENTITY; MAX_BONES]; model.meshes.len()];
+        let draw = |gpu: &mut Gpu, x: f32, height: u32| {
+            let camera = Mat4::perspective_rh(0.45, 0.6, 0.1, 20.0) * Mat4::look_at_rh(Vec3::new(x, 0.85, -4.0), Vec3::new(x, 0.85, 0.0), Vec3::Y);
+            let mut map = Pixmap::new(300, height).unwrap();
+            let late = gpu.draw(&model, camera, Vec3::new(0.2, 0.4, -1.0), Vec4::ZERO, &bones, &mut map, 500.0).unwrap();
+            (map.data().to_vec(), late)
+        };
+        let pictures = [0.0, 0.2, 0.4].map(|x| draw(&mut gpu, x, 500).0);
+        gpu.ahead = true;
+        assert_eq!(draw(&mut gpu, 0.0, 500), (pictures[2].clone(), true));
+        assert_eq!(draw(&mut gpu, 0.2, 500), (pictures[0].clone(), true));
+        assert!(!draw(&mut gpu, 0.2, 280).1, "another size has no picture from before");
+        assert!(!draw(&mut gpu, 0.4, 500).1);
+        assert_eq!(draw(&mut gpu, 0.0, 500), (pictures[2].clone(), true));
+    }
 
     #[test]
     fn draws_a_t_pose_on_card_and_in_software() {

@@ -239,8 +239,9 @@ fn pose(act: &Act, step: f32, walking: f32) -> Turns {
             arm_down(&mut out, 1, 0.0);
         }
         Mood::Disappointed => {
-            arm_down(&mut out, 0, 0.0);
-            arm_down(&mut out, 1, 0.0);
+            // Waiting for an explanation
+            hand_on_hip(&mut out, 0);
+            hand_on_hip(&mut out, 1);
         }
         Mood::Happy | Mood::Delighted => {
             hand_on_hip(&mut out, 0);

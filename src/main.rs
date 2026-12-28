@@ -334,6 +334,7 @@ struct App {
     full: bool,
     /// She is moving, so pictures must come evenly.
     screen: Screen,
+    pos: (i32, i32),
     lively: bool,
     on_battery: bool,
     /// Her own clock. The one of Windows jumps by 16 ms, and so would she.
@@ -484,6 +485,7 @@ fn run() {
             companion,
             full: false,
             screen: Screen::new(hwnd),
+            pos: (0, 0),
             lively: false,
             on_battery: false,
             clock: (Instant::now(), now),
@@ -1237,7 +1239,9 @@ impl App {
                 None => return,
             }
         }
-        self.draw_her();
+        // A picture from a moment ago belongs where she was a moment ago.
+        let was = std::mem::replace(&mut self.pos, pos);
+        let pos = if self.draw_her() { was } else { pos };
         if joyful {
             draw::hearts(&mut self.map, self.scale, (JOY_MS - (self.joy_until - self.now)) as f32 / 1000.0);
         }
@@ -1287,24 +1291,32 @@ impl App {
     }
 
     /// Draws the model. Graphics cards can vanish for a moment, for example during a driver update.
-    fn draw_her(&mut self) {
+    /// Draws the model. True if the picture shows her a moment ago.
+    fn draw_her(&mut self) -> bool {
         if self.gpu.is_none() && self.now >= self.next_gpu {
             self.next_gpu = self.now + GPU_RETRY_MS;
             self.gpu = Gpu::new(&self.body.model, HER).ok();
+            if let Some(gpu) = &mut self.gpu {
+                gpu.ahead = true;
+            }
             self.body.resend_faces();
         }
         let Some(gpu) = &mut self.gpu else {
             self.map.fill(tiny_skia::Color::TRANSPARENT);
-            return;
+            return false;
         };
         for (mesh, points) in self.body.new_faces() {
             gpu.reshape(mesh, points);
         }
         let full = draw::FULL_HEIGHT * self.scale;
         let camera = draw::camera(self.map.width() as f32, full, self.body.place);
-        if gpu.draw(&self.body.model, camera, draw::LIGHT, self.body.cheek(), &self.body.bones, &mut self.map, full).is_err() {
-            self.gpu = None;
-            self.map.fill(tiny_skia::Color::TRANSPARENT);
+        match gpu.draw(&self.body.model, camera, draw::LIGHT, self.body.cheek(), &self.body.bones, &mut self.map, full) {
+            Ok(late) => late,
+            Err(_) => {
+                self.gpu = None;
+                self.map.fill(tiny_skia::Color::TRANSPARENT);
+                false
+            }
         }
     }
 
@@ -2085,9 +2097,9 @@ mod tests {
     fn picture_cost() {
         let scale = 2.02;
         let time = |name: &str, f: &mut dyn FnMut()| {
-            let mut ms: Vec<f32> = (0..15).map(|_| { let t = Instant::now(); f(); t.elapsed().as_secs_f32() * 1000.0 }).collect();
+            let mut ms: Vec<f32> = (0..60).map(|_| { let t = Instant::now(); f(); t.elapsed().as_secs_f32() * 1000.0 }).collect();
             ms.sort_by(f32::total_cmp);
-            println!("{name}: {:.1} ms, worst {:.1}", ms[7], ms[14]);
+            println!("{name}: {:.1} ms, worst {:.1}", ms[30], ms[59]);
         };
         let mut body = Body::new(vrm::load(HER).unwrap()).unwrap();
         let began = Instant::now();
@@ -2096,7 +2108,7 @@ mod tests {
         let mut map = Pixmap::new(745, 1528).unwrap();
         let act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Default::default(), talking: false, pet: None, point: None, eyes_only: false, blush: 0.0, look: (0.0, 0.0), speed: 0.5, gesture: None, time: 0.0 };
         time("body", &mut || body.update(&act, 0.016));
-        time("graphics card", &mut || gpu.draw(&body.model, draw::camera(745.0, 1528.0, body.place), draw::LIGHT, body.cheek(), &body.bones, &mut map, 1528.0).unwrap());
+        time("graphics card", &mut || assert!(!gpu.draw(&body.model, draw::camera(745.0, 1528.0, body.place), draw::LIGHT, body.cheek(), &body.bones, &mut map, 1528.0).unwrap()));
         time("her window's bitmap", &mut || unsafe { with_labels(&map, scale, &[], |_, _| ()); });
         let letter = Letter::new(&Day { date: 20261228, worked: 20_000, sprints: 1, ..Day::default() });
         let mut paper = letter::paper(scale).unwrap();

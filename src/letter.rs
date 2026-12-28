@@ -10,6 +10,8 @@ pub const SIZE: (f32, f32) = (440.0, 600.0);
 const FILL_MS: u64 = 1_400;
 const STAMP_MS: u64 = 220;
 
+/// Room for the shadow around the letter.
+const EDGE: f32 = 7.0;
 const RED: u32 = 0xd9304f;
 const PLUM: u32 = 0x3a1f3d;
 /// The middle of the big heart.
@@ -231,6 +233,7 @@ impl Letter {
 pub fn paper(scale: f32) -> Option<Pixmap> {
     let mut map = Pixmap::new((SIZE.0 * scale) as u32, (SIZE.1 * scale) as u32)?;
     draw_paper(&mut map, Transform::from_scale(scale, scale));
+    grain(&mut map, scale);
     Some(map)
 }
 
@@ -238,20 +241,30 @@ pub fn paper(scale: f32) -> Option<Pixmap> {
 fn draw_paper(map: &mut Pixmap, at: Transform) {
     let (w, h) = SIZE;
     let (mut lace, mut holes) = (PathBuilder::new(), PathBuilder::new());
+    // It hangs a little in front of the screen, so it throws a shadow.
+    for i in 0..EDGE as u32 {
+        let inset = i as f32 + 1.0;
+        let mut dark = Paint { anti_alias: true, ..Paint::default() };
+        dark.set_color_rgba8(0, 0, 0, 14);
+        if let Some(sheet) = Rect::from_ltrb(inset, inset + 2.0, w - inset, h).map(PathBuilder::from_rect) {
+            map.fill_path(&sheet, &dark, FillRule::Winding, at, None);
+        }
+    }
+    let near = EDGE + 12.5;
     let steps = |length: f32| {
-        let n = ((length - 26.0) / 23.0).round();
-        (0..=n as u32).map(move |i| 13.0 + (length - 26.0) * i as f32 / n)
+        let n = ((length - 2.0 * near) / 23.0).round();
+        (0..=n as u32).map(move |i| near + (length - 2.0 * near) * i as f32 / n)
     };
-    let edge = steps(w).flat_map(|x| [(x, 13.0), (x, h - 13.0)]).chain(steps(h).flat_map(|y| [(13.0, y), (w - 13.0, y)]));
+    let edge = steps(w).flat_map(|x| [(x, near), (x, h - near)]).chain(steps(h).flat_map(|y| [(near, y), (w - near, y)]));
     for (x, y) in edge {
         lace.push_circle(x, y, 12.5);
-        holes.push_circle(x + (w / 2.0 - x).signum() * if x == 13.0 || x == w - 13.0 { -5.0 } else { 0.0 }, y + (h / 2.0 - y).signum() * if y == 13.0 || y == h - 13.0 { -5.0 } else { 0.0 }, 2.6);
+        holes.push_circle(x + (w / 2.0 - x).signum() * if x == near || x == w - near { -5.0 } else { 0.0 }, y + (h / 2.0 - y).signum() * if y == near || y == h - near { -5.0 } else { 0.0 }, 2.6);
     }
     if let (Some(lace), Some(holes)) = (lace.finish(), holes.finish()) {
         fill(map, &lace, 0x2a1a2c, 0x2a1a2c, at);
         fill(map, &holes, 0xffc2cf, 0xffc2cf, at);
     }
-    for (inset, line) in [(15.0, None), (22.0, Some(0xf2a3b5))] {
+    for (inset, line) in [(near + 2.0, None), (near + 8.0, Some(0xf2a3b5))] {
         let Some(sheet) = Rect::from_xywh(inset, inset, w - 2.0 * inset, h - 2.0 * inset).map(PathBuilder::from_rect) else { return };
         match line {
             Some(rgb) => stroke(map, &sheet, rgb, 1.0, at),
@@ -260,31 +273,86 @@ fn draw_paper(map: &mut Pixmap, at: Transform) {
     }
 }
 
-/// Lipstick on the paper.
+/// The same number between 0 and 1 for the same place, and a different one beside it.
+fn chance(x: i32, y: i32) -> f32 {
+    let mut n = (x as u32).wrapping_mul(0x9e37_79b1) ^ (y as u32).wrapping_mul(0x85eb_ca77);
+    n = (n ^ (n >> 15)).wrapping_mul(0x2c1b_3c6d);
+    n = (n ^ (n >> 12)).wrapping_mul(0x297a_2d39);
+    (n ^ (n >> 15)) as f32 / u32::MAX as f32
+}
+
+/// Like `chance`, but it changes softly from place to place.
+fn cloud(x: f32, y: f32) -> f32 {
+    let (left, top) = (x.floor(), y.floor());
+    let soft = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (u, v) = (soft(x - left), soft(y - top));
+    let at = |dx: i32, dy: i32| chance(left as i32 + dx, top as i32 + dy);
+    let (above, below) = (at(0, 0) * (1.0 - u) + at(1, 0) * u, at(0, 1) * (1.0 - u) + at(1, 1) * u);
+    above * (1.0 - v) + below * v
+}
+
+fn smooth(from: f32, to: f32, x: f32) -> f32 {
+    let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How much lipstick is on the paper at a place, 0 to 1. Lips leave less where they have creases, at the edge
+/// and in the corners, where they hardly press.
+fn lipstick(x: f32, y: f32) -> f32 {
+    // No edge of a lip is a clean line.
+    let (x, y) = (x + (cloud(x * 0.7, y * 0.7) - 0.5) * 1.5, y + (cloud(x * 0.8 + 40.0, y * 0.8) - 0.5) * 1.5);
+    let bump = |width: f32| (-(x / width).powi(2)).exp();
+    let (t, s) = ((x / 31.0).abs().min(1.0), (x / 27.5).abs().min(1.0));
+    let upper = (-16.5 * (1.0 - t.powf(1.9)).powf(0.85) * (1.0 - 0.27 * bump(5.5)), -1.4 - 1.5 * (1.0 - t * t) + 2.1 * bump(8.0));
+    let lower = (2.0 + 1.6 * (1.0 - s * s) + 0.8 * bump(8.0), 2.0 + 18.0 * (1.0 - s.powf(2.3)).powf(0.8));
+    let (depth, height, corner) = if y < 0.8 { ((y - upper.0).min(upper.1 - y), upper.1 - upper.0, t) } else { ((y - lower.0).min(lower.1 - y), lower.1 - lower.0, s) };
+    if depth <= 0.0 || height <= 0.0 {
+        return 0.0;
+    }
+    let edge = smooth(0.0, 1.5, depth);
+    // The creases run from the mouth outwards and open like a fan.
+    let fan = x / (1.0 + 0.016 * y.abs());
+    let crease = |fine: f32, seed: f32| {
+        let v = cloud(fan * fine + (cloud(x * 0.25, y * 0.22 + seed) - 0.5) * 1.8, y * 0.07 + seed);
+        smooth(0.02, 0.17, (v - 0.5).abs())
+    };
+    let creases = (0.22 + 0.78 * crease(0.85, 3.0)) * (0.55 + 0.45 * crease(1.9, 17.0));
+    let pressure = (0.62 + 0.6 * cloud(x * 0.16 + 9.0, y * 0.2)) * (1.0 - 0.6 * corner.powi(3)) * (0.75 + 0.25 * smooth(0.0, height * 0.35, depth));
+    let grain = smooth(0.08, 0.5, pressure * creases + (cloud(x * 3.1, y * 3.1) - 0.5) * 0.5);
+    (edge * grain * (0.35 + 0.65 * creases) * pressure * 1.12).clamp(0.0, 0.96)
+}
+
+/// She kissed the letter.
 fn kiss(map: &mut Pixmap, at: Transform) {
-    let mut b = PathBuilder::new();
-    b.move_to(-30.0, 0.0);
-    b.cubic_to(-20.0, -10.0, -10.0, -18.0, -5.0, -14.0);
-    b.quad_to(0.0, -10.0, 5.0, -14.0);
-    b.cubic_to(10.0, -18.0, 20.0, -10.0, 30.0, 0.0);
-    b.cubic_to(15.0, -4.0, 8.0, -1.0, 0.0, -1.0);
-    b.cubic_to(-8.0, -1.0, -15.0, -4.0, -30.0, 0.0);
-    b.close();
-    b.move_to(-27.0, 3.0);
-    b.cubic_to(-12.0, 2.0, -6.0, 4.0, 0.0, 4.0);
-    b.cubic_to(6.0, 4.0, 12.0, 2.0, 27.0, 3.0);
-    b.cubic_to(16.0, 19.0, -16.0, 19.0, -27.0, 3.0);
-    b.close();
-    if let Some(lips) = b.finish() {
-        fill(map, &lips, 0xd42a4f, 0xb81c40, at);
+    let Some(back) = at.invert() else { return };
+    let size = (at.sx * at.sx + at.ky * at.ky).sqrt() * 36.0;
+    let (w, h) = (map.width() as i32, map.height() as i32);
+    let range = |middle: f32, end: i32| ((middle - size) as i32).clamp(0, end)..((middle + size) as i32).clamp(0, end);
+    for py in range(at.ty, h) {
+        for px in range(at.tx, w) {
+            let mut p = Point::from_xy(px as f32 + 0.5, py as f32 + 0.5);
+            back.map_point(&mut p);
+            let ink = lipstick(p.x, p.y);
+            if ink > 0.0 {
+                // Thick lipstick is darker.
+                let rgb = [214.0 - 44.0 * ink, 40.0 - 26.0 * ink, 78.0 - 28.0 * ink];
+                let pixel = &mut map.data_mut()[((py * w + px) * 4) as usize..][..3];
+                pixel.iter_mut().zip(rgb).for_each(|(p, ink_color)| *p = (*p as f32 * (1.0 - ink) + ink_color * ink) as u8);
+            }
+        }
     }
-    let mut b = PathBuilder::new();
-    for (x, top, bottom) in [(-17.0, -8.0, -4.0), (-9.0, -13.0, -4.0), (8.0, -12.0, -5.0), (16.0, -8.0, -4.0), (-15.0, 6.0, 11.0), (-6.0, 6.0, 14.0), (3.0, 7.0, 14.0), (12.0, 6.0, 12.0)] {
-        b.move_to(x, top);
-        b.line_to(x * 0.93, bottom);
-    }
-    if let Some(gaps) = b.finish() {
-        stroke(map, &gaps, 0xffd3dc, 1.1, at);
+}
+
+/// Real paper has fibres and is never evenly bright.
+fn grain(map: &mut Pixmap, scale: f32) {
+    let w = map.width() as usize;
+    for (i, pixel) in map.data_mut().chunks_exact_mut(4).enumerate() {
+        let (x, y) = ((i % w) as f32, (i / w) as f32);
+        if pixel[3] == 255 && pixel[0] > 200 {
+            let fibre = cloud(x / scale * 0.9, y / scale * 0.16) + cloud(x / scale * 0.14 + 70.0, y / scale * 0.8);
+            let darker = (fibre * 3.0 + chance(i as i32, 7) * 3.0 + cloud(x / scale * 0.02, y / scale * 0.02) * 5.0) as u8;
+            pixel[..3].iter_mut().for_each(|p| *p = p.saturating_sub(darker));
+        }
     }
 }
 
@@ -302,6 +370,16 @@ mod tests {
         assert_eq!(Step::at(4, Part::Verdict, FILL_MS).stamp, Some(1.6));
         let done = Step::at(4, Part::Closing, 99_999);
         assert!(done.closing && (done.stamp.unwrap() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn lipstick_looks_like_lips() {
+        assert_eq!((lipstick(0.0, -30.0), lipstick(0.0, 30.0), lipstick(40.0, 0.0)), (0.0, 0.0, 0.0));
+        let ink = |from: f32, to: f32| (-200..200).flat_map(|x| (0..60).map(move |y| lipstick(x as f32 * 0.1, from + (to - from) * y as f32 / 60.0))).collect::<Vec<_>>();
+        let average = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+        let lip = ink(4.5, 14.0);
+        assert!(average(&lip) > 0.35, "{}", average(&lip));
+        assert!(lip.iter().any(|&i| i < 0.1) && lip.iter().any(|&i| i > 0.8), "creases and thick places");
     }
 
     #[test]
