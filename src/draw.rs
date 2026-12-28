@@ -43,7 +43,7 @@ fn color(rgb: u32) -> Color {
     Color::from_rgba8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255)
 }
 
-fn fill(map: &mut Pixmap, path: &Path, top: u32, bottom: u32, at: Transform) {
+pub fn fill(map: &mut Pixmap, path: &Path, top: u32, bottom: u32, at: Transform) {
     let mut paint = Paint { shader: Shader::SolidColor(color(top)), anti_alias: true, ..Paint::default() };
     let (from, to) = (Point::from_xy(0.0, path.bounds().top()), Point::from_xy(0.0, path.bounds().bottom()));
     if let Some(blend) = LinearGradient::new(from, to, vec![GradientStop::new(0.0, color(top)), GradientStop::new(1.0, color(bottom))], SpreadMode::Pad, Transform::identity()) {
@@ -52,7 +52,7 @@ fn fill(map: &mut Pixmap, path: &Path, top: u32, bottom: u32, at: Transform) {
     map.fill_path(path, &paint, FillRule::Winding, at, None);
 }
 
-fn stroke(map: &mut Pixmap, path: &Path, rgb: u32, width: f32, at: Transform) {
+pub fn stroke(map: &mut Pixmap, path: &Path, rgb: u32, width: f32, at: Transform) {
     let paint = Paint { shader: Shader::SolidColor(color(rgb)), anti_alias: true, ..Paint::default() };
     map.stroke_path(path, &paint, &Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() }, at, None);
 }
@@ -80,8 +80,8 @@ pub fn bubble(map: &mut Pixmap, scale: f32) {
     }
 }
 
-/// Hearts that rise around her. `seconds` since they started.
-pub fn hearts(map: &mut Pixmap, scale: f32, seconds: f32) {
+/// A heart, about 20 wide, its middle at the top.
+pub fn heart() -> Option<Path> {
     let mut b = PathBuilder::new();
     b.move_to(0.0, 4.0);
     b.cubic_to(-2.0, -4.0, -11.0, -4.0, -10.0, 4.0);
@@ -89,7 +89,12 @@ pub fn hearts(map: &mut Pixmap, scale: f32, seconds: f32) {
     b.cubic_to(3.0, 13.0, 9.0, 10.0, 10.0, 4.0);
     b.cubic_to(11.0, -4.0, 2.0, -4.0, 0.0, 4.0);
     b.close();
-    let Some(heart) = b.finish() else { return };
+    b.finish()
+}
+
+/// Hearts that rise around her. `seconds` since they started.
+pub fn hearts(map: &mut Pixmap, scale: f32, seconds: f32) {
+    let Some(heart) = heart() else { return };
     for (i, x) in [80.0, 316.0, 108.0, 290.0, 60.0, 340.0].into_iter().enumerate() {
         let rise = (seconds * 110.0 + i as f32 * 62.0) % 340.0;
         let size = 0.8 + (i % 3) as f32 * 0.3;
@@ -98,9 +103,6 @@ pub fn hearts(map: &mut Pixmap, scale: f32, seconds: f32) {
         stroke(map, &heart, 0xb52c50, 1.2, at);
     }
 }
-
-/// Size of the report card.
-pub const CARD: (f32, f32) = (250.0, 300.0);
 
 /// A text on one of her pictures.
 pub struct Label<'a> {
@@ -111,49 +113,24 @@ pub struct Label<'a> {
     pub rgb: u32,
     pub font: Font,
     pub align: Align,
+    /// In degrees, around the middle of the area.
+    pub turn: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Font {
-    Normal,
     Bold,
-    /// Like written by hand.
+    /// Her beautiful handwriting.
     Pen,
+    /// Her quick handwriting.
+    Note,
+    NoteBold,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Align {
     Left,
-    Right,
     Middle,
-}
-
-/// The paper of the report card, with a red ring for the grade.
-pub fn card(map: &mut Pixmap, scale: f32) {
-    let at = Transform::from_scale(scale, scale);
-    let (w, h) = CARD;
-    if let Some(paper) = Rect::from_xywh(2.0, 2.0, w - 4.0, h - 4.0).map(PathBuilder::from_rect) {
-        fill(map, &paper, 0xfffdf6, 0xf6efdf, at);
-        stroke(map, &paper, 0xcdbf9f, 1.2, at);
-    }
-    let mut line = |y: f32, rgb: u32, width: f32| {
-        let mut b = PathBuilder::new();
-        b.move_to(18.0, y);
-        b.line_to(w - 18.0, y);
-        if let Some(path) = b.finish() {
-            stroke(map, &path, rgb, width, at);
-        }
-    };
-    line(46.0, 0xe5486b, 1.6);
-    for y in [78.0, 106.0, 134.0, 162.0] {
-        line(y, 0xe3d9c2, 0.8);
-    }
-    // Drawn twice and not quite round, like with a pen
-    for (rx, ry, turn) in [(34.0, 30.0, -8.0), (32.5, 31.5, 14.0)] {
-        if let Some(ring) = Rect::from_xywh(-rx, -ry, rx * 2.0, ry * 2.0).and_then(PathBuilder::from_oval) {
-            stroke(map, &ring, 0xd9304f, 2.0, at.pre_translate(w / 2.0, 206.0).pre_concat(Transform::from_rotate(turn)));
-        }
-    }
 }
 
 /// Size of the picture of the light.
@@ -225,13 +202,6 @@ mod tests {
                 assert_eq!(map.pixel(x, y).unwrap().alpha(), 255, "text must be inside the bubble");
             }
         }
-    }
-
-    #[test]
-    fn card_is_solid_where_it_is_written_on() {
-        let mut map = Pixmap::new(CARD.0 as u32 * 2, CARD.1 as u32 * 2).unwrap();
-        card(&mut map, 2.0);
-        assert!((10..490).step_by(7).all(|x| (10..590).step_by(7).all(|y| map.pixel(x, y).unwrap().alpha() == 255)));
     }
 
     #[test]

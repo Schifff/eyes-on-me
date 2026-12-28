@@ -11,6 +11,7 @@ mod draw;
 mod exercise;
 mod gpu;
 mod journal;
+mod letter;
 mod keeper;
 mod media;
 mod mood;
@@ -29,9 +30,10 @@ use brain::Lessons;
 use body::{Act, Body, DANCES};
 use breaks::{Breaks, Due};
 use exercise::{Kind, Moment, Next, Session, Show, You};
-use day::{Day, Grade};
+use day::{Day, Grade, Part};
 use draw::{Align, Font, Label};
 use gpu::Gpu;
+use letter::{Letter, Step};
 use keeper::{Leaving, Reply};
 use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
 use night::{Event, Night};
@@ -156,10 +158,18 @@ struct Asked {
 struct Report {
     grade: Grade,
     /// What she has not said yet.
-    speech: std::vec::IntoIter<&'static str>,
+    speech: std::vec::IntoIter<(Part, &'static str)>,
+    part: Part,
     next: u64,
     /// Set after the last sentence.
     ends: Option<u64>,
+    letter: Letter,
+    /// When she arrived and showed you the letter.
+    shown: Option<u64>,
+    /// When she began to say what she thinks of your day.
+    verdict: Option<u64>,
+    /// What is on the screen, so that it is only painted again after a change.
+    painted: Option<(Step, RECT)>,
 }
 
 /// Something she had to judge by herself.
@@ -806,8 +816,8 @@ unsafe fn power_off() {
 }
 
 /// Her size, so that all of her fits on the screen.
-unsafe fn fitting_scale(area: &RECT) -> f32 {
-    (GetDpiForSystem() as f32 / 96.0 * SIZE).min((area.bottom - area.top) as f32 / draw::FULL_HEIGHT).max(0.3)
+fn fitting_scale(area: &RECT) -> f32 {
+    (unsafe { GetDpiForSystem() } as f32 / 96.0 * SIZE).min((area.bottom - area.top) as f32 / draw::FULL_HEIGHT).max(0.3)
 }
 
 unsafe fn idle_secs() -> u32 {
@@ -838,8 +848,11 @@ impl App {
         if !visible {
             self.next_watch = self.now + 1000;
             self.end_rest();
-            // A call interrupts the report as well.
-            self.report = None;
+            // A call interrupts the report as well. She starts again afterwards.
+            if self.report.take().is_some() {
+                self.day.reported = false;
+                journal::note("report interrupted");
+            }
             ShowWindow(self.card, SW_HIDE);
             self.last_tick = self.now;
             if self.speech.take().is_some() {
@@ -886,6 +899,8 @@ impl App {
             Some(Show::Standing) => Mood::Proud,
             Some(_) => Mood::Happy,
             None if self.now < self.anger_until => Mood::Angry,
+            // However the day went, she ends kindly.
+            None if self.report.as_ref().is_some_and(|r| r.part == Part::Closing) => Mood::Proud,
             None if reporting => match self.report.as_ref().map(|r| r.grade) {
                 Some(Grade::Star | Grade::A) => Mood::Proud,
                 Some(Grade::B) => Mood::Happy,
@@ -917,7 +932,7 @@ impl App {
         let goal = match mood {
             // Beside the middle, where the light begins
             _ if exercise.is_some() => room * 0.2,
-            _ if reporting => room * 0.35,
+            _ if reporting => (area.right - width - self.beside_letter(&area)) as f32,
             Mood::Angry => ((area.right - width / 2 - mouse.x) as f32).clamp(0.0, room),
             Mood::Delighted => room * 0.4,
             // Beside your mouse, so that it is under her hand
@@ -968,7 +983,13 @@ impl App {
                 target = (eye_x + 1.2 * pixels_per_metre, eye_y - 0.3 * pixels_per_metre);
                 point = place(target.0, target.1);
             }
-            _ => {}
+            // She shows you what she is talking about.
+            _ => {
+                if let Some(Report { part: part @ (Part::Remark | Part::Verdict), shown: Some(_), .. }) = self.report {
+                    let (letter, scale) = letter_place(&area);
+                    point = place(letter.right as f32 - 40.0 * scale, letter.top as f32 + if part == Part::Remark { 200.0 } else { 380.0 } * scale);
+                }
+            }
         }
         let look_goal = (look(target.0 - eye_x).clamp(-0.6, 0.6), look(target.1 - eye_y).clamp(-0.25, 0.4));
         let calm = 1.0 - (-5.0 * dt).exp();
@@ -1028,12 +1049,12 @@ impl App {
             }
         }
         self.draw_light(&area);
-        self.draw_card(pos);
+        self.draw_letter(&area);
         let bubble = (self.now < self.quiet_at || exercise.is_some()) && self.silent;
         if bubble {
             draw::bubble(&mut self.map, self.scale);
         }
-        let words = Label { text: &self.text, area: draw::TEXT_BOX, size: 14.0, rgb: 0x3a2a4d, font: Font::Bold, align: Align::Middle };
+        let words = Label { text: &self.text, area: draw::TEXT_BOX, size: 14.0, rgb: 0x3a2a4d, font: Font::Bold, align: Align::Middle, turn: 0.0 };
         show(hwnd, &self.map, pos, self.scale, if bubble { std::slice::from_ref(&words) } else { &[] });
     }
 
@@ -1126,13 +1147,18 @@ impl App {
 
     fn give_report(&mut self) {
         let grade = self.day.grade();
-        journal::note(&format!("report: {} ({:.0} points): {:?}", grade.letter(), self.day.score(), self.day.rows().map(|r| r.1)));
+        journal::note(&format!("report: {} ({:.0} points): {:?}", grade.letter(), self.day.score(), self.day.rows().into_iter().map(|r| r.0).collect::<Vec<_>>()));
         (self.joy_until, self.pet_until) = (0, 0);
-        self.report = Some(Report { grade, speech: self.day.speech().into_iter(), next: self.now, ends: None });
+        self.report = Some(Report { grade, speech: self.day.speech().into_iter(), part: Part::Opening, next: self.now, ends: None, letter: Letter::new(&self.day), shown: None, verdict: None, painted: None });
     }
 
     /// Sentence by sentence, then she praises you or sends you off.
     fn go_on_with_report(&mut self) {
+        // Esc puts the letter away.
+        if self.report.as_ref().is_some_and(|r| r.shown.is_some()) && unsafe { GetAsyncKeyState(VK_ESCAPE as i32) } < 0 {
+            self.report = None;
+            journal::note("report put away with Esc");
+        }
         let Some(report) = &mut self.report else { return };
         if self.now < report.next || self.speech.as_ref().is_some_and(|s| self.now < s.ends()) {
             return;
@@ -1149,31 +1175,51 @@ impl App {
             }
             return;
         }
+        // After the first sentence you get time to look at the letter, and she does not go on without it.
+        let opened = report.speech.as_slice().first().is_some_and(|(part, _)| *part != Part::Opening);
+        if opened && report.shown.is_none_or(|since| self.now - since < 2_500) {
+            return;
+        }
         report.next = self.now + 700; // a short breath between sentences
         match report.speech.next() {
-            Some(line) => self.say(line),
-            None => report.ends = Some(self.now + 5_000), // time to read the card
+            Some((part, line)) => {
+                report.part = part;
+                if part == Part::Verdict {
+                    report.verdict = Some(self.now);
+                }
+                self.say(line);
+            }
+            None => report.ends = Some(self.now + 9_000), // time to read the letter
         }
     }
 
-    /// The report card floats beside her.
-    unsafe fn draw_card(&self, pos: (i32, i32)) {
-        let Some(report) = &self.report else {
+    /// Where her left side is while she stands beside the letter.
+    fn beside_letter(&self, area: &RECT) -> i32 {
+        letter_place(area).0.right - (LETTER_OVERLAP * self.scale) as i32
+    }
+
+    /// The letter hangs beside her and fills while she talks.
+    unsafe fn draw_letter(&mut self, area: &RECT) {
+        let Some(report) = &mut self.report else {
             if IsWindowVisible(self.card) != 0 {
                 ShowWindow(self.card, SW_HIDE);
             }
             return;
         };
-        if self.rise < 0.95 || self.speed != 0.0 {
+        if report.shown.is_none() && (self.rise < 0.95 || self.speed != 0.0 || self.walked == 0.0) {
             return; // she brings it when she has arrived
         }
-        let (w, h) = draw::CARD;
-        let Some(mut map) = Pixmap::new((w * self.scale) as u32, (h * self.scale) as u32) else { return };
-        draw::card(&mut map, self.scale);
-        let texts = card_texts(&self.day);
-        let labels = card_labels(&texts, report.grade);
-        let beside = (pos.0 + (55.0 * self.scale) as i32 - map.width() as i32, pos.1 + (330.0 * self.scale) as i32);
-        show(self.card, &map, beside, self.scale, &labels);
+        let shown = *report.shown.get_or_insert(self.now);
+        let step = Step::at(report.letter.row_count(), self.now - shown, report.verdict.map(|v| self.now - v), report.part == Part::Closing);
+        let (place, scale) = letter_place(area);
+        let same = |a: &RECT, b: &RECT| (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom);
+        if report.painted.as_ref().is_some_and(|(s, p)| *s == step && same(p, &place)) {
+            return;
+        }
+        let Some(mut map) = Pixmap::new((place.right - place.left) as u32, (place.bottom - place.top) as u32) else { return };
+        report.letter.paint(&mut map, scale, step);
+        show(self.card, &map, (place.left, place.top), scale, &report.letter.labels(step));
+        report.painted = Some((step, place));
         if IsWindowVisible(self.card) == 0 {
             SetWindowPos(self.card, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
@@ -1645,65 +1691,22 @@ fn test_speed() -> f32 {
     1.0
 }
 
-/// The date and the rows of a report card.
-fn card_texts(day: &Day) -> (String, [(&'static str, String); 4]) {
-    (format!("{:02}.{:02}.{}", day.date % 100, day.date / 100 % 100, day.date / 10_000), day.rows())
+/// The room around her in her picture, so that she stands close to the letter.
+const LETTER_OVERLAP: f32 = 85.0;
+
+/// Nearly as high as the screen, and together with her in the middle of it. Also gives the size of one unit.
+fn letter_place(area: &RECT) -> (RECT, f32) {
+    let (w, h) = ((area.right - area.left) as f32, (area.bottom - area.top) as f32);
+    let scale = (h * 0.9 / letter::SIZE.1).min(w * 0.5 / letter::SIZE.0).max(0.1);
+    let (width, height) = (letter::SIZE.0 * scale, letter::SIZE.1 * scale);
+    let her = (draw::WIDTH - 2.0 * LETTER_OVERLAP) * fitting_scale(area);
+    let left = area.left + ((w - width - her) / 2.0).max(0.0) as i32;
+    let top = area.top + ((h - height) / 2.0) as i32;
+    (RECT { left, top, right: left + width as i32, bottom: top + height as i32 }, scale)
 }
 
-fn card_labels<'a>((date, rows): &'a (String, [(&'static str, String); 4]), grade: Grade) -> Vec<Label<'a>> {
-    let (w, _) = draw::CARD;
-    let label = |text, area, size, rgb, font, align| Label { text, area, size, rgb, font, align };
-    let mut labels = vec![
-        label("Report", [18.0, 14.0, 150.0, 44.0], 19.0, 0x3a2a4d, Font::Bold, Align::Left),
-        label(date, [140.0, 19.0, w - 18.0, 44.0], 12.0, 0x8a7f99, Font::Normal, Align::Right),
-        label(grade.letter(), [w / 2.0 - 30.0, 183.0, w / 2.0 + 30.0, 232.0], 34.0, 0xd9304f, Font::Pen, Align::Middle),
-        label(grade.note(), [12.0, 250.0, w - 12.0, 290.0], 15.0, 0x31509e, Font::Pen, Align::Middle),
-    ];
-    for (i, (name, value)) in rows.iter().enumerate() {
-        let top = 55.0 + i as f32 * 28.0;
-        labels.push(label(name, [18.0, top, 130.0, top + 22.0], 13.0, 0x6a6080, Font::Normal, Align::Left));
-        labels.push(label(value, [110.0, top, w - 18.0, top + 22.0], 13.0, 0x3a2a4d, Font::Bold, Align::Right));
-    }
-    labels
-}
-
-/// Writes texts on a picture. `out` are its pixels, as Windows sees them.
-unsafe fn write_labels(dc: HDC, out: &mut [u8], (w, h): (i32, i32), scale: f32, labels: &[Label]) {
-    for label in labels.iter().filter(|l| !l.text.is_empty()) {
-        let [left, top, right, bottom] = label.area.map(|v| (v * scale) as i32);
-        let (weight, name) = match label.font {
-            Font::Normal => (FW_NORMAL, w!("Segoe UI")),
-            Font::Bold => (FW_SEMIBOLD, w!("Segoe UI")),
-            Font::Pen => (FW_BOLD, w!("Segoe Script")),
-        };
-        let font = CreateFontW(-(label.size * scale) as i32, 0, 0, 0, weight as i32, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, ANTIALIASED_QUALITY as _, 0, name);
-        let old_font = SelectObject(dc, font);
-        SetBkMode(dc, TRANSPARENT as _);
-        SetTextColor(dc, label.rgb.swap_bytes() >> 8); // Windows wants blue first
-        let how = DT_WORDBREAK | match label.align {
-            Align::Left => DT_LEFT,
-            Align::Right => DT_RIGHT,
-            Align::Middle => DT_CENTER,
-        };
-        let mut area = RECT { left, top, right, bottom };
-        let height = write(dc, label.text, &mut area, how | DT_CALCRECT);
-        let top_pad = if label.align == Align::Middle { ((bottom - top - height) / 2).max(0) } else { 0 };
-        let mut area = RECT { left, top: top + top_pad, right, bottom };
-        write(dc, label.text, &mut area, how);
-        GdiFlush();
-        SelectObject(dc, old_font);
-        DeleteObject(font);
-        // GDI text clears the alpha channel, so make what is under it solid again.
-        for y in top.max(0)..bottom.min(h) {
-            for x in left.max(0)..right.min(w) {
-                out[((y * w + x) * 4 + 3) as usize] = 255;
-            }
-        }
-    }
-}
-
-/// Puts the picture on screen with real transparency.
-unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, labels: &[Label]) {
+/// Writes the labels on a picture and hands over the result, as Windows sees it. False if a text was too long.
+unsafe fn with_labels(map: &Pixmap, scale: f32, labels: &[Label], then: impl FnOnce(HDC, &[u8])) -> bool {
     let (w, h) = (map.width() as i32, map.height() as i32);
     let mut info: BITMAPINFO = zeroed();
     info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -1717,7 +1720,7 @@ unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, labels: &[
     let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
     if bitmap.is_null() {
         DeleteDC(dc);
-        return;
+        return false;
     }
     let old_bitmap = SelectObject(dc, bitmap);
     let out = std::slice::from_raw_parts_mut(bits as *mut u8, map.data().len());
@@ -1725,16 +1728,62 @@ unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, labels: &[
         to.copy_from_slice(&[from[2], from[1], from[0], from[3]]);
     }
 
-    write_labels(dc, out, (w, h), scale, labels);
-
-    let at = POINT { x: pos.0, y: pos.1 };
-    let size = SIZE { cx: w, cy: h };
-    let from = POINT { x: 0, y: 0 };
-    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-    UpdateLayeredWindow(hwnd, null_mut(), &at, &size, dc, &from, 0, &blend, ULW_ALPHA);
+    let mut fits = true;
+    SetGraphicsMode(dc, GM_ADVANCED); // allows turned text
+    SetBkMode(dc, TRANSPARENT as _);
+    for label in labels.iter().filter(|l| !l.text.is_empty()) {
+        let [left, top, right, bottom] = label.area.map(|v| (v * scale) as i32);
+        let (weight, name) = match label.font {
+            Font::Bold => (FW_SEMIBOLD, w!("Segoe UI")),
+            Font::Pen => (FW_BOLD, w!("Segoe Script")),
+            Font::Note => (FW_NORMAL, w!("Segoe Print")),
+            Font::NoteBold => (FW_BOLD, w!("Segoe Print")),
+        };
+        let font = CreateFontW(-(label.size * scale) as i32, 0, 0, 0, weight as i32, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, ANTIALIASED_QUALITY as _, 0, name);
+        let old_font = SelectObject(dc, font);
+        SetTextColor(dc, label.rgb.swap_bytes() >> 8); // Windows wants blue first
+        let (sin, cos) = label.turn.to_radians().sin_cos();
+        let (x, y) = ((left + right) as f32 / 2.0, (top + bottom) as f32 / 2.0);
+        SetWorldTransform(dc, &XFORM { eM11: cos, eM12: sin, eM21: -sin, eM22: cos, eDx: x - x * cos + y * sin, eDy: y - x * sin - y * cos });
+        let how = DT_WORDBREAK | DT_NOCLIP | if label.align == Align::Left { DT_LEFT } else { DT_CENTER };
+        let mut area = RECT { left, top, right, bottom };
+        let height = write(dc, label.text, &mut area, how | DT_CALCRECT);
+        let fit = height <= bottom - top && area.right - area.left <= right - left;
+        #[cfg(test)]
+        if !fit {
+            println!("too long: {:?} needs {} x {height}, has {} x {}", label.text, area.right - area.left, right - left, bottom - top);
+        }
+        fits &= fit;
+        let top_pad = if label.align == Align::Middle { (bottom - top - height) / 2 } else { 0 };
+        let mut area = RECT { left, top: top + top_pad, right, bottom };
+        write(dc, label.text, &mut area, how);
+        SelectObject(dc, old_font);
+        DeleteObject(font);
+    }
+    GdiFlush();
+    // Writing clears the transparency, so take it from the picture again.
+    if !labels.is_empty() {
+        for (to, from) in out.chunks_exact_mut(4).zip(map.data().chunks_exact(4)) {
+            to[3] = from[3];
+        }
+    }
+    then(dc, out);
     SelectObject(dc, old_bitmap);
     DeleteObject(bitmap);
     DeleteDC(dc);
+    fits
+}
+
+/// Puts the picture on screen with real transparency.
+unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, labels: &[Label]) {
+    with_labels(map, scale, labels, |dc, _| {
+        let at = POINT { x: pos.0, y: pos.1 };
+        let size = SIZE { cx: map.width() as i32, cy: map.height() as i32 };
+        let from = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        SetWorldTransform(dc, &XFORM { eM11: 1.0, eM12: 0.0, eM21: 0.0, eM22: 1.0, eDx: 0.0, eDy: 0.0 });
+        UpdateLayeredWindow(hwnd, null_mut(), &at, &size, dc, &from, 0, &blend, ULW_ALPHA);
+    });
 }
 
 #[cfg(test)]
@@ -1752,36 +1801,38 @@ mod tests {
         }
     }
 
-    /// Also saves the cards to target/, to look at after changing them.
+    /// Every letter she can write must fit on its paper. Some are saved to target/letters.png, to look at.
     #[test]
-    fn draws_report_cards() {
-        let scale = 2.0;
-        let (w, h) = ((draw::CARD.0 * scale) as u32, (draw::CARD.1 * scale) as u32);
+    fn letters_fit_their_paper() {
+        let scale = 1.4;
+        let (w, h) = ((letter::SIZE.0 * scale) as u32, (letter::SIZE.1 * scale) as u32);
         let mut sheet = Pixmap::new(w * 4, h).unwrap();
-        for (i, (worked, caught)) in [(24_000, 0), (13_000, 3), (4_500, 9), (0, 0)].into_iter().enumerate() {
-            let day = Day { date: 20261228, worked, caught, breaks: 5, perfect: 4, skipped: 1, sprints: caught / 3, reported: false };
+        let mut all_fit = true;
+        for (i, (worked, caught)) in [(24_000, 0), (13_000, 3), (4_500, 9), (0, 0), (18_000, 1), (7_300, 12), (86_400, 10_000)].into_iter().enumerate() {
+            let day = Day { date: 20260930, worked, caught, breaks: 5, perfect: 4, skipped: caught, sprints: caught / 3, reported: false };
+            let letter = Letter::new(&day);
+            let step = Step::at(letter.row_count(), 0, Some(99_999), true);
             let mut map = Pixmap::new(w, h).unwrap();
-            draw::card(&mut map, scale);
-            let texts = card_texts(&day);
-            unsafe {
-                let mut info: BITMAPINFO = zeroed();
-                info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, ..zeroed() };
-                let (dc, mut bits) = (CreateCompatibleDC(null_mut()), null_mut());
-                let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-                let old = SelectObject(dc, bitmap);
-                let out = std::slice::from_raw_parts_mut(bits as *mut u8, map.data().len());
-                let swap = |to: &mut [u8], from: &[u8]| to.chunks_exact_mut(4).zip(from.chunks_exact(4)).for_each(|(t, f)| t.copy_from_slice(&[f[2], f[1], f[0], f[3]]));
-                swap(out, map.data());
-                let before = out.to_vec();
-                write_labels(dc, out, (w as i32, h as i32), scale, &card_labels(&texts, day.grade()));
-                assert!(before != out, "something must be written");
-                swap(map.data_mut(), out);
-                SelectObject(dc, old);
-                DeleteObject(bitmap);
-                DeleteDC(dc);
-            }
-            sheet.draw_pixmap((i as u32 * w) as i32, 0, map.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+            letter.paint(&mut map, scale, step);
+            let mut written = map.clone();
+            let fits = unsafe {
+                with_labels(&map, scale, &letter.labels(step), |_, out| {
+                    written.data_mut().chunks_exact_mut(4).zip(out.chunks_exact(4)).for_each(|(to, from)| to.copy_from_slice(&[from[2], from[1], from[0], from[3]]));
+                })
+            };
+            all_fit &= fits;
+            assert!(written.data() != map.data(), "something must be written");
+            sheet.draw_pixmap((i as u32 * w) as i32, 0, written.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
         }
-        sheet.save_png("target/cards.png").unwrap();
+        sheet.save_png("target/letters.png").unwrap();
+        assert!(all_fit);
+    }
+
+    #[test]
+    fn letter_fits_any_screen() {
+        for (w, h) in [(1920, 1032), (1366, 720), (2560, 1400), (3840, 2080), (1080, 1872), (800, 560), (3440, 1400)] {
+            let (r, scale) = letter_place(&RECT { left: -w, top: 40, right: 0, bottom: 40 + h });
+            assert!(r.left >= -w && r.right <= 0 && r.top >= 40 && r.bottom <= 40 + h && scale > 0.5, "{w}x{h}");
+        }
     }
 }

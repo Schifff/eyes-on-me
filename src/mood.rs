@@ -386,14 +386,7 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
     use crate::{night, sprint};
     all.extend(night::LINES.map(|l| (l, Tone::Calm)));
     all.extend([(sprint::START, Tone::Angry), (sprint::HALFWAY, Tone::Proud), (sprint::FINISHED, Tone::Proud)]);
-    use crate::day::Grade;
-    all.extend(crate::day::lines().into_iter().map(|(l, g)| (l, match g {
-        Grade::Star | Grade::A => Tone::Proud,
-        Grade::B => Tone::Calm,
-        Grade::C => Tone::Annoyed,
-        Grade::D => Tone::Disappointed,
-        Grade::Nothing => Tone::Sad,
-    })));
+    all.extend(crate::day::lines());
     all.extend(ENOUGH_FEED.map(|l| (l, Tone::Annoyed)));
     let mut seen = std::collections::HashSet::new();
     all.retain(|l| seen.insert(l.0));
