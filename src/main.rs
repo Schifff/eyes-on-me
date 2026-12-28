@@ -1170,20 +1170,8 @@ impl App {
         let (w, h) = draw::CARD;
         let Some(mut map) = Pixmap::new((w * self.scale) as u32, (h * self.scale) as u32) else { return };
         draw::card(&mut map, self.scale);
-        let date = format!("{:02}.{:02}.{}", self.day.date % 100, self.day.date / 100 % 100, self.day.date / 10_000);
-        let rows = self.day.rows();
-        let label = |text, area, size, rgb, font, align| Label { text, area, size, rgb, font, align };
-        let mut labels = vec![
-            label("Report", [18.0, 14.0, 150.0, 44.0], 19.0, 0x3a2a4d, Font::Bold, Align::Left),
-            label(&date, [140.0, 19.0, w - 18.0, 44.0], 12.0, 0x8a7f99, Font::Normal, Align::Right),
-            label(report.grade.letter(), [w / 2.0 - 30.0, 183.0, w / 2.0 + 30.0, 232.0], 34.0, 0xd9304f, Font::Pen, Align::Middle),
-            label(report.grade.note(), [12.0, 250.0, w - 12.0, 290.0], 15.0, 0x31509e, Font::Pen, Align::Middle),
-        ];
-        for (i, (name, value)) in rows.iter().enumerate() {
-            let top = 55.0 + i as f32 * 28.0;
-            labels.push(label(name, [18.0, top, 130.0, top + 22.0], 13.0, 0x6a6080, Font::Normal, Align::Left));
-            labels.push(label(value, [110.0, top, w - 18.0, top + 22.0], 13.0, 0x3a2a4d, Font::Bold, Align::Right));
-        }
+        let texts = card_texts(&self.day);
+        let labels = card_labels(&texts, report.grade);
         let beside = (pos.0 + (55.0 * self.scale) as i32 - map.width() as i32, pos.1 + (330.0 * self.scale) as i32);
         show(self.card, &map, beside, self.scale, &labels);
         if IsWindowVisible(self.card) == 0 {
@@ -1657,29 +1645,30 @@ fn test_speed() -> f32 {
     1.0
 }
 
-/// Puts the picture on screen with real transparency.
-unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, labels: &[Label]) {
-    let (w, h) = (map.width() as i32, map.height() as i32);
-    let mut info: BITMAPINFO = zeroed();
-    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    info.bmiHeader.biWidth = w;
-    info.bmiHeader.biHeight = -h; // top row first
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
+/// The date and the rows of a report card.
+fn card_texts(day: &Day) -> (String, [(&'static str, String); 4]) {
+    (format!("{:02}.{:02}.{}", day.date % 100, day.date / 100 % 100, day.date / 10_000), day.rows())
+}
 
-    let dc = CreateCompatibleDC(null_mut());
-    let mut bits = null_mut();
-    let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-    if bitmap.is_null() {
-        DeleteDC(dc);
-        return;
+fn card_labels<'a>((date, rows): &'a (String, [(&'static str, String); 4]), grade: Grade) -> Vec<Label<'a>> {
+    let (w, _) = draw::CARD;
+    let label = |text, area, size, rgb, font, align| Label { text, area, size, rgb, font, align };
+    let mut labels = vec![
+        label("Report", [18.0, 14.0, 150.0, 44.0], 19.0, 0x3a2a4d, Font::Bold, Align::Left),
+        label(date, [140.0, 19.0, w - 18.0, 44.0], 12.0, 0x8a7f99, Font::Normal, Align::Right),
+        label(grade.letter(), [w / 2.0 - 30.0, 183.0, w / 2.0 + 30.0, 232.0], 34.0, 0xd9304f, Font::Pen, Align::Middle),
+        label(grade.note(), [12.0, 250.0, w - 12.0, 290.0], 15.0, 0x31509e, Font::Pen, Align::Middle),
+    ];
+    for (i, (name, value)) in rows.iter().enumerate() {
+        let top = 55.0 + i as f32 * 28.0;
+        labels.push(label(name, [18.0, top, 130.0, top + 22.0], 13.0, 0x6a6080, Font::Normal, Align::Left));
+        labels.push(label(value, [110.0, top, w - 18.0, top + 22.0], 13.0, 0x3a2a4d, Font::Bold, Align::Right));
     }
-    let old_bitmap = SelectObject(dc, bitmap);
-    let out = std::slice::from_raw_parts_mut(bits as *mut u8, map.data().len());
-    for (to, from) in out.chunks_exact_mut(4).zip(map.data().chunks_exact(4)) {
-        to.copy_from_slice(&[from[2], from[1], from[0], from[3]]);
-    }
+    labels
+}
 
+/// Writes texts on a picture. `out` are its pixels, as Windows sees them.
+unsafe fn write_labels(dc: HDC, out: &mut [u8], (w, h): (i32, i32), scale: f32, labels: &[Label]) {
     for label in labels.iter().filter(|l| !l.text.is_empty()) {
         let [left, top, right, bottom] = label.area.map(|v| (v * scale) as i32);
         let (weight, name) = match label.font {
@@ -1711,6 +1700,32 @@ unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, labels: &[
             }
         }
     }
+}
+
+/// Puts the picture on screen with real transparency.
+unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, labels: &[Label]) {
+    let (w, h) = (map.width() as i32, map.height() as i32);
+    let mut info: BITMAPINFO = zeroed();
+    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h; // top row first
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+
+    let dc = CreateCompatibleDC(null_mut());
+    let mut bits = null_mut();
+    let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if bitmap.is_null() {
+        DeleteDC(dc);
+        return;
+    }
+    let old_bitmap = SelectObject(dc, bitmap);
+    let out = std::slice::from_raw_parts_mut(bits as *mut u8, map.data().len());
+    for (to, from) in out.chunks_exact_mut(4).zip(map.data().chunks_exact(4)) {
+        to.copy_from_slice(&[from[2], from[1], from[0], from[3]]);
+    }
+
+    write_labels(dc, out, (w, h), scale, labels);
 
     let at = POINT { x: pos.0, y: pos.1 };
     let size = SIZE { cx: w, cy: h };
@@ -1735,5 +1750,38 @@ mod tests {
             assert!(write(dc, "Світло — 0:12", &mut area, DT_LEFT | DT_WORDBREAK) > 0);
             DeleteDC(dc);
         }
+    }
+
+    /// Also saves the cards to target/, to look at after changing them.
+    #[test]
+    fn draws_report_cards() {
+        let scale = 2.0;
+        let (w, h) = ((draw::CARD.0 * scale) as u32, (draw::CARD.1 * scale) as u32);
+        let mut sheet = Pixmap::new(w * 4, h).unwrap();
+        for (i, (worked, caught)) in [(24_000, 0), (13_000, 3), (4_500, 9), (0, 0)].into_iter().enumerate() {
+            let day = Day { date: 20261228, worked, caught, breaks: 5, perfect: 4, skipped: 1, sprints: caught / 3, reported: false };
+            let mut map = Pixmap::new(w, h).unwrap();
+            draw::card(&mut map, scale);
+            let texts = card_texts(&day);
+            unsafe {
+                let mut info: BITMAPINFO = zeroed();
+                info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, ..zeroed() };
+                let (dc, mut bits) = (CreateCompatibleDC(null_mut()), null_mut());
+                let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+                let old = SelectObject(dc, bitmap);
+                let out = std::slice::from_raw_parts_mut(bits as *mut u8, map.data().len());
+                let swap = |to: &mut [u8], from: &[u8]| to.chunks_exact_mut(4).zip(from.chunks_exact(4)).for_each(|(t, f)| t.copy_from_slice(&[f[2], f[1], f[0], f[3]]));
+                swap(out, map.data());
+                let before = out.to_vec();
+                write_labels(dc, out, (w as i32, h as i32), scale, &card_labels(&texts, day.grade()));
+                assert!(before != out, "something must be written");
+                swap(map.data_mut(), out);
+                SelectObject(dc, old);
+                DeleteObject(bitmap);
+                DeleteDC(dc);
+            }
+            sheet.draw_pixmap((i as u32 * w) as i32, 0, map.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+        }
+        sheet.save_png("target/cards.png").unwrap();
     }
 }
