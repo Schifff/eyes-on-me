@@ -259,6 +259,8 @@ struct Stage {
     chain: Option<(IDXGISwapChain1, (u32, u32))>,
     /// The scale for which the shadow is painted, while there is one
     shadow_for: Option<f32>,
+    /// Where everything was put last
+    placed: Option<((i32, i32), (u32, u32))>,
 }
 
 impl Stage {
@@ -270,7 +272,7 @@ impl Stage {
             root.AddVisual(&shadow, false, None)?;
             root.AddVisual(&her, true, &shadow)?;
             target.SetRoot(&root)?;
-            Ok(Stage { comp, _target: target, root, shadow, her, chain: None, shadow_for: None })
+            Ok(Stage { comp, _target: target, root, shadow, her, chain: None, shadow_for: None, placed: None })
         }
     }
 
@@ -380,6 +382,11 @@ pub struct Gpu {
     /// Where they are in this moment, and where they were in the last picture.
     posts: Vec<glam::Vec2>,
     posts_drawn: Vec<glam::Vec2>,
+    /// Where they were when the light last looked, and with which picture size.
+    posts_lit: Vec<glam::Vec2>,
+    lit_for: Option<(u32, u32)>,
+    /// Where the light stood then, and where she did
+    sun: (Mat4, f32),
     measured: Option<Area>,
     /// Mesh and part, in drawing order.
     order: Vec<(usize, usize)>,
@@ -579,6 +586,14 @@ struct Told {
     shader: std::cell::Cell<Option<usize>>,
 }
 
+/// The largest distance between two places of the same point
+fn furthest(a: &[glam::Vec2], b: &[glam::Vec2]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return f32::INFINITY;
+    }
+    a.iter().zip(b).map(|(a, b)| a.distance_squared(*b)).fold(0.0, f32::max).sqrt()
+}
+
 /// True if this is something new.
 fn is_news<T: PartialEq + Copy>(told: &std::cell::Cell<Option<T>>, now: T) -> bool {
     told.replace(Some(now)) != Some(now)
@@ -632,10 +647,10 @@ impl Gpu {
     /// Call it right before `draw`, which then need not look again.
     fn moved(&mut self, camera: Mat4, bones: &[[Mat4; MAX_BONES]], size: (u32, u32), full_height: f32) -> f32 {
         self.measured = Some(self.room(camera, bones, size, full_height));
-        if self.posts.len() != self.posts_drawn.len() || self.canvas.as_ref().is_none_or(|c| c.of != size) {
+        if self.canvas.as_ref().is_none_or(|c| c.of != size) {
             return f32::INFINITY;
         }
-        self.posts.iter().zip(&self.posts_drawn).map(|(a, b)| a.distance_squared(*b)).fold(0.0, f32::max).sqrt()
+        furthest(&self.posts, &self.posts_drawn)
     }
 
     /// The part of the picture that she can fill in this pose.
@@ -831,6 +846,9 @@ impl Gpu {
                 order,
                 posts: Vec::new(),
                 posts_drawn: Vec::new(),
+                posts_lit: Vec::new(),
+                lit_for: None,
+                sun: (Mat4::IDENTITY, 0.0),
                 measured: None,
                 canvas: None,
                 stage: None,
@@ -977,16 +995,22 @@ impl Gpu {
             let to: ID3D11Texture2D = chain.GetBuffer(0)?;
             self.context.ResolveSubresource(&to, 0, &canvas.smooth, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
             self.stamp(4);
+            let had_shadow = stage.shadow_for;
             stage.paint_shadow(&self.context, shadow, size)?;
             crate::journal::cost("  present", || chain.Present(0, DXGI_PRESENT(0))).ok()?;
             if new {
                 stage.her.SetContent(&chain)?;
             }
-            stage.root.SetOffsetX2(at.0 as f32)?;
-            stage.root.SetOffsetY2(at.1 as f32)?;
-            stage.her.SetOffsetX2(area.0 as f32)?;
-            stage.her.SetOffsetY2(area.1 as f32)?;
-            crate::journal::cost("  commit", || stage.comp.Commit())?;
+            // Standing in her place, only the picture is new, and Windows knows that already.
+            let place = (at, (area.0, area.1));
+            if new || had_shadow != shadow || stage.placed != Some(place) {
+                stage.root.SetOffsetX2(at.0 as f32)?;
+                stage.root.SetOffsetY2(at.1 as f32)?;
+                stage.her.SetOffsetX2(area.0 as f32)?;
+                stage.her.SetOffsetY2(area.1 as f32)?;
+                crate::journal::cost("  commit", || stage.comp.Commit())?;
+                stage.placed = Some(place);
+            }
             self.device.GetDeviceRemovedReason()
         })();
         self.stage = Some(stage);
@@ -1074,6 +1098,12 @@ impl Gpu {
     fn render(&mut self, model: &Model, camera: Mat4, light: Vec3, cheek: Vec4, bones: &[[Mat4; MAX_BONES]], size: (u32, u32), full_height: f32) -> Result<(Canvas, Area)> {
         let room = self.measured.take().unwrap_or_else(|| self.room(camera, bones, size, full_height));
         std::mem::swap(&mut self.posts, &mut self.posts_drawn);
+        // While she only breathes, her shadows move by less than a point. Then the ones from before are good enough.
+        let same_light = self.lit_for == Some(size) && (cheek.z - self.sun.1).abs() < 0.001 && furthest(&self.posts_drawn, &self.posts_lit) < 1.0;
+        if !same_light {
+            self.posts_lit.clone_from(&self.posts_drawn);
+            self.lit_for = Some(size);
+        }
         #[cfg(test)]
         let room = if self.all_of_it { (0, 0, size.0, size.1) } else { room };
         self.canvas(size, (room.2, room.3))?;
@@ -1090,34 +1120,39 @@ impl Gpu {
         unsafe {
             let light = light.normalize();
             let middle = Vec3::new(cheek.z, 0.85, 0.0);
-            let sun = Mat4::orthographic_rh(-1.05, 1.05, -1.05, 1.05, 0.1, 6.0) * Mat4::look_at_rh(middle + light * 3.0, middle, Vec3::Y);
+            if !same_light {
+                self.sun = (Mat4::orthographic_rh(-1.05, 1.05, -1.05, 1.05, 0.1, 6.0) * Mat4::look_at_rh(middle + light * 3.0, middle, Vec3::Y), cheek.z);
+            }
+            let sun = self.sun.0;
             let data = FrameData { camera, light: light.extend(0.0), cheek, sun };
             c.UpdateSubresource(&self.frame, 0, None, &data as *const _ as *const c_void, 0, 0);
             for (shape, bones) in self.shapes.iter().zip(bones) {
                 c.UpdateSubresource(&shape.bones, 0, None, bones.as_ptr() as *const c_void, 0, 0);
             }
             self.stamp(0);
-            // First what the light sees
-            c.PSSetShaderResources(4, Some(&[None]));
-            c.ClearDepthStencilView(&self.shadow_map.0, D3D11_CLEAR_DEPTH.0 as u32, 1.0, 0);
-            c.OMSetRenderTargets(None, &self.shadow_map.0);
-            c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: SHADOW_SIZE as f32, Height: SHADOW_SIZE as f32, MaxDepth: 1.0, ..Default::default() }]));
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.IASetInputLayout(&self.layout);
             c.PSSetSamplers(1, Some(&[Some(self.shadow_sampler.clone())]));
             c.OMSetDepthStencilState(&self.solid_depth, 0);
-            c.VSSetShader(&self.shadow.0, None);
-            c.RSSetState(&self.sides[1]);
             let told = Told::default();
-            for &(m, p) in &self.order {
-                let part = &model.meshes[m].parts[p];
-                let paint = &self.paints[part.material];
-                if paint.blended {
-                    continue;
+            if !same_light {
+                // First what the light sees
+                c.PSSetShaderResources(4, Some(&[None]));
+                c.ClearDepthStencilView(&self.shadow_map.0, D3D11_CLEAR_DEPTH.0 as u32, 1.0, 0);
+                c.OMSetRenderTargets(None, &self.shadow_map.0);
+                c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: SHADOW_SIZE as f32, Height: SHADOW_SIZE as f32, MaxDepth: 1.0, ..Default::default() }]));
+                c.VSSetShader(&self.shadow.0, None);
+                c.RSSetState(&self.sides[1]);
+                for &(m, p) in &self.order {
+                    let part = &model.meshes[m].parts[p];
+                    let paint = &self.paints[part.material];
+                    if paint.blended {
+                        continue;
+                    }
+                    self.set(&told, m, part.material, !paint.solid);
+                    self.set_shader(&told, (!paint.solid).then_some(&self.shadow.1[0])); // without holes only its depth matters
+                    c.DrawIndexed(part.count, part.start, 0);
                 }
-                self.set(&told, m, part.material, !paint.solid);
-                self.set_shader(&told, (!paint.solid).then_some(&self.shadow.1[0])); // without holes only its depth matters
-                c.DrawIndexed(part.count, part.start, 0);
             }
             self.stamp(1);
             c.ClearRenderTargetView(&canvas.target, &[0.0; 4]);
@@ -1511,6 +1546,34 @@ mod tests {
         assert!(PACKED.starts_with(&mark_of_source().to_le_bytes()), "SHADERS has changed. Run: cargo test pack_shaders -- --ignored");
         assert!(PROGRAMS.iter().all(|p| program(p.0, p.1, p.2).is_ok_and(|c| c.starts_with(b"DXBC"))));
         assert!(program("nothing", "vs_5_0", false).is_err());
+    }
+
+    /// Shadows that are kept for a few pictures must not be seen. Compared with fresh ones, while she stands, looks
+    /// around and begins to walk.
+    #[test]
+    fn old_shadows_look_like_new_ones() {
+        let file = include_bytes!("../model/companion.vrm");
+        let mut body = crate::body::Body::new(crate::vrm::load(file).unwrap()).unwrap();
+        let (mut kept, mut fresh) = (Gpu::new(&body.model, file, 764.0).unwrap(), Gpu::new(&body.model, file, 764.0).unwrap());
+        let (mut a, mut b) = (Pixmap::new(373, 764).unwrap(), Pixmap::new(373, 764).unwrap());
+        let (mut worst, mut reused) = (0, 0);
+        for i in 0..200 {
+            let act = crate::body::Act { time: i as f32 * 0.033, look: ((i as f32 * 0.03).sin() * 0.3, 0.1), speed: if i > 150 { (i - 150) as f32 * 0.004 } else { 0.0 }, ..crate::body::tests::ACT };
+            body.update(&act, 0.033);
+            if i < 30 {
+                continue;
+            }
+            let camera = crate::draw::camera(373.0, 764.0, body.place);
+            let light = kept.sun;
+            kept.draw(&body.model, camera, crate::draw::LIGHT, body.cheek(), &body.bones, &mut a, 764.0).unwrap();
+            reused += (kept.sun == light && kept.posts_lit != kept.posts_drawn) as u32;
+            fresh.lit_for = None;
+            fresh.draw(&body.model, camera, crate::draw::LIGHT, body.cheek(), &body.bones, &mut b, 764.0).unwrap();
+            let other = a.data().chunks_exact(4).zip(b.data().chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 20)).count();
+            worst = worst.max(other);
+        }
+        println!("shadows were kept for {reused} of 170 pictures, at most {worst} points differ by more than 20 of 255");
+        assert!(reused > 40 && worst < 150, "{reused} {worst}");
     }
 
     #[test]
