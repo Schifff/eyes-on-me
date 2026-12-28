@@ -292,6 +292,11 @@ impl Session {
         self.steps.get(self.current).map(|s| s.kind)
     }
 
+    /// She is still explaining this exercise.
+    pub fn is_explaining(&self) -> bool {
+        !self.ready
+    }
+
     /// Anything from 0 to 1.
     fn chance(&mut self) -> f32 {
         self.dice ^= self.dice << 13;

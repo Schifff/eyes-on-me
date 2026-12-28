@@ -67,6 +67,8 @@ const ANGRY_PUSH: f32 = 3.5;
 const OUT: f32 = 0.85;
 /// About this long she stands still between two small gestures.
 const GESTURE_PAUSE_MS: u64 = 25_000;
+/// Holding Esc this long puts her letter away.
+const PUT_AWAY_MS: u64 = 600;
 /// Your mouse on her face makes her talk at most this often.
 const TEASE_PAUSE_MS: u64 = 90_000;
 /// Standing quietly in her corner on battery she needs fewer pictures.
@@ -357,6 +359,8 @@ struct App {
     seconds: f32,
     talked: u64,
     locked_since: Option<u64>,
+    /// Since when you hold Esc to put the letter away.
+    put_away_since: Option<u64>,
     /// Every picture, to measure how smoothly she moves: when, checks and painting in ms, place, whether all of her is shown.
     #[cfg(debug_assertions)]
     pace: Vec<(f32, f32, f32, f32, bool, f32)>,
@@ -511,6 +515,7 @@ fn run() {
             seconds: 0.0,
             talked: 0,
             locked_since: None,
+            put_away_since: None,
             #[cfg(debug_assertions)]
             pace: Vec::new(),
             gesture: None,
@@ -1113,8 +1118,12 @@ impl App {
             self.mouse = (mouse.x, mouse.y);
             self.lively_until = self.now + 1_500;
         }
-        if self.gesture.is_some_and(|(g, since)| (self.now - since) as f32 >= g.seconds() * 1000.0) {
-            self.gesture = None;
+        if let Some((g, since)) = &mut self.gesture {
+            if self.speed != 0.0 {
+                *since = self.now; // first she arrives, or you would not see it
+            } else if (self.now - *since) as f32 >= g.seconds() * 1000.0 {
+                self.gesture = None;
+            }
         }
         if exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry || self.speech.is_some() || self.speed != 0.0 {
             self.next_gesture = self.next_gesture.max(self.now + 5_000);
@@ -1156,6 +1165,9 @@ impl App {
         };
         // To show all of her she walks out of the picture, and comes back in from there. The same on her way home.
         let wants = exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry;
+        // She finishes what she is showing you before she goes home.
+        let stays = !wants && self.full && self.gesture.is_some() && self.speed == 0.0 && self.walked > 0.0;
+        let (wants, goal) = if stays { (true, self.walked) } else { (wants, goal) };
         let out = width as f32 * OUT;
         if std::mem::take(&mut self.enters) {
             (self.walked, self.speed) = (-out, 0.0);
@@ -1186,6 +1198,8 @@ impl App {
         let (mut target, mut point) = ((mouse.x as f32, mouse.y as f32), None);
         let place = |x: f32, y: f32| Some(((x - eye_x) / pixels_per_metre, draw::height_at((y - pos.1 as f32) / self.scale)));
         match exercise {
+            // While she explains she looks at you.
+            Some(Show::Light { .. }) if self.rest.as_ref().is_some_and(|r| r.session.is_explaining()) => {}
             Some(Show::Light { at, .. }) => {
                 target = (area.left as f32 + at.0 * (area.right - area.left) as f32, area.top as f32 + at.1 * (area.bottom - area.top) as f32);
                 point = place(target.0, target.1);
@@ -1426,6 +1440,9 @@ impl App {
     }
 
     fn give_report(&mut self) {
+        if self.rest.is_some() {
+            return; // one thing at a time
+        }
         let grade = self.day.grade();
         journal::note(&format!("report: {} ({:.0} points): {:?}", grade.letter(), self.day.score(), self.day.rows().into_iter().map(|r| r.0).collect::<Vec<_>>()));
         (self.joy_until, self.pet_until) = (0, 0);
@@ -1434,8 +1451,10 @@ impl App {
 
     /// Sentence by sentence, then she praises you or sends you off.
     fn go_on_with_report(&mut self) {
-        // Esc puts the letter away.
-        if self.report.as_ref().is_some_and(|r| r.shown.is_some()) && unsafe { GetAsyncKeyState(VK_ESCAPE as i32) } < 0 {
+        // Holding Esc for a moment puts the letter away. A short press is meant for the program you are using.
+        let held = self.report.as_ref().is_some_and(|r| r.shown.is_some()) && unsafe { GetAsyncKeyState(VK_ESCAPE as i32) } < 0;
+        self.put_away_since = if held { self.put_away_since.or(Some(self.now)) } else { None };
+        if self.put_away_since.is_some_and(|since| self.now - since >= PUT_AWAY_MS) {
             self.report = None;
             journal::note("report put away with Esc");
         }
@@ -1569,7 +1588,6 @@ impl App {
             Some(News::Finished) => {
                 journal::note("sprint finished");
                 self.day.sprints += 1;
-                self.pet_until = self.now + PET_MS;
                 self.say(sprint::FINISHED);
                 self.gesture = Some((Gesture::Wink, self.now));
             }
@@ -1577,7 +1595,7 @@ impl App {
         }
         // Outside the ban, a chess game may finish before the break.
         // shortcut: any open chess page counts as a game, until the Firefox extension can see the clocks.
-        let hold = full_screen() || activity == Activity::Chess && !mood::forbidden(activity, now.wHour);
+        let hold = self.report.is_some() || full_screen() || activity == Activity::Chess && !mood::forbidden(activity, now.wHour);
         if let Some(due) = self.breaks.tick(idle, hold) {
             self.start_rest(due);
             return;
