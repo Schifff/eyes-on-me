@@ -347,8 +347,8 @@ impl Session {
                 if self.ready && self.spent - self.since >= JUMP_SECS && self.heart.is_none() {
                     self.since = self.spent;
                     let from = self.at;
-                    // Far enough that your eyes have to move
-                    while (self.at.0 - from.0).hypot(self.at.1 - from.1) < 0.33 {
+                    // Far enough that your eyes have to move, and not onto the card with her orders
+                    while (self.at.0 - from.0).hypot(self.at.1 - from.1) < 0.33 || on_card(self.at) {
                         self.at = (0.08 + 0.84 * self.chance(), 0.12 + 0.72 * self.chance());
                     }
                     let left = amount + self.extra - self.done;
@@ -551,6 +551,11 @@ impl Session {
     }
 }
 
+/// The card with her orders hangs on the left. The light needs some room around it.
+fn on_card((x, y): (f32, f32)) -> bool {
+    x < 0.36 && (0.2..0.72).contains(&y)
+}
+
 /// Where the light is after so many seconds at normal speed, as a part of the screen.
 fn place(path: Path, way: f32, aspect: f32) -> (f32, f32) {
     match path {
@@ -706,6 +711,7 @@ mod tests {
             while let Next::Go(m) = s.tick(DT, &YOU) {
                 let Show::Light { at, .. } = m.show else { panic!("no light") };
                 assert!((0.07..=0.93).contains(&at.0) && (0.11..=0.85).contains(&at.1), "{at:?}");
+                assert!(!on_card(at), "{at:?} covers her orders");
                 if let Some(old) = before.filter(|&b| b != at) {
                     let (x, y): (f32, f32) = old;
                     assert!((x - at.0).hypot(y - at.1) >= 0.33, "from {old:?} only to {at:?}");
