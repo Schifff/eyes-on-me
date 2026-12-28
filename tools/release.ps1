@@ -6,6 +6,8 @@ cmd /c "cargo test 2>&1" | Select-String '^error|panicked|FAILED|test result'
 if ($LASTEXITCODE) { throw 'the tests fail, nothing was made' }
 cmd /c "cargo build --release 2>&1" | Select-String '^(error|warning)|Finished'
 if ($LASTEXITCODE) { throw 'the build fails, nothing was made' }
+# One file must be enough on every PC, so she may not need the runtime of Microsoft C++ from outside.
+if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$PWD\target\release\eyes-on-me.exe")) -match 'VCRUNTIME140') { throw 'she needs VCRUNTIME140.dll, see .cargo\config.toml' }
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target\release\eyes-on-me.exe dist\EyesOnMe-Setup.exe -Force -ErrorAction Stop
 $file = Get-Item dist\EyesOnMe-Setup.exe
