@@ -46,16 +46,18 @@ const OPENING: [&str; 2] = ["Eight o'clock, darling. Come here, I wrote you some
 pub fn lines() -> Vec<(&'static str, crate::mood::Tone)> {
     use crate::mood::Tone;
     let mut all = Vec::new();
-    for (grade, tone) in [(Grade::Star, Tone::Happy), (Grade::A, Tone::Proud), (Grade::B, Tone::Happy), (Grade::C, Tone::Calm), (Grade::D, Tone::Calm), (Grade::Nothing, Tone::Calm)] {
+    let grades = [(Grade::Star, Tone::Proud), (Grade::A, Tone::Proud), (Grade::B, Tone::Calm), (Grade::C, Tone::Annoyed), (Grade::D, Tone::Disappointed), (Grade::Nothing, Tone::Sad)];
+    for (grade, tone) in grades {
         all.extend(grade.verdict().map(|l| (l, tone)));
+        // However the day went, she ends warmly.
         all.push((grade.wish(), if grade >= Grade::A { Tone::Proud } else { Tone::Calm }));
     }
-    all.extend(OPENING.map(|l| (l, Tone::Happy)));
-    // Every note that some day can get
+    all.extend(OPENING.map(|l| (l, Tone::Calm)));
+    // Every remark that some day can get
     for worked in [0, 600, 4_000, 12_000, 20_000] {
         for (caught, breaks, skipped) in [(0, 0, 0), (2, 0, 1), (9, 2, 1), (0, 1, 3)] {
             let rows = Day { worked, caught, breaks, skipped, sprints: 1, ..Day::default() }.rows();
-            all.extend(rows.into_iter().map(|(_, note, good)| (note, if good { Tone::Happy } else { Tone::Calm })));
+            all.extend(rows.into_iter().map(|(_, remark, good)| (remark, if good { Tone::Proud } else { Tone::Annoyed })));
         }
     }
     all
@@ -65,9 +67,9 @@ impl Grade {
     fn verdict(self) -> [&'static str; 2] {
         match self {
             Grade::Star => ["Oh, look at that. My perfect boy. I could just eat you up.", "I'm so proud, I drew you a crown. Don't get cocky."],
-            Grade::A => ["Good boy. Come here, you've earned my very best smile.", "Mm, good boy. I knew there was a reason I picked you."],
-            Grade::B => ["Mm, cute. You tried for me today. I like it when you try.", "Not bad, handsome. I saw you trying, and I liked it."],
-            Grade::C => ["Hmm. You're lucky you're so cute. And lucky you're mine.", "My sweet troublemaker. What am I going to do with you?"],
+            Grade::A => ["Good boy. Come here, you've earned my very best smile.", "Good boy. I knew there was a reason I picked you."],
+            Grade::B => ["Cute. You tried for me today. I like it when you try.", "Not bad, handsome. I saw you trying, and I liked it."],
+            Grade::C => ["You're lucky you're so cute. And lucky you're mine.", "My sweet troublemaker. What am I going to do with you?"],
             Grade::D => ["Oh, darling. Is that all? Good thing I love you anyway.", "You were a handful today. Still mine, though. Always mine."],
             Grade::Nothing => ["You didn't work today? Then I hope you missed me, at least.", "No work at all? I hope you rested. And thought about me."],
         }
@@ -137,19 +139,15 @@ impl Day {
         if self.grade() == Grade::Nothing { 0.0 } else { self.score() }
     }
 
-    pub fn verdict(&self) -> &'static str {
-        self.grade().verdict()[self.date as usize % 2]
-    }
-
-    /// She reads her letter to you: exactly what it says, line by line.
+    /// What she tells you: something about every row of her letter, and then what she thinks of you.
     pub fn speech(&self) -> Vec<(Part, &'static str)> {
         let mut say = vec![(Part::Opening, OPENING[self.date as usize % 2])];
         say.extend(self.rows().into_iter().enumerate().map(|(i, (_, note, _))| (Part::Row(i), note)));
-        say.extend([(Part::Verdict, self.verdict()), (Part::Closing, self.grade().wish())]);
+        say.extend([(Part::Verdict, self.grade().verdict()[self.date as usize % 2]), (Part::Closing, self.grade().wish())]);
         say
     }
 
-    /// The rows of her letter: what you did, what she thinks of it, and whether it earns a full heart.
+    /// The rows of her letter: what you did, what she says about it, and whether it earns a full heart.
     pub fn rows(&self) -> Vec<(String, &'static str, bool)> {
         let (hours, minutes) = (self.worked / 3600, self.worked / 60 % 60);
         let times = |n: u32| match n {
@@ -164,7 +162,7 @@ impl Day {
                 0 => (format!("You worked {worked} for me"), "Playing hard to get, are we?", false),
                 1..=2 => (format!("You worked {worked} for me"), "I could watch you for longer, you know.", false),
                 3..=4 => (format!("You worked {worked} for me"), "You're handsome when you concentrate.", true),
-                _ => (format!("You worked {worked} for me"), "Mmm. That's my man.", true),
+                _ => (format!("You worked {worked} for me"), "That's my man.", true),
             },
             match self.caught {
                 0 => ("You looked at nobody but me".to_string(), "Exactly how I like it.", true),

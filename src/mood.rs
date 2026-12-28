@@ -200,7 +200,7 @@ pub const ENOUGH_FEED: [&str; 1] = ["Enough scrolling. If you need something to 
 pub const CANNOT_CLOSE: &str = "I can't close this one. So you will. Be a good boy.";
 pub const RULE_LEARNED: &str = "Fine, you win this one. Don't get used to it.";
 pub const THINK_ABOUT_IT: &str = "Leaving me? Cute. Think for 5 minutes, then ask nicely.";
-pub const NOT_PRIVATE: &str = "Careful: this PC lets screen shares see me!";
+pub const NOT_PRIVATE: &str = "Careful. Screen shares can see me on this computer!";
 pub const HELLO: &str = "There you are. I was getting bored without you. Let's work.";
 pub const NEW_DANCE: &str = "A new dance? Watch closely. And close your mouth, darling.";
 pub const BREAK_ESCAPED: &str = "Running away from me? You have 5 minutes. I'll find you.";
@@ -365,8 +365,8 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
             all.extend(lines(mood, activity).iter().map(|&l| (l, tone(mood))));
         }
     }
-    all.extend(CLOSED.map(|l| (l, Tone::Annoyed)));
-    all.extend(TOUCHED.map(|l| (l, Tone::Happy)));
+    all.extend(CLOSED.map(|l| (l, Tone::Angry)));
+    all.extend(TOUCHED.map(|l| (l, Tone::Proud)));
     all.extend(NOT_LEARNING.map(|l| (l, Tone::Annoyed)));
     all.extend(SESSION_PRAISE.map(|p| (p.1, Tone::Happy)));
     // The shop is not recorded while it is closed.
@@ -417,7 +417,7 @@ fn lines(mood: Mood, activity: Activity) -> &'static [&'static str] {
             "Good boy. See how easy it is to do as I say?",
             "That's my breadwinner. Don't blush, keep working.",
             "You're so handsome when you do as you're told.",
-            "Mm. I could get used to you behaving like this.",
+            "I could get used to you behaving like this.",
         ],
         (Mood::Happy, _) => &[
             "Sit up straight. I want something nice to look at.",
@@ -433,9 +433,9 @@ fn lines(mood: Mood, activity: Activity) -> &'static [&'static str] {
 
 /// When your mouse rests on her face.
 pub const TOUCHED: [&str; 5] = [
-    "Hey. Did I say you could touch? ...Fine. Keep going.",
+    "Hey. Did I say you could touch? Fine. Keep going.",
     "You can't keep your hands off me, can you?",
-    "Mm, nice try. Work first, cuddles later.",
+    "Nice try. Work first, cuddles later.",
     "Careful, darling. I bite.",
     "Are you blushing? I'm not blushing. You are.",
 ];
@@ -443,6 +443,17 @@ pub const TOUCHED: [&str; 5] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The voice spells such words letter by letter: "em em em".
+    #[test]
+    fn says_only_real_words() {
+        for (line, _) in all_lines() {
+            for word in line.split(|c: char| !c.is_alphabetic() && c != '\'').filter(|w| w.len() > 1) {
+                assert!(word.to_lowercase().chars().any(|c| "aeiouy".contains(c)), "{word} in {line:?}");
+            }
+            assert!(!line.contains("..") && !line.contains(':'), "{line:?}");
+        }
+    }
 
     #[test]
     fn recognises_apps_and_pages() {
