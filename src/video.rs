@@ -7,7 +7,7 @@ use std::{collections::HashMap, ptr::{null, null_mut}, sync::{mpsc::{channel, Re
 use windows::Win32::{
     Foundation::HWND,
     System::{Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED}, Variant::VARIANT},
-    UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationValuePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_InvokePatternId, UIA_IsOffscreenPropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_ValuePatternId},
+    UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationValuePattern, PropertyConditionFlags_MatchSubstring, TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_InvokePatternId, UIA_IsOffscreenPropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_ValuePatternId},
 };
 use windows_sys::{core::w, Win32::Networking::WinHttp::*};
 
@@ -262,10 +262,11 @@ fn fits(page: &Shown, title: &str) -> bool {
 fn close_shown_tab(tools: &IUIAutomation, window: isize, spot: &str) -> Closing {
     let find = || unsafe {
         let root = tools.ElementFromHandle(HWND(window as _)).ok()?;
-        let class = |name: &str| tools.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from(name)).ok();
+        // Tabs can have more classes, for example those in a container like the one for Facebook and Instagram.
+        let class = |name: &str| tools.CreatePropertyConditionEx(UIA_ClassNamePropertyId, &VARIANT::from(name), PropertyConditionFlags_MatchSubstring).ok();
         let selected = tools.CreatePropertyCondition(UIA_SelectionItemIsSelectedPropertyId, &VARIANT::from(true)).ok()?;
         let tab = root.FindFirst(TreeScope_Descendants, &tools.CreateAndCondition(&class("tabbrowser-tab")?, &selected).ok()?).ok()?;
-        let button = tab.FindFirst(TreeScope_Descendants, &class("tab-close-button close-icon")?).ok()?;
+        let button = tab.FindFirst(TreeScope_Descendants, &class("tab-close-button")?).ok()?;
         Some((tab, button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).ok()?))
     };
     // First the button, then the last look: in between you could have changed to another tab.
@@ -273,18 +274,24 @@ fn close_shown_tab(tools: &IUIAutomation, window: isize, spot: &str) -> Closing 
     let Some(page) = shown_page(tools, window) else { return Closing::NotYet };
     let title = window_title(window);
     if !fits(&page, &title) {
+        crate::journal::trace(|| format!("    not pressed: page {:?} in window {title:?}", page.name));
         return Closing::NotYet;
     }
     if !is_same_spot(&page.address, spot) {
         return Closing::Gone;
     }
-    let Some((tab, button)) = found else { return Closing::NotYet };
+    let Some((tab, button)) = found else {
+        crate::journal::trace(|| "    not pressed: no selected tab with a button".into());
+        return Closing::NotYet;
+    };
     unsafe {
         let still_selected = tab.GetCurrentPropertyValue(UIA_SelectionItemIsSelectedPropertyId).is_ok_and(|v| bool::try_from(&v).unwrap_or(false));
         let name = tab.CurrentName().map(|n| n.to_string()).unwrap_or_default();
         // A counter may have changed since. While a page loads, its tab is called something else.
         let same_tab = mood::page_title(&name) == mood::page_title(&page.name) || mood::is_title_of(&title, &name) || page.name.is_empty();
-        if !still_selected || !same_tab || button.Invoke().is_err() {
+        let pressed = still_selected && same_tab && button.Invoke().is_ok();
+        if !pressed {
+            crate::journal::trace(|| format!("    not pressed: selected {still_selected}, same tab {same_tab} ({name:?} for {:?})", page.name));
             return Closing::NotYet;
         }
     }
@@ -532,7 +539,9 @@ impl Work {
         let whole = window_title(question.window);
         let title = mood::page_title(&whole);
         let certain = page.as_ref().is_some_and(|p| fits(p, &whole));
-        if page.is_some() && !certain && tried < TRIES {
+        // A new tab is called differently in the title for as long as it is open.
+        let tries = if page.as_ref().is_some_and(|p| p.address.starts_with("about:")) { 4 } else { TRIES };
+        if page.is_some() && !certain && tried < tries {
             crate::journal::trace(|| format!("  window {:x} is changing: page {:?} in {title:?}", question.window, page.as_ref().map(|p| &p.name)));
             self.again.push((Order::Look(question), tried + 1));
             return None;

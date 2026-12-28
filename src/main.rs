@@ -43,7 +43,7 @@ use video::{Page, Question, Scout, Seen};
 use voice::Speech;
 use std::sync::{atomic::{AtomicBool, Ordering::Relaxed}, mpsc, Arc, Mutex};
 use std::time::Instant;
-use std::{cell::RefCell, collections::{HashMap, HashSet}, fs, io, path::PathBuf, mem::{size_of, zeroed}, ptr::{null, null_mut}};
+use std::{cell::RefCell, collections::HashMap, fs, io, path::PathBuf, mem::{size_of, zeroed}, ptr::{null, null_mut}};
 use tiny_skia::Pixmap;
 use windows_sys::{
     core::w,
@@ -108,6 +108,8 @@ const GUARD_MS: u64 = 200;
 const GUARD_ALL_MS: u64 = 1_000;
 /// One window is not told to close a tab more often than this.
 const CLOSE_AGAIN_MS: u64 = 400;
+/// So long she uses the keyboard after the button of a tab did not work.
+const BY_KEYBOARD_MS: u64 = 3_000;
 /// Pause after closing something, so that a slow browser is not told twice and loses another tab.
 const CLOSE_PAUSE_MS: u64 = 1_500;
 /// How long she stays angry after she had to close something.
@@ -359,7 +361,7 @@ struct App {
     next_guard_all: u64,
     /// When a window was told to close its tab, and whether that only works with the keyboard there.
     closing: HashMap<isize, u64>,
-    by_keyboard: HashSet<isize>,
+    by_keyboard: HashMap<isize, u64>,
     scout: Scout,
     /// The page in front, as she last saw it.
     seen: HashMap<isize, Seen>,
@@ -527,7 +529,7 @@ fn run() {
             next_guard: 0,
             next_guard_all: 0,
             closing: HashMap::new(),
-            by_keyboard: HashSet::new(),
+            by_keyboard: HashMap::new(),
             scout: Scout::start({
                 let thread = GetCurrentThreadId();
                 move || {
@@ -1700,8 +1702,8 @@ impl App {
         }
     }
 
-    /// Takes in what the scout has found out, and says about which windows.
-    fn hear(&mut self) -> Vec<isize> {
+    /// Takes in what the scout has found out, and acts on it at once.
+    unsafe fn hear(&mut self) {
         let mut about = Vec::new();
         while let Ok(reply) = self.scout.replies.try_recv() {
             match reply {
@@ -1712,7 +1714,7 @@ impl App {
                     self.seen.insert(window, Seen::hear(before, answer, self.now));
                 }
                 video::Reply::NotClosed(window) => {
-                    self.by_keyboard.insert(window);
+                    self.by_keyboard.insert(window, self.now);
                     self.closing.remove(&window);
                 }
             }
@@ -1722,18 +1724,19 @@ impl App {
             self.seen.retain(|&w, _| unsafe { IsWindow(w as HWND) } != 0);
             self.asked.retain(|&w, _| unsafe { IsWindow(w as HWND) } != 0);
             self.closing.retain(|&w, _| unsafe { IsWindow(w as HWND) } != 0);
-            self.by_keyboard.retain(|&w| unsafe { IsWindow(w as HWND) } != 0);
+            self.by_keyboard.retain(|&w, _| unsafe { IsWindow(w as HWND) } != 0);
         }
-        about
+        if self.may_guard() {
+            let front = GetForegroundWindow();
+            about.into_iter().for_each(|w| self.guard(w as HWND, w as HWND == front));
+        }
     }
 
     /// Something has changed: looks at once instead of waiting for the next round.
     unsafe fn look_around(&mut self) {
         self.now = self.clock.1 + self.clock.0.elapsed().as_millis() as u64;
-        let mut changed = CHANGED.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
-        changed.extend(self.hear());
-        changed.sort_unstable();
-        changed.dedup();
+        self.hear();
+        let changed = CHANGED.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
         if self.may_guard() {
             let front = GetForegroundWindow();
             self.guard(front, true);
@@ -1921,6 +1924,8 @@ impl App {
         if self.closing.get(&id).is_some_and(|&when| self.now.saturating_sub(when) < CLOSE_AGAIN_MS) {
             return; // it has just been told
         }
+        // The button did not work just now. The keyboard only reaches the window in front.
+        let by_keyboard = in_front && self.by_keyboard.get(&id).is_some_and(|&when| self.now.saturating_sub(when) < BY_KEYBOARD_MS);
         let closed = if mood::must_close(front.exe(), hour) {
             close_program(front.exe())
         } else if !mood::forbidden(activity, hour) {
@@ -1931,7 +1936,7 @@ impl App {
             return; // the page is being read
         } else if browser && !in_front && !self.seen.get(&id).is_some_and(|s| s.answer.certain && s.answer.visible) {
             return; // behind other windows it does not disturb
-        } else if let Some(address) = self.seen.get(&id).filter(|s| browser && s.answer.certain && !self.by_keyboard.contains(&id)).map(|s| s.answer.address.clone()) {
+        } else if let Some(address) = self.seen.get(&id).filter(|s| browser && s.answer.certain && !by_keyboard).map(|s| s.answer.address.clone()) {
             self.scout.close(id, &address);
             true
         } else if browser {
@@ -1947,7 +1952,7 @@ impl App {
         };
         journal::trace(|| format!("told window {id:x} to close: {closed}"));
         // Ctrl+W hits whatever is there, so a slow browser must not be told twice.
-        let pause = if self.by_keyboard.contains(&id) { CLOSE_PAUSE_MS - CLOSE_AGAIN_MS } else { 0 };
+        let pause = if by_keyboard { CLOSE_PAUSE_MS - CLOSE_AGAIN_MS } else { 0 };
         self.closing.insert(id, self.now + pause);
         let what = if browser { mood::page_title(&front.title) } else { front.exe().to_string() };
         if !self.offences.is_new(&what, self.now) {
