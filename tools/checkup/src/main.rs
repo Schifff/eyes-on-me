@@ -574,7 +574,7 @@ fn load(report: &mut Report, root: &Path) {
         let by_thread: Vec<String> = by_thread.iter().take(5).map(|(used, name)| format!("{name} {used:.0}")).collect();
         report.add("load", format!("processor {when}"), Outcome::Info, format!("{cycles:.0} million cycles a second: {}", by_thread.join(", ")));
     };
-    with_her(report, "load", root, "", &[NOON, CALM], |report, her| {
+    with_her(report, "load", root, "", &[NOON, CALM, ("TEST_TRACE", "1")], |report, her| {
         std::thread::sleep(Duration::from_secs(12)); // her greeting is over
         measure(report, her, "in her corner", 10);
         let mut firefox = match Firefox::new(root) {
@@ -591,7 +591,7 @@ fn load(report: &mut Report, root: &Path) {
         }
         report.check("load", "still running well", her.is_alive(), "");
     });
-    with_her(report, "load", root, "21000 0 6 5 0 0 0", &[("TEST_HOUR", "20")], |report, her| {
+    with_her(report, "load", root, "21000 0 6 5 0 0 0", &[("TEST_HOUR", "20"), ("TEST_TRACE", "1")], |report, her| {
         pc::wait(Duration::from_secs(20), || { pc::nudge(); std::thread::sleep(Duration::from_millis(200)); her.shows("FocusCompanionLight", "Report") });
         measure(report, her, "at full height with the letter", 12);
     });

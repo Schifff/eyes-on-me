@@ -201,11 +201,23 @@ struct Screen {
 
 impl Screen {
     fn new(window: HWND) -> Screen {
-        let ((pictures, to_show), (done, used)) = (mpsc::sync_channel(1), mpsc::channel());
+        let ((pictures, to_show), (done, used)) = (mpsc::sync_channel::<(Pixmap, (i32, i32), f32, Option<String>)>(1), mpsc::channel());
         let window = window as isize;
         named("screen", move || {
+            let mut sheet: Option<Sheet> = None;
             for (map, pos, scale, text) in to_show {
-                let text: Option<String> = text;
+                let size = (map.width(), map.height());
+                // With words beside her it is a rare picture, and those take the long way.
+                if text.is_none() {
+                    sheet = sheet.filter(|s| s.size == size).or_else(|| unsafe { Sheet::new(size) });
+                    if let Some(sheet) = &mut sheet {
+                        let part = journal::cost("filled", || filled(&map));
+                        journal::cost("copy", || unsafe { sheet.take(&map, part) });
+                        journal::cost("show", || unsafe { put_on_screen(window as HWND, sheet.dc, part, pos, (part[0], part[1])) });
+                        let _ = done.send(map);
+                        continue;
+                    }
+                }
                 let words = text.as_ref().map(|text| Label { text, area: draw::TEXT_BOX, size: 14.0, rgb: 0x3a2a4d, font: Font::Bold, align: Align::Middle, turn: 0.0 });
                 unsafe { show(window as HWND, &map, pos, scale, words.as_slice()) };
                 let _ = done.send(map);
@@ -2491,6 +2503,54 @@ unsafe fn with_labels(map: &Pixmap, scale: f32, labels: &[Label], then: impl FnO
     with_part(map, [0, 0, map.width() as usize, map.height() as usize], scale, labels, then)
 }
 
+/// A picture as Windows wants it, kept for the next one. Asking for a new one 60 times a second costs more than
+/// painting on it. Only the thread that shows her keeps one.
+struct Sheet {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    size: (u32, u32),
+}
+
+impl Sheet {
+    unsafe fn new(size: (u32, u32)) -> Option<Sheet> {
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = size.0 as i32;
+        info.bmiHeader.biHeight = -(size.1 as i32); // top row first
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let (dc, mut bits) = (CreateCompatibleDC(null_mut()), null_mut());
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        Some(Sheet { dc, bitmap, old: SelectObject(dc, bitmap), bits: bits as *mut u8, size })
+    }
+
+    /// Takes over a part of a picture of the same size. The rest stays as it was.
+    unsafe fn take(&mut self, map: &Pixmap, [left, top, right, bottom]: [usize; 4]) {
+        GdiFlush(); // Windows may still be reading the picture before
+        let row = self.size.0 as usize * 4;
+        let out = std::slice::from_raw_parts_mut(self.bits, row * self.size.1 as usize);
+        for (to, from) in out.chunks_exact_mut(row).zip(map.data().chunks_exact(row)).take(bottom).skip(top) {
+            copy_row(&mut to[left * 4..right * 4], &from[left * 4..right * 4]);
+        }
+    }
+}
+
+impl Drop for Sheet {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
 /// The same for a part of the picture. Labels need all of it.
 unsafe fn with_part(map: &Pixmap, [left, top, right, bottom]: [usize; 4], scale: f32, labels: &[Label], then: impl FnOnce(HDC, &[u8])) -> bool {
     let (w, h) = ((right - left) as i32, (bottom - top) as i32);
@@ -2565,15 +2625,18 @@ unsafe fn with_part(map: &Pixmap, [left, top, right, bottom]: [usize; 4], scale:
 unsafe fn show(hwnd: HWND, map: &Pixmap, pos: (i32, i32), scale: f32, labels: &[Label]) {
     // The empty space around her would be more work than she is.
     let part = if labels.is_empty() { filled(map) } else { [0, 0, map.width() as usize, map.height() as usize] };
+    with_part(map, part, scale, labels, |dc, _| unsafe { put_on_screen(hwnd, dc, part, pos, (0, 0)) });
+}
+
+/// `part` is what is shown of the whole picture, and `from` is where that lies on the bitmap.
+unsafe fn put_on_screen(hwnd: HWND, dc: HDC, part: [usize; 4], pos: (i32, i32), from: (usize, usize)) {
     let [left, top, right, bottom] = part.map(|v| v as i32);
-    with_part(map, part, scale, labels, |dc, _| {
-        let at = POINT { x: pos.0 + left, y: pos.1 + top };
-        let size = SIZE { cx: right - left, cy: bottom - top };
-        let from = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-        SetWorldTransform(dc, &XFORM { eM11: 1.0, eM12: 0.0, eM21: 0.0, eM22: 1.0, eDx: 0.0, eDy: 0.0 });
-        UpdateLayeredWindow(hwnd, null_mut(), &at, &size, dc, &from, 0, &blend, ULW_ALPHA);
-    });
+    let at = POINT { x: pos.0 + left, y: pos.1 + top };
+    let size = SIZE { cx: right - left, cy: bottom - top };
+    let from = POINT { x: from.0 as i32, y: from.1 as i32 };
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    SetWorldTransform(dc, &XFORM { eM11: 1.0, eM12: 0.0, eM21: 0.0, eM22: 1.0, eDx: 0.0, eDy: 0.0 });
+    UpdateLayeredWindow(hwnd, null_mut(), &at, &size, dc, &from, 0, &blend, ULW_ALPHA);
 }
 
 #[cfg(test)]
