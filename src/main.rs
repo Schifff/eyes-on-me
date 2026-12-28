@@ -106,6 +106,10 @@ const LONGEST_VIDEO: u32 = 45 * 60;
 const GUARD_MS: u64 = 200;
 /// And how often in the other windows that you can see. Mostly Windows tells her earlier.
 const GUARD_ALL_MS: u64 = 1_000;
+/// How often she goes through the tabs that you do not see.
+const SWEEP_MS: u64 = 3_000;
+/// She waits this long for news about a hidden tab before she tries again.
+const SWEEP_AGAIN_MS: u64 = 15_000;
 /// One window is not told to close a tab more often than this.
 const CLOSE_AGAIN_MS: u64 = 400;
 /// So long she uses the keyboard after the button of a tab did not work.
@@ -234,10 +238,10 @@ unsafe fn is_open(window: HWND) -> bool {
     IsWindowVisible(window) != 0 && IsIconic(window) == 0
 }
 
-/// All open browser windows.
+/// All browser windows, also those that are minimised.
 unsafe fn browser_windows() -> Vec<HWND> {
     unsafe extern "system" fn each(window: HWND, list: LPARAM) -> i32 {
-        if is_open(window) && is_browser_window(window) {
+        if IsWindowVisible(window) != 0 && is_browser_window(window) {
             (*(list as *mut Vec<HWND>)).push(window);
         }
         1
@@ -359,6 +363,9 @@ struct App {
     breaks_taken: usize,
     next_guard: u64,
     next_guard_all: u64,
+    next_sweep: u64,
+    /// Hidden tabs that are being closed, by window and name, and since when.
+    swept: HashMap<(isize, String), u64>,
     /// When a window was told to close its tab, and whether that only works with the keyboard there.
     closing: HashMap<isize, u64>,
     by_keyboard: HashMap<isize, u64>,
@@ -528,6 +535,8 @@ fn run() {
             breaks_taken: if cfg!(debug_assertions) { std::env::var("TEST_TURN").ok().and_then(|n| n.parse().ok()).unwrap_or(0) } else { 0 },
             next_guard: 0,
             next_guard_all: 0,
+            next_sweep: 0,
+            swept: HashMap::new(),
             closing: HashMap::new(),
             by_keyboard: HashMap::new(),
             scout: Scout::start({
@@ -637,6 +646,21 @@ fn run() {
         }
         // Let go of the graphics card while its helper threads still run, or the program never ends.
         APP.set(None);
+    }
+}
+
+/// What a tab is that you do not see. Only what is certain counts: your own rules, sites that are known, and videos.
+fn judge_hidden(page: &Page, title: &str, rules: &Rules, lessons: &Lessons) -> Activity {
+    let allowed = |yes: bool| if yes { Activity::Work } else { Activity::Fun };
+    match page {
+        Page::Video(v) => allowed(rules.get(&rules::channel(&v.channel)).unwrap_or_else(|| video::may_stay(page, title, lessons))),
+        Page::Site(site, _) => match mood::known_site(site) {
+            Some(Activity::YouTube) => Activity::Work, // the start page only matters while you scroll there
+            Some(known) => known,
+            None if sites::is_institution(site) => Activity::Work,
+            None => allowed(rules.get(&rules::site(site)).unwrap_or(!sites::is_known_fun(site))),
+        },
+        _ => Activity::Work,
     }
 }
 
@@ -1713,6 +1737,20 @@ impl App {
                     let before = self.seen.remove(&window);
                     self.seen.insert(window, Seen::hear(before, answer, self.now));
                 }
+                video::Reply::Tabs(window, tabs) => {
+                    if self.may_guard() {
+                        self.sweep(window, tabs);
+                    }
+                }
+                video::Reply::Hidden(window, name, done) => {
+                    let name = mood::page_title(&name);
+                    if done {
+                        let shown = describe(window as HWND).title;
+                        let private = mood::title_for_diary(&shown) != shown;
+                        journal::note(&format!("closed in the background: {}", if private { "(a private window)" } else { &name }));
+                    }
+                    self.swept.remove(&(window, name));
+                }
                 video::Reply::NotClosed(window) => {
                     self.by_keyboard.insert(window, self.now);
                     self.closing.remove(&window);
@@ -1760,6 +1798,30 @@ impl App {
             for window in browser_windows().into_iter().filter(|&w| w != front) {
                 self.guard(window, false);
             }
+        }
+        if self.now >= self.next_sweep && mood::is_working_hour(local_time().wHour) {
+            self.next_sweep = self.now + SWEEP_MS;
+            for window in browser_windows().into_iter().filter(|&w| describe(w).is_browser()) {
+                self.scout.sweep(window as isize);
+            }
+        }
+    }
+
+    /// Closes the banned ones among tabs that you do not see. That happens quietly: they may still be there from
+    /// yesterday evening.
+    unsafe fn sweep(&mut self, window: isize, tabs: Vec<(String, String, Page)>) {
+        let hour = local_time().wHour;
+        self.swept.retain(|_, when| self.now - *when < SWEEP_AGAIN_MS);
+        let tried = self.swept.clone(); // two of the same name may go in one round
+        for (name, address, page) in tabs {
+            // The one you see is closed by `guard`, and she has something to say about it.
+            let seen = self.seen.get(&window).is_some_and(|s| s.answer.visible && video::is_same_spot(&s.answer.address, &address));
+            let key = (window, mood::page_title(&name));
+            if seen || tried.contains_key(&key) || !mood::forbidden(judge_hidden(&page, &key.1, &self.rules, &self.lessons), hour) {
+                continue;
+            }
+            self.swept.insert(key, self.now);
+            self.scout.close_hidden(window, name, address);
         }
     }
 
@@ -1906,6 +1968,9 @@ impl App {
             return; // other programs only matter while you use them
         }
         let id = window as isize;
+        if browser && self.swept.keys().any(|(w, name)| *w == id && mood::is_title_of(&front.title, name)) {
+            return; // she is just closing this one herself, you have not opened it
+        }
         let guessed = self.guessed.clone();
         let activity = self.judge(&front);
         journal::trace(|| format!("window {id:x} front {in_front} {activity:?} {} | {}", front.exe(), front.title.chars().take(50).collect::<String>()));
@@ -2444,6 +2509,18 @@ mod tests {
             assert!(DestroyIcon(icon) != 0);
         }
         draw::icon(256).unwrap().save_png("target/icon.png").unwrap();
+    }
+
+    #[test]
+    fn hidden_tabs_are_judged_only_when_certain() {
+        let (rules, lessons) = (Rules::default(), Lessons::default());
+        let site = |host: &str| judge_hidden(&Page::Site(host.into(), None), "Some title", &rules, &lessons);
+        assert_eq!([site("x.com"), site("discord.com"), site("chess.com"), site("twitch.tv")], [Activity::Social, Activity::Social, Activity::Chess, Activity::Fun]);
+        for harmless in ["youtube.com", "moodle.ruhr-uni-bochum.de", "github.com", "amazon.de", "reddit.com", "example.org"] {
+            assert!(!mood::forbidden(site(harmless), 12), "{harmless}");
+        }
+        assert_eq!(judge_hidden(&Page::Local, "Discord", &rules, &lessons), Activity::Work);
+        assert_eq!(judge_hidden(&Page::Unknown, "Instagram", &rules, &lessons), Activity::Work);
     }
 
     #[test]

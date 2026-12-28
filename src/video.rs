@@ -7,7 +7,7 @@ use std::{collections::HashMap, ptr::{null, null_mut}, sync::{mpsc::{channel, Re
 use windows::Win32::{
     Foundation::HWND,
     System::{Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED}, Variant::VARIANT},
-    UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationValuePattern, PropertyConditionFlags_MatchSubstring, TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_InvokePatternId, UIA_IsOffscreenPropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_ValuePatternId},
+    UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationValuePattern, PropertyConditionFlags_MatchSubstring, TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_InvokePatternId, UIA_IsOffscreenPropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId, UIA_ValuePatternId},
 };
 use windows_sys::{core::w, Win32::Networking::WinHttp::*};
 
@@ -321,6 +321,95 @@ fn close_shown_tab(tools: &IUIAutomation, window: isize, spot: &str) -> Closing 
     Closing::Done
 }
 
+/// All tabs of a window whose page is known for certain, as name and address. A tab only says its name, so tabs and
+/// pages are matched by that. If there is any doubt whose page it is, the tab is left out.
+fn match_tabs(tabs: &[String], pages: &[(String, String)]) -> Vec<Option<String>> {
+    let pages: Vec<(String, &String)> = pages.iter().map(|(name, address)| (mood::page_title(name), address)).collect();
+    let names: Vec<String> = tabs.iter().map(|t| mood::page_title(t)).collect();
+    let find = |name: &String| {
+        let same: Vec<&String> = pages.iter().filter(|(n, _)| n == name).map(|(_, a)| *a).collect();
+        // A tab that has not been loaded yet has no page. Then there are more tabs than pages with this name.
+        let sure = !name.is_empty() && same.len() == names.iter().filter(|n| *n == name).count() && same.iter().all(|a| *a == same[0] || is_same_spot(a, same[0]));
+        sure.then(|| same[0].clone())
+    };
+    names.iter().map(find).collect()
+}
+
+/// The tabs of a window, each with its address if that is certain.
+fn all_tabs(tools: &IUIAutomation, window: isize) -> Option<Vec<(IUIAutomationElement, String, String)>> {
+    unsafe {
+        let root = tools.ElementFromHandle(HWND(window as _)).ok()?;
+        let all = |condition: &IUIAutomationCondition| {
+            let found = root.FindAll(TreeScope_Descendants, condition).ok()?;
+            Some((0..found.Length().ok()?).filter_map(|i| found.GetElement(i).ok()).collect::<Vec<_>>())
+        };
+        let kind = |id: i32| tools.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id)).ok();
+        let class = tools.CreatePropertyConditionEx(UIA_ClassNamePropertyId, &VARIANT::from("tabbrowser-tab"), PropertyConditionFlags_MatchSubstring).ok()?;
+        let tabs: Vec<_> = all(&tools.CreateAndCondition(&kind(UIA_TabItemControlTypeId.0)?, &class).ok()?)?.into_iter().filter_map(|t| Some((t.CurrentName().ok()?.to_string(), t))).collect();
+        let address = |p: &IUIAutomationElement| Some(p.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?.CurrentValue().ok()?.to_string());
+        let pages: Vec<_> = all(&kind(UIA_DocumentControlTypeId.0)?)?.iter().filter_map(|p| Some((p.CurrentName().ok()?.to_string(), address(p).unwrap_or_default()))).collect();
+        let names: Vec<String> = tabs.iter().map(|t| t.0.clone()).collect();
+        let matched = match_tabs(&names, &pages);
+        Some(tabs.into_iter().zip(matched).filter_map(|((name, tab), address)| Some((tab, name, address?))).collect())
+    }
+}
+
+/// You have not touched anything for so long, so changing tabs for a moment does not disturb you.
+const HANDS_OFF_MS: u32 = 3_000;
+
+/// You are using this window at the moment.
+fn is_in_use(window: isize) -> bool {
+    use windows_sys::Win32::{System::SystemInformation::GetTickCount, UI::{Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO}, WindowsAndMessaging::GetForegroundWindow}};
+    unsafe {
+        let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        GetForegroundWindow() as isize == window && (GetLastInputInfo(&mut last) == 0 || GetTickCount().wrapping_sub(last.dwTime) < HANDS_OFF_MS)
+    }
+}
+
+/// Presses the close button of a tab that you do not see. Everything is matched again just before. Narrow tabs only
+/// have a button while they are selected, so then this tab is selected for a moment, and yours again after that.
+fn close_hidden_tab(tools: &IUIAutomation, window: isize, name: &str, spot: &str) -> Closing {
+    let class = |name: &str| unsafe { tools.CreatePropertyConditionEx(UIA_ClassNamePropertyId, &VARIANT::from(name), PropertyConditionFlags_MatchSubstring).ok() };
+    let button = |tab: &IUIAutomationElement| unsafe { tab.FindFirst(TreeScope_Descendants, &class("tab-close-button")?).ok()?.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).ok() };
+    let is_selected = |tab: &IUIAutomationElement| unsafe { tab.GetCurrentPropertyValue(UIA_SelectionItemIsSelectedPropertyId).is_ok_and(|v| bool::try_from(&v).unwrap_or(false)) };
+    let select = |tab: &IUIAutomationElement| unsafe { tab.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok_and(|p| p.Select().is_ok()) };
+    let Some(tabs) = all_tabs(tools, window) else { return Closing::NotYet };
+    let Some((tab, ..)) = tabs.into_iter().find(|(_, n, a)| mood::page_title(n) == mood::page_title(name) && is_same_spot(a, spot)) else { return Closing::Gone };
+    let how_many = || unsafe { tools.ElementFromHandle(HWND(window as _)).ok()?.FindAll(TreeScope_Descendants, &class("tabbrowser-tab")?).ok()?.Length().ok() };
+    let before = how_many();
+    // Firefox closes the tab a moment later. It only counts, and yours is only selected again, once the tab is gone.
+    let press = |button: IUIAutomationInvokePattern| {
+        let pressed = unsafe { button.Invoke() }.is_ok();
+        let gone = pressed && (0..25).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            how_many() < before // None once the whole window is gone
+        });
+        if gone { Closing::Done } else { Closing::NotYet }
+    };
+    if let Some(button) = button(&tab) {
+        return press(button);
+    }
+    if is_in_use(window) {
+        return Closing::NotYet;
+    }
+    let yours = || unsafe {
+        let selected = tools.CreatePropertyCondition(UIA_SelectionItemIsSelectedPropertyId, &VARIANT::from(true)).ok()?;
+        tools.ElementFromHandle(HWND(window as _)).ok()?.FindFirst(TreeScope_Descendants, &tools.CreateAndCondition(&class("tabbrowser-tab")?, &selected).ok()?).ok()
+    };
+    // Without knowing where to go back to, nothing is changed.
+    let Some(yours) = yours().filter(|_| select(&tab)) else { return Closing::NotYet };
+    let mut done = Closing::NotYet;
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(15));
+        if let Some(button) = button(&tab).filter(|_| is_selected(&tab)) {
+            done = press(button);
+            break;
+        }
+    }
+    select(&yours);
+    done
+}
+
 /// The address in the address bar of a browser window.
 fn address(tools: &IUIAutomation, window: isize) -> Option<String> {
     unsafe {
@@ -375,6 +464,10 @@ pub struct Answer {
 
 pub enum Reply {
     Page(Answer),
+    /// All tabs of a window whose page is certain: the window, and name, address and page of each.
+    Tabs(isize, Vec<(String, String, Page)>),
+    /// Whether a hidden tab with this name was closed. If not, it can be tried again.
+    Hidden(isize, String, bool),
     /// The tab could not be closed without the keyboard.
     NotClosed(isize),
 }
@@ -507,6 +600,9 @@ fn window_title(window: isize) -> String {
 enum Order {
     Look(Question),
     Close { window: isize, address: String },
+    /// Which tabs there are, also those you do not see.
+    Sweep(isize),
+    CloseHidden { window: isize, name: String, address: String },
     /// Something that was looked up on the internet has arrived.
     Video(String, Option<Video>),
     Site(String, Option<About>),
@@ -555,6 +651,24 @@ const AGAIN_AFTER: Duration = Duration::from_millis(25);
 const TRIES: u32 = 24;
 
 impl Work {
+    /// What a tab in the background shows, if that is known without asking its site.
+    fn hidden_page(&mut self, address: &str) -> Option<Page> {
+        if let Some(id) = video_id(address) {
+            let (orders, name) = (self.orders.clone(), id.to_string());
+            let known = self.videos.get(id, move || {
+                std::thread::spawn(move || {
+                    let video = fetch(&name);
+                    orders.send(Order::Video(name, video))
+                });
+            });
+            return known.flatten().map(Page::Video);
+        }
+        match place(address) {
+            Place::Site(host) => Some(Page::Site(host.to_string(), None)),
+            _ => None,
+        }
+    }
+
     /// None if the answer has to wait.
     fn look(&mut self, question: Question, tried: u32) -> Option<Answer> {
         crate::journal::trace(|| format!("  begins to read window {:x}", question.window));
@@ -664,6 +778,23 @@ impl Scout {
                                 wake();
                             }
                         }
+                        Order::Sweep(window) => {
+                            let tabs = work.tools.as_ref().and_then(|t| all_tabs(t, window)).unwrap_or_default();
+                            // A video that is still unknown is looked up now and judged in the next round.
+                            let known: Vec<_> = tabs.into_iter().filter_map(|(_, name, address)| Some((name, work.hidden_page(&address)?)).map(|(n, p)| (n, address, p))).collect();
+                            if !known.is_empty() {
+                                let _ = reply.send(Reply::Tabs(window, known));
+                                wake();
+                            }
+                        }
+                        Order::CloseHidden { window, name, address } => {
+                            let done = work.tools.as_ref().map_or(Closing::NotYet, |t| close_hidden_tab(t, window, &name, &address));
+                            crate::journal::trace(|| format!("  hidden tab in window {window:x}: {done:?}"));
+                            if done != Closing::Gone {
+                                let _ = reply.send(Reply::Hidden(window, name, done == Closing::Done));
+                                wake();
+                            }
+                        }
                         Order::Video(id, video) => {
                             work.videos.found.insert(id, Some((video.map(Arc::new), Instant::now())));
                             looks.extend(work.waiting.drain(..).map(|q| (q, 0)));
@@ -693,6 +824,15 @@ impl Scout {
         let _ = self.orders.send(Order::Look(question));
     }
 
+    /// Asks for all tabs of a window.
+    pub fn sweep(&self, window: isize) {
+        let _ = self.orders.send(Order::Sweep(window));
+    }
+
+    pub fn close_hidden(&self, window: isize, name: String, address: String) {
+        let _ = self.orders.send(Order::CloseHidden { window, name, address });
+    }
+
     /// Closes the tab with this address, if it is still the one you see.
     pub fn close(&self, window: isize, address: &str) {
         let _ = self.orders.send(Order::Close { window, address: address.to_string() });
@@ -717,6 +857,22 @@ mod tests {
         assert_eq!(arrived, end);
         assert_eq!(read_page(std::str::from_utf8(&page[..arrived]).unwrap()).unwrap().title, "A");
         assert!(!has_video(b"", &mut 0) && !has_video(b"no video here};var ", &mut 0));
+    }
+
+    #[test]
+    fn hidden_tabs_are_only_matched_without_doubt() {
+        let run = |tabs: &[&str], pages: &[(&str, &str)]| match_tabs(&tabs.iter().map(|t| t.to_string()).collect::<Vec<_>>(), &pages.iter().map(|(n, a)| (n.to_string(), a.to_string())).collect::<Vec<_>>());
+        let (x, insta, local) = ("https://x.com/home", "https://www.instagram.com/", "http://localhost:8123/Instagram.html");
+        assert_eq!(run(&["Mail", "(3) Startseite / X"], &[("Mail", "http://localhost/m"), ("(4) Startseite / X", x)]), [Some("http://localhost/m".into()), Some(x.to_string())]);
+        // Two real ones may both go.
+        assert_eq!(run(&["Instagram", "Instagram"], &[("Instagram", insta), ("Instagram", "https://www.instagram.com/reels/")]), [Some(insta.to_string()), Some(insta.to_string())]);
+        // A project of the same name, loaded or not, protects both.
+        assert_eq!(run(&["Instagram", "Instagram"], &[("Instagram", insta), ("Instagram", local)]), [None, None]);
+        assert_eq!(run(&["Instagram", "Instagram"], &[("Instagram", insta)]), [None, None]);
+        // An advertisement inside a page can have a page of its own.
+        assert_eq!(run(&["News"], &[("News", "https://news.example.com"), ("Instagram", insta)]), [Some("https://news.example.com".into())]);
+        assert_eq!(run(&["News"], &[("Instagram", insta)]), [None]);
+        assert_eq!(run(&["", "New"], &[("", x)]), [None, None]);
     }
 
     #[test]
