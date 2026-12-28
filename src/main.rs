@@ -1173,7 +1173,7 @@ impl App {
             self.in_call = journal::cost(" microphone", || in_call()) || self.is_serious();
             self.show_in_call &= self.in_call;
             let mut power: SYSTEM_POWER_STATUS = zeroed();
-            self.on_battery = GetSystemPowerStatus(&mut power) != 0 && power.ACLineStatus == 0;
+            self.on_battery = GetSystemPowerStatus(&mut power) != 0 && power.ACLineStatus == 0 && !(cfg!(debug_assertions) && std::env::var_os("TEST_PLUGGED").is_some());
             self.silent = journal::cost(" sound", voice::is_silent); // you may switch the sound off while she talks
         }
         if self.now >= self.next_second {

@@ -7,9 +7,10 @@ use std::{ffi::c_void, mem::size_of};
 use tiny_skia::Pixmap;
 use windows::{
     core::{s, Result, PCSTR},
-    Win32::Graphics::{Direct3D::{Fxc::*, *}, Direct3D11::*, Dxgi::Common::*},
+    Win32::Graphics::{Direct3D::*, Direct3D11::*, Dxgi::Common::*},
 };
 
+#[cfg(test)]
 const SHADERS: &str = r#"
 cbuffer Frame : register(b0) { float4x4 camera; float4 light; float4 cheek; float4x4 sun; };
 cbuffer Look : register(b1) { float4 color; float4 shade; float4 outline; float cutoff; float shift; float toony; float width; float blushes; float kind; float2 unused; float4 shine; float4 part; };
@@ -317,7 +318,47 @@ fn made<T>(slot: Option<T>) -> Result<T> {
     slot.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
 }
 
-fn compile(entry: PCSTR, target: PCSTR, solid: bool) -> Result<ID3DBlob> {
+/// Every program for the card: its name, its kind, and whether it is the quick one for pictures without holes.
+const PROGRAMS: [(&str, &str, bool); 11] = [
+    ("body_vertex", "vs_5_0", false),
+    ("body_pixel", "ps_5_0", false),
+    ("body_pixel", "ps_5_0", true),
+    ("outline_vertex", "vs_5_0", false),
+    ("outline_pixel", "ps_5_0", false),
+    ("outline_pixel", "ps_5_0", true),
+    ("shadow_vertex", "vs_5_0", false),
+    ("shadow_pixel", "ps_5_0", false),
+    ("shadow_pixel", "ps_5_0", true),
+    ("holes_pixel", "ps_5_0", false),
+    ("holes_pixel", "ps_5_0", true),
+];
+
+/// All of them, already compiled, because that takes two seconds. First a mark of the source they were made from, then
+/// each with its length. After changing SHADERS: cargo test pack_shaders -- --ignored
+static PACKED: &[u8] = include_bytes!("../model/shaders.bin");
+
+#[cfg(test)]
+fn mark_of_source() -> u64 {
+    SHADERS.bytes().filter(|b| *b != b'\r').fold(0xcbf29ce484222325, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+}
+
+fn program(entry: &str, target: &str, solid: bool) -> Result<&'static [u8]> {
+    let wanted = PROGRAMS.iter().position(|p| *p == (entry, target, solid));
+    let mut rest = PACKED.get(8..).unwrap_or_default();
+    let mut next = || {
+        let (len, more) = rest.split_first_chunk::<4>()?;
+        let (code, more) = more.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+        rest = more;
+        Some(code)
+    };
+    made(wanted.and_then(|i| (0..=i).map(|_| next()).last().flatten()))
+}
+
+#[cfg(test)]
+fn compile(entry: &str, target: &str, solid: bool) -> Result<ID3DBlob> {
+    use windows::Win32::Graphics::Direct3D::Fxc::*;
+    let (entry, target) = (format!("{entry}\0"), format!("{target}\0"));
+    let (entry, target) = (PCSTR(entry.as_ptr()), PCSTR(target.as_ptr()));
     let words = [D3D_SHADER_MACRO { Name: s!("SOLID"), Definition: s!("1") }, D3D_SHADER_MACRO::default()];
     let (mut code, mut errors) = (None, None);
     unsafe {
@@ -326,6 +367,7 @@ fn compile(entry: PCSTR, target: PCSTR, solid: bool) -> Result<ID3DBlob> {
     made(code)
 }
 
+#[cfg(test)]
 fn bytes(blob: &ID3DBlob) -> &[u8] {
     unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }
 }
@@ -488,20 +530,20 @@ impl Gpu {
             D3D11CreateDevice(None, driver, Default::default(), D3D11_CREATE_DEVICE_SINGLETHREADED, Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
             let (device, context) = (made(device)?, made(context)?);
 
-            let shaders = |vertex: PCSTR, pixel: PCSTR| -> Result<_> {
-                let solid = compile(pixel, s!("ps_5_0"), true)?;
-                let (vertex, pixel) = (compile(vertex, s!("vs_5_0"), false)?, compile(pixel, s!("ps_5_0"), false)?);
-                let (mut v, mut p, mut q) = (None, None, None);
-                device.CreatePixelShader(bytes(&solid), None, Some(&mut q))?;
-                device.CreateVertexShader(bytes(&vertex), None, Some(&mut v))?;
-                device.CreatePixelShader(bytes(&pixel), None, Some(&mut p))?;
-                Ok(((made(v)?, [made(p)?, made(q)?]), vertex))
+            let shaders = |vertex: &str, pixel: &str| -> Result<_> {
+                let mut v = None;
+                device.CreateVertexShader(program(vertex, "vs_5_0", false)?, None, Some(&mut v))?;
+                let pixel = |solid| {
+                    let mut p = None;
+                    device.CreatePixelShader(program(pixel, "ps_5_0", solid)?, None, Some(&mut p))?;
+                    made(p)
+                };
+                Ok((made(v)?, [pixel(false)?, pixel(true)?]))
             };
-            let (body, code) = shaders(s!("body_vertex"), s!("body_pixel"))?;
-            let (outline, _) = shaders(s!("outline_vertex"), s!("outline_pixel"))?;
-
-            let (shadow, _) = shaders(s!("shadow_vertex"), s!("shadow_pixel"))?;
-            let (depth_only, _) = shaders(s!("body_vertex"), s!("holes_pixel"))?;
+            let body = shaders("body_vertex", "body_pixel")?;
+            let outline = shaders("outline_vertex", "outline_pixel")?;
+            let shadow = shaders("shadow_vertex", "shadow_pixel")?;
+            let depth_only = shaders("body_vertex", "holes_pixel")?;
             let shadow_map = {
                 let desc = D3D11_TEXTURE2D_DESC { Width: SHADOW_SIZE, Height: SHADOW_SIZE, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_R16_TYPELESS, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BindFlags: (D3D11_BIND_DEPTH_STENCIL.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, ..Default::default() };
                 let (mut map, mut write, mut read) = (None, None, None);
@@ -523,7 +565,7 @@ impl Gpu {
                     element(s!("JOINTS"), DXGI_FORMAT_R16G16B16A16_UINT, std::mem::offset_of!(Vertex, joints)),
                     element(s!("WEIGHTS"), DXGI_FORMAT_R32G32B32A32_FLOAT, std::mem::offset_of!(Vertex, weights)),
                 ],
-                bytes(&code),
+                program("body_vertex", "vs_5_0", false)?,
                 Some(&mut layout),
             )?;
 
@@ -1192,6 +1234,26 @@ mod tests {
             assert!((0.8..1.4).contains(&(far / (centimetre * i as f32))), "{far} after {i} cm");
         }
         assert_eq!(gpu.moved(camera(0.0), &bones, (300, 400), 500.0), f32::INFINITY, "another size");
+    }
+
+    /// Writes model/shaders.bin. Run with: cargo test pack_shaders -- --ignored
+    #[test]
+    #[ignore = "writes a file"]
+    fn pack_shaders() {
+        let mut out = mark_of_source().to_le_bytes().to_vec();
+        for (entry, target, solid) in PROGRAMS {
+            let code = compile(entry, target, solid).unwrap();
+            out.extend((bytes(&code).len() as u32).to_le_bytes());
+            out.extend(bytes(&code));
+        }
+        std::fs::write("model/shaders.bin", out).unwrap();
+    }
+
+    #[test]
+    fn the_packed_shaders_are_up_to_date() {
+        assert!(PACKED.starts_with(&mark_of_source().to_le_bytes()), "SHADERS has changed. Run: cargo test pack_shaders -- --ignored");
+        assert!(PROGRAMS.iter().all(|p| program(p.0, p.1, p.2).is_ok_and(|c| c.starts_with(b"DXBC"))));
+        assert!(program("nothing", "vs_5_0", false).is_err());
     }
 
     #[test]
