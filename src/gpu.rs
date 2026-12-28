@@ -193,7 +193,7 @@ const SHRINK_AFTER: u32 = 900;
 
 /// In steps, so that breathing does not change the size.
 fn room_for(needed: u32) -> u32 {
-    (needed + 24).next_multiple_of(64)
+    (needed + 8).next_multiple_of(32)
 }
 
 /// So many pictures after a change the driver is asked to give memory back.
@@ -250,7 +250,8 @@ struct Canvas {
     smooth: ID3D11Texture2D,
     target: ID3D11RenderTargetView,
     depth: ID3D11DepthStencilView,
-    plain: ID3D11Texture2D,
+    /// Missing where the card shares its memory with the processor: then the result lands in `readable` at once.
+    plain: Option<ID3D11Texture2D>,
     /// One is filled by the card while the other one is read.
     readable: [ID3D11Texture2D; 2],
     /// Which one is filled next, and what is in the other one: the size of the picture, and where in it she is.
@@ -390,7 +391,7 @@ fn outposts(mesh: &Mesh) -> Vec<Vertex> {
 }
 
 /// In metres
-const CUBE: f32 = 0.02;
+const CUBE: f32 = 0.012;
 
 /// A part of the picture: left, top, width and height.
 type Area = (u32, u32, u32, u32);
@@ -628,13 +629,26 @@ impl Gpu {
             self.device.CreateRenderTargetView(&smooth, None, Some(&mut target))?;
             self.device.CreateDepthStencilView(&depth, None, Some(&mut depth_view))?;
         }
+        let shared = || self.shared_picture(width, height);
+        let readable = match shared() {
+            Ok(first) => Some([first, shared()?]),
+            Err(_) => None,
+        };
+        let direct = readable.is_some();
+        let readable = match readable {
+            Some(readable) => readable,
+            None => {
+                let staging = || texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0);
+                [staging()?, staging()?]
+            }
+        };
         self.canvas = Some(Canvas {
             width,
             height,
             target: made(target)?,
             depth: made(depth_view)?,
-            plain: texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_DEFAULT, 0)?,
-            readable: [texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0)?, texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0)?],
+            plain: if direct { None } else { Some(texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_DEFAULT, 0)?) },
+            readable,
             turn: 0,
             waiting: None,
             of,
@@ -643,6 +657,34 @@ impl Gpu {
             smooth,
         });
         Ok(())
+    }
+
+    /// A picture that both the card and the processor can reach. Only cards without memory of their own have that.
+    fn shared_picture(&self, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+        use windows::core::Interface;
+        let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+        unsafe {
+            self.device.CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &mut options as *mut _ as *mut c_void, size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS2>() as u32)?;
+            if !options.UnifiedMemoryArchitecture.as_bool() || !options.MapOnDefaultTextures.as_bool() {
+                return Err(windows::Win32::Foundation::E_NOTIMPL.into());
+            }
+            let desc = D3D11_TEXTURE2D_DESC1 {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0, // rows can only lie one after the other if no shader reads them
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+                TextureLayout: D3D11_TEXTURE_LAYOUT_ROW_MAJOR,
+            };
+            let mut out = None;
+            self.device.cast::<ID3D11Device3>()?.CreateTexture2D1(&desc, None, Some(&mut out))?;
+            made(out)?.cast()
+        }
     }
 
     /// Replaces the points of a mesh, after the face has changed.
@@ -763,8 +805,11 @@ impl Gpu {
                 }
             }
             self.stamp(3);
-            c.ResolveSubresource(&canvas.plain, 0, &canvas.smooth, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
-            c.CopyResource(&canvas.readable[canvas.turn], &canvas.plain);
+            let result = &canvas.readable[canvas.turn];
+            c.ResolveSubresource(canvas.plain.as_ref().unwrap_or(result), 0, &canvas.smooth, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+            if let Some(plain) = &canvas.plain {
+                c.CopyResource(result, plain);
+            }
             self.stamp(4);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             let before = canvas.waiting.filter(|w| self.ahead && w.0 == size);
@@ -919,7 +964,7 @@ mod tests {
                 }
             }
             let middle: Vec<f64> = times.iter_mut().map(|t| { t.sort_by(f64::total_cmp); t[t.len() / 2] }).collect();
-            println!("  canvas {:?}", gpu.canvas.as_ref().map(|c| (c.width, c.height)));
+            println!("  canvas {:?}", gpu.canvas.as_ref().map(|c| (c.width, c.height, if c.plain.is_none() { "without a copy" } else { "with a copy" })));
             println!("{height}: shadows {:.2} | clear {:.2} | her {:.2} | resolve and copy {:.2} | all {:.2} ms", middle[0], middle[1], middle[2], middle[3], middle.iter().sum::<f64>());
         }
         for (i, m) in body.model.materials.iter().enumerate() {
