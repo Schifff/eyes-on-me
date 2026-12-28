@@ -403,6 +403,32 @@ fn settings(report: &mut Report, root: &Path) {
         check_app(report, "settings", &plain, "Discord.exe", true, " at 21:00, when you work until 22:00");
         check_app(report, "settings", &plain, "LucasR.exe", false, " (chess) at 21:00, when it is allowed from 12:00");
     });
+    let own = "discord = allowed\nchess = banned\nx = allowed\nsite example.com = banned\nsite chess.com = for work\napp notes.exe = banned\napp code.exe = until 11\ngames = allowed\n";
+    let shop = root.join("target/checkup/steamapps/common/Some Quest");
+    with_her(report, "settings", root, "", &[("TEST_HOUR", "10"), CALM, ("SETTINGS", own)], |report, _| {
+        check_app(report, "settings", &plain, "Discord.exe", false, ", which you have allowed,");
+        check_app(report, "settings", &plain, "LucasR.exe", true, " (chess), banned all day,");
+        check_app(report, "settings", &plain, "Notes.exe", true, ", which you have banned yourself,");
+        check_app(report, "settings", &plain, "Code.exe", true, " at 10:00, banned until 11:00,");
+        check_app(report, "settings", &shop, "SomeQuest.exe", false, ", when games are allowed,");
+        let Ok(mut firefox) = Firefox::new(root) else { return report.add("settings", "your own sites", Outcome::Skipped, "no Firefox") };
+        let Ok(window) = firefox.window(&format!("{}/Mail", firefox.here)) else { return report.check("settings", "Firefox opens", false, "") };
+        for (address, goes) in [("https://example.com", true), ("https://www.instagram.com", true), ("https://x.com", false), ("https://www.chess.com", false), ("https://example.org", false)] {
+            twice(report, "settings", &format!("{} {}", short(address), if goes { "is closed" } else { "may stay" }), || {
+                let before = firefox.tabs(window).len();
+                pc::to_front(window);
+                firefox.tab(address);
+                pc::wait(Duration::from_secs(10), || firefox.tabs(window).len() > before).ok_or("the tab was never seen")?;
+                let gone = pc::wait(Duration::from_millis(if goes { 12_000 } else { 4_000 }), || firefox.tabs(window).len() <= before);
+                match (gone, goes) {
+                    (Some(t), true) => Ok(format!("after {} ms", t.as_millis())),
+                    (None, false) => Ok("still there".into()),
+                    (Some(t), false) => Err(format!("was closed after {} ms", t.as_millis())),
+                    (None, true) => Err("stayed open".into()),
+                }
+            });
+        }
+    });
     // An hour of work would start the break at once here.
     with_her(report, "settings", root, "", &[NOON, CALM, ("TEST_BREAK", "0"), ("SETTINGS", "eye breaks = off\nlong breaks = off\n")], |report, her| {
         let begins = pc::wait(Duration::from_secs(6), || her.wrote("break: "));
@@ -412,6 +438,7 @@ fn settings(report: &mut Report, root: &Path) {
     with_her(report, "settings", root, "", &[NOON, CALM], |report, her| {
         const TAB: u16 = 9;
         const SPACE: u16 = 32;
+        const RETURN: u16 = 13;
         const RIGHT: u16 = 39;
         const ESCAPE: u16 = 27;
         let find = || pc::windows("FocusCompanionSettings").into_iter().find(|&w| pc::process_of(w) == her.pid() && pc::is_visible(w));
@@ -423,7 +450,7 @@ fn settings(report: &mut Report, root: &Path) {
         std::thread::sleep(Duration::from_millis(400));
         report.check("settings", "a second one is never opened", pc::windows("FocusCompanionSettings").len() == 1, "");
         check_app(report, "settings", &plain, "Discord.exe", true, " before anything is changed");
-        (0..today).for_each(|_| pc::key(window, TAB));
+        (0..today + 2).for_each(|_| pc::key(window, TAB)); // behind the names of the two pages
         pc::key(window, SPACE);
         let saved = pc::wait(Duration::from_secs(2), || her.settings().lines().next() == Some(free.trim_end()));
         report.check("settings", "today is switched off and saved", saved.is_some(), her.settings().lines().next().unwrap_or("nothing").to_string());
@@ -433,6 +460,18 @@ fn settings(report: &mut Report, root: &Path) {
         (today..7).for_each(|_| pc::key(window, TAB)); // to the first number: when work begins
         pc::key(window, RIGHT);
         report.check("settings", "the arrows change a number", her.settings().contains("work from = 9"), "");
+        // The other page: a program of your own
+        (0..8).for_each(|_| pc::key(window, 38)); // up, to the name of the second page
+        pc::key(window, SPACE);
+        pc::type_text(window, "Notes");
+        pc::key(window, RETURN);
+        let added = pc::wait(Duration::from_secs(2), || her.settings().contains("app notes.exe = banned"));
+        report.check("settings", "a program that you type is added", added.is_some(), "");
+        check_app(report, "settings", &plain, "Notes.exe", true, " after adding it");
+        pc::type_text(window, "firefox.exe");
+        pc::key(window, RETURN);
+        report.check("settings", "Firefox itself cannot be banned", !her.settings().contains("firefox"), "");
+        pc::type_text(window, "\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}");
         // Everything once, forwards, wherever it stands
         (0..60).for_each(|i| pc::key(window, if i % 2 == 0 { TAB } else { SPACE }));
         report.check("settings", "pressing everything does no harm", her.is_alive() && pc::is_there(window), "");

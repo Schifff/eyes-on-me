@@ -84,6 +84,13 @@ pub fn key(window: Window, key: u16) {
     std::thread::sleep(Duration::from_millis(60));
 }
 
+pub fn type_text(window: Window, text: &str) {
+    for c in text.encode_utf16() {
+        unsafe { PostMessageW(window as HWND, WM_CHAR, c as WPARAM, 0) };
+    }
+    std::thread::sleep(Duration::from_millis(150));
+}
+
 /// 0 is Monday.
 pub fn weekday() -> usize {
     unsafe {
