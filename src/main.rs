@@ -356,6 +356,7 @@ struct App {
     last_picture: Instant,
     seconds: f32,
     talked: u64,
+    locked_since: Option<u64>,
     /// Every picture, to measure how smoothly she moves: when, checks and painting in ms, place, whether all of her is shown.
     #[cfg(debug_assertions)]
     pace: Vec<(f32, f32, f32, f32, bool, f32)>,
@@ -509,6 +510,7 @@ fn run() {
             last_picture: Instant::now(),
             seconds: 0.0,
             talked: 0,
+            locked_since: None,
             #[cfg(debug_assertions)]
             pace: Vec::new(),
             gesture: None,
@@ -1032,6 +1034,14 @@ impl App {
         while let Ok(answer) = self.scout.answers.try_recv() {
             self.seen = Some(Seen { window: answer.window, title: answer.title, page: answer.page, when: self.now });
         }
+        if LOCKED.load(Relaxed) {
+            self.wait_until_unlocked();
+            return;
+        }
+        if let Some(since) = self.locked_since.take() {
+            // Your eyes had a rest from the screen.
+            self.breaks.away(((self.now - since) / 1000) as u32);
+        }
         let visible = !self.is_hidden();
         if visible != self.visible {
             self.visible = visible;
@@ -1041,13 +1051,8 @@ impl App {
         if !visible {
             self.next_watch = self.now + 1000;
             self.end_rest();
-            // A call interrupts the report as well. She starts again afterwards.
-            if self.report.take().is_some() {
-                self.day.reported = false;
-                journal::note("report interrupted");
-            }
-            ShowWindow(self.heart, SW_HIDE);
-            ShowWindow(self.card, SW_HIDE);
+            self.lively = false;
+            self.interrupt_report();
             self.last_tick = self.now;
             if self.speech.take().is_some() {
                 voice::silence();
@@ -1121,12 +1126,6 @@ impl App {
         }
         let acts = self.gesture.is_some() || exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry || self.speech.is_some() || self.full || self.walked != 0.0;
         self.lively = acts || self.now < self.lively_until;
-        if LOCKED.load(Relaxed) {
-            // Nothing is painted. Whatever she was doing goes on where it was afterwards.
-            self.lively = false;
-            self.last_picture = Instant::now();
-            return;
-        }
         if !self.lively && self.now - self.last_tick < SAVING_FRAME_MS && self.on_battery {
             return;
         }
@@ -1373,12 +1372,38 @@ impl App {
         self.now < self.hidden_until || (self.in_call && !self.show_in_call)
     }
 
+    /// A call or a locked PC interrupts the report. She starts again afterwards.
+    unsafe fn interrupt_report(&mut self) {
+        if self.report.take().is_some() {
+            self.day.reported = false;
+            journal::note("report interrupted");
+        }
+        ShowWindow(self.heart, SW_HIDE);
+        ShowWindow(self.card, SW_HIDE);
+    }
+
+    /// Nobody is there: she paints nothing, says nothing and begins nothing. An eye break goes on afterwards.
+    unsafe fn wait_until_unlocked(&mut self) {
+        self.locked_since.get_or_insert(self.now);
+        self.lively = false;
+        self.next_watch = self.now + 1000;
+        self.last_tick = self.now;
+        self.last_picture = Instant::now();
+        if let Some(rest) = &mut self.rest {
+            rest.last = self.now;
+        }
+        self.interrupt_report();
+        if self.speech.take().is_some() {
+            voice::silence();
+        }
+    }
+
     /// Bedtime. Also works while she is hidden.
     unsafe fn watch_the_clock(&mut self) {
         let now = local_time();
         self.day.turn_page(now.wYear as u32 * 10_000 + now.wMonth as u32 * 100 + now.wDay as u32);
         // She waits until you are there to hear it.
-        if self.day.is_due(now.wHour) && self.rest.is_none() && self.report.is_none() && !self.is_hidden() && idle_secs() < 30 && !full_screen() {
+        if self.day.is_due(now.wHour) && self.rest.is_none() && self.report.is_none() && !self.is_hidden() && !LOCKED.load(Relaxed) && idle_secs() < 30 && !full_screen() {
             self.day.reported = true;
             let _ = fs::write(day_path(), self.day.write());
             self.give_report();
@@ -1989,7 +2014,7 @@ impl App {
     }
 
     fn speak(&mut self, text: &str) {
-        if self.is_hidden() {
+        if self.is_hidden() || LOCKED.load(Relaxed) {
             return;
         }
         self.speech = voice::say(text, self.now);
