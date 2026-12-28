@@ -386,7 +386,8 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
         (NEW_DANCE, Tone::Happy),
         (BREAK_ESCAPED, Tone::Sad),
     ]);
-    all.extend(crate::exercise::LINES.map(|(l, annoyed)| (l, if annoyed { Tone::Annoyed } else if [crate::exercise::PERFECT, crate::exercise::DONE].contains(&l) { Tone::Proud } else { Tone::Calm })));
+    let ends = [0, 1].into_iter().map(|turn| crate::exercise::verdict(0, turn)).collect::<Vec<_>>();
+    all.extend(crate::exercise::lines().into_iter().map(|(l, annoyed)| (l, if annoyed { Tone::Annoyed } else if ends.contains(&l) { Tone::Proud } else { Tone::Calm })));
     use crate::{night, sprint};
     all.extend(night::LINES.map(|l| (l, Tone::Calm)));
     all.extend([(sprint::START, Tone::Angry), (sprint::HALFWAY, Tone::Proud), (sprint::FINISHED, Tone::Proud)]);

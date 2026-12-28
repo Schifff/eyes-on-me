@@ -29,7 +29,7 @@ use apps::{Apps, Clue, Verdict};
 use brain::Lessons;
 use body::{Act, Body, Gesture, DANCES};
 use breaks::{Breaks, Due};
-use exercise::{Kind, Moment, Next, Session, Show, You};
+use exercise::{Glow, Moment, Next, Session, Show, Side, You};
 use day::{Day, Grade, Part};
 use draw::{Align, Font, Label};
 use gpu::Gpu;
@@ -276,6 +276,13 @@ struct Rest {
     started: u64,
     last: u64,
     escape_since: Option<u64>,
+    /// What stands on her card, and what is already on the screen.
+    orders: draw::Orders,
+    shown: Option<draw::Orders>,
+    /// How the light looks, and since when.
+    glow: (Glow, u64),
+    /// The arrow key that was down in the last tick.
+    arrow: Option<Side>,
     /// The space bar or mouse button was down in the last tick.
     tapping: bool,
     next_keyboard: u64,
@@ -296,6 +303,8 @@ struct App {
     card: HWND,
     /// The heart and the stamp on the letter.
     heart: HWND,
+    /// The card with her orders in a break.
+    orders: HWND,
     /// Shows the light to follow during a break.
     light: HWND,
     /// Short breaks so far, so that they take turns.
@@ -383,8 +392,6 @@ struct App {
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-    /// What is written on the dark screen: what to do, and how much is left.
-    static NOTICE: RefCell<(String, String)> = const { RefCell::new((String::new(), String::new())) };
 }
 
 fn main() {
@@ -436,13 +443,15 @@ fn run() {
         assert!(!card.is_null(), "could not create the report card");
         let heart = CreateWindowExW(style, light_class.lpszClassName, w!("Heart"), WS_POPUP, 0, 0, 0, 0, curtain, null_mut(), instance, null());
         assert!(!heart.is_null(), "could not create the heart");
+        let orders = CreateWindowExW(style, light_class.lpszClassName, w!("Orders"), WS_POPUP, 0, 0, 0, 0, curtain, null_mut(), instance, null());
+        assert!(!orders.is_null(), "could not create the card with her orders");
 
         let scale = fitting_scale(&work_area());
         let companion = load();
         let body = vrm::load(HER).and_then(Body::new).expect("the model is built in and tested");
         // You see her, but screen shares, recordings and screenshots do not. Debug builds stay
         // capturable, so the drawing can be checked with a screenshot.
-        let private = cfg!(debug_assertions) || [hwnd, curtain, light, card, heart].iter().all(|&w| SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE) != 0);
+        let private = cfg!(debug_assertions) || [hwnd, curtain, light, card, heart, orders].iter().all(|&w| SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE) != 0);
         let now = GetTickCount64();
         #[cfg(debug_assertions)]
         let breaks = std::env::var("TEST_BREAK").ok().and_then(|n| n.parse().ok()).map_or_else(Breaks::default, Breaks::due);
@@ -458,6 +467,7 @@ fn run() {
             report: None,
             card,
             heart,
+            orders,
             light,
             breaks_taken: 0,
             next_guard: 0,
@@ -609,17 +619,6 @@ unsafe extern "system" fn on_curtain_message(hwnd: HWND, msg: u32, wp: WPARAM, l
             DrawTextW(dc, w!("Emergency? Hold Esc for 10 seconds."), -1, &mut area, DT_LEFT | DT_TOP | DT_SINGLELINE);
             SelectObject(dc, old);
             DeleteObject(font);
-            NOTICE.with_borrow(|(what, left)| {
-                let mut area = notice_area(hwnd);
-                for (text, size, color) in [(what, size * 7 / 4, 0x00f5ecf0), (left, size * 4, 0x0066c0f5)] {
-                    let font = CreateFontW(-size, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, CLEARTYPE_QUALITY as _, 0, w!("Segoe UI"));
-                    let old = SelectObject(dc, font);
-                    SetTextColor(dc, color);
-                    area.top += write(dc, text, &mut area, DT_LEFT | DT_WORDBREAK) + size / 2;
-                    SelectObject(dc, old);
-                    DeleteObject(font);
-                }
-            });
             EndPaint(hwnd, &paint);
             0
         }
@@ -635,16 +634,6 @@ unsafe fn write(dc: HDC, text: &str, area: &mut RECT, how: u32) -> i32 {
     }
     let wide: Vec<u16> = text.encode_utf16().collect();
     DrawTextW(dc, wide.as_ptr(), wide.len() as i32, area, how)
-}
-
-/// Where the notice is on the dark screen: on the left, beside her.
-unsafe fn notice_area(curtain: HWND) -> RECT {
-    let mut window: RECT = zeroed();
-    GetWindowRect(curtain, &mut window);
-    let mut area = work_area();
-    OffsetRect(&mut area, -window.left, -window.top);
-    let (w, h) = (area.right - area.left, area.bottom - area.top);
-    RECT { left: area.left + w / 20, top: area.top + h / 3, right: area.left + w * 3 / 10, bottom: area.top + h * 4 / 5 }
 }
 
 fn save_path() -> PathBuf {
@@ -1095,6 +1084,7 @@ impl App {
         let petting = self.now < self.pet_until && self.mood != Mood::Angry && exercise.is_none() && !joyful;
         let mood = match exercise {
             Some(Show::Standing) => Mood::Proud,
+            Some(Show::Light { glow: Glow::Missed, .. }) => Mood::Suspicious,
             Some(_) => Mood::Happy,
             None if self.now < self.anger_until => Mood::Angry,
             None if reporting => match self.report.as_ref().map(|r| r.grade) {
@@ -1188,7 +1178,7 @@ impl App {
                 target = (area.left as f32 + at.0 * (area.right - area.left) as f32, area.top as f32 + at.1 * (area.bottom - area.top) as f32);
                 point = place(target.0, target.1);
             }
-            Some(Show::Finger) => {
+            Some(Show::Thumb) => {
                 target = (eye_x + 0.02 * pixels_per_metre, eye_y + 0.04 * pixels_per_metre);
                 point = place(target.0, target.1);
             }
@@ -1221,6 +1211,7 @@ impl App {
         // She has something to say about that, but not every time.
         if shy && self.now >= self.next_tease && self.speech.is_none() && self.now >= self.quiet_at && self.report.is_none() && exercise.is_none() {
             self.next_tease = self.now + TEASE_PAUSE_MS;
+            self.gesture = Some((if self.now % 2 == 0 { Gesture::Wag } else { Gesture::Wink }, self.now));
             self.say(mood::TOUCHED[(self.now / 1_000) as usize % mood::TOUCHED.len()]);
         }
         let blush = match mood {
@@ -1302,7 +1293,7 @@ impl App {
 
     /// The light is a small window of its own, so that moving it costs almost nothing.
     unsafe fn draw_light(&mut self, area: &RECT) {
-        let Some(Moment { show: Show::Light { at, with_you }, done, .. }) = self.rest.as_ref().and_then(|r| r.moment.as_ref()) else {
+        let Some(Moment { show: Show::Light { at, .. }, .. }) = self.rest.as_ref().and_then(|r| r.moment.as_ref()) else {
             if IsWindowVisible(self.light) != 0 {
                 ShowWindow(self.light, SW_HIDE);
             }
@@ -1310,7 +1301,8 @@ impl App {
         };
         let size = (draw::LIGHT_SIZE * self.scale) as u32;
         let Some(mut map) = Pixmap::new(size, size) else { return };
-        draw::light(&mut map, self.scale, *done, *with_you, (self.now % 3_600_000) as f32 / 1000.0);
+        let (glow, since) = self.rest.as_ref().map_or((Glow::Calm, 0), |r| r.glow);
+        draw::light(&mut map, self.scale, glow, (self.now - since) as f32 / 1000.0, self.seconds);
         let x = area.left + (at.0 * (area.right - area.left) as f32) as i32 - size as i32 / 2;
         let y = area.top + (at.1 * (area.bottom - area.top) as f32) as i32 - size as i32 / 2;
         show(self.light, &map, (x, y), self.scale, &[]);
@@ -1434,6 +1426,9 @@ impl App {
                 report.part = part;
                 report.since = self.now;
                 if part == Part::Verdict {
+                    self.gesture = Some((if report.grade >= Grade::A { Gesture::Wink } else { Gesture::Wag }, self.now));
+                }
+                if part == Part::Verdict {
                     report.verdict = Some(self.now);
                 }
                 self.say(line);
@@ -1538,6 +1533,7 @@ impl App {
                 self.day.sprints += 1;
                 self.pet_until = self.now + PET_MS;
                 self.say(sprint::FINISHED);
+                self.gesture = Some((Gesture::Wink, self.now));
             }
             None => {}
         }
@@ -1566,6 +1562,7 @@ impl App {
             if praise == mood::RARE_PRAISE {
                 self.pet_until = self.now + PET_MS;
             }
+            self.gesture = Some((Gesture::Wink, self.now));
             self.say(praise);
             let _ = write_save(&self.companion);
         } else if changed || nags || (self.companion.worked != before && self.companion.worked % SESSION == SESSION / 2) {
@@ -1737,11 +1734,13 @@ impl App {
         self.anger_until = self.now + ANGER_MS;
         (self.joy_until, self.pet_until) = (0, 0);
         self.companion.caught();
+        self.gesture = Some((Gesture::Wag, self.now));
         self.day.caught += 1;
         journal::note(&format!("{} {activity:?}: {} | {}", if closed { "closed" } else { "could not close" }, front.exe(), mood::title_for_diary(&front.title)));
         if self.visible && self.coach.strike(self.now / 1000) {
             journal::note("a sprint begins");
             self.say(sprint::START);
+            self.gesture = Some((Gesture::Lean, self.now));
             self.return_to_work();
         } else if !speaking {
             let lines: &[&str] = match activity {
@@ -1769,13 +1768,13 @@ impl App {
         if self.watching_video {
             media::stop();
         }
-        NOTICE.set((String::new(), String::new())); // nothing left over from the last break
-        self.rest = Some(Rest { session: Session::new(steps), moment: None, started: self.now, last: self.now, escape_since: None, tapping: true, next_keyboard: self.now + 500, before: GetForegroundWindow() });
+        self.rest = Some(Rest { session: Session::new(steps, self.now as u32), moment: None, orders: draw::Orders::default(), shown: None, glow: (Glow::Calm, self.now), arrow: None, started: self.now, last: self.now, escape_since: None, tapping: true, next_keyboard: self.now + 500, before: GetForegroundWindow() });
         let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
         let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
         SetLayeredWindowAttributes(self.curtain, 0, 0, LWA_ALPHA);
         SetWindowPos(self.curtain, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
         take_keyboard(self.curtain);
+        self.gesture = Some((Gesture::Beckon, self.now));
     }
 
     /// Runs every frame during a break.
@@ -1798,17 +1797,17 @@ impl App {
 
         let area = work_area();
         let (w, h) = ((area.right - area.left) as f32, (area.bottom - area.top) as f32);
-        let mut mouse: POINT = zeroed();
-        GetCursorPos(&mut mouse);
         let down = [VK_SPACE, VK_LBUTTON].iter().any(|&k| GetAsyncKeyState(k as i32) < 0);
+        let arrow = [(VK_LEFT, Side::Left), (VK_RIGHT, Side::Right), (VK_UP, Side::Up), (VK_DOWN, Side::Down)].into_iter().find(|a| GetAsyncKeyState(a.0 as i32) < 0).map(|a| a.1);
         let you = You {
-            mouse: ((mouse.x - area.left) as f32 / w, (mouse.y - area.top) as f32 / h),
             aspect: w / h,
             still: still_secs(),
             tapped: down && !rest.tapping,
+            held: down,
+            arrow: arrow.filter(|_| arrow != rest.arrow),
             listening,
         };
-        rest.tapping = down;
+        (rest.tapping, rest.arrow) = (down, arrow);
         // Your taps must not end up in the document behind the dark screen.
         if self.now >= rest.next_keyboard {
             rest.next_keyboard = self.now + 500;
@@ -1821,31 +1820,54 @@ impl App {
         match rest.session.tick(dt, &you) {
             Next::Go(moment) => {
                 let say = moment.say;
-                let left = match rest.session.kind() {
-                    Some(Kind::Blink) => format!("{:.0}", moment.left),
-                    _ => format!("{}:{:02}", moment.left.ceil() as u32 / 60, moment.left.ceil() as u32 % 60),
-                };
+                if let Show::Light { glow, .. } = moment.show {
+                    if glow != rest.glow.0 {
+                        rest.glow = (glow, self.now);
+                    }
+                }
+                if let Some(kind) = rest.session.kind() {
+                    let secs = moment.left.ceil() as u32;
+                    rest.orders.key = kind.key();
+                    rest.orders.left = if kind.is_counted() { format!("{secs}\u{d7}") } else { format!("{}:{:02}", secs / 60, secs % 60) };
+                    rest.orders.hearts = (moment.done * draw::HEARTS as f32) as u32;
+                }
+                rest.orders.pressed = down || arrow.is_some();
+                if let Some(line) = say {
+                    rest.orders.text = line.to_string();
+                }
                 rest.moment = Some(moment);
                 if let Some(line) = say {
                     self.text = line.to_string();
                     self.speak(line);
                 }
-                let news = (say.map(String::from).unwrap_or_else(|| self.text.clone()), left);
-                if NOTICE.with_borrow(|n| *n != news) {
-                    NOTICE.set(news);
-                    InvalidateRect(self.curtain, &notice_area(self.curtain), 1);
-                }
+                self.draw_orders(&area);
             }
-            Next::Over(perfect) => {
-                journal::note(if perfect { "break done, every step followed" } else { "break done, with reminders" });
+            Next::Over(mistakes) => {
+                let perfect = mistakes == 0;
+                journal::note(&format!("break done, mistakes: {mistakes}"));
                 self.end_rest();
                 self.day.breaks += 1;
                 self.day.perfect += perfect as u32;
                 self.companion.earn(BREAK_COINS);
                 let _ = write_save(&self.companion);
                 // Following every step is the least she expects, so there is praise, but no petting.
-                self.say(if perfect { exercise::PERFECT } else { exercise::DONE });
+                self.say(exercise::verdict(mistakes, self.breaks_taken));
+                self.gesture = Some((if perfect { Gesture::Wink } else { Gesture::Wag }, self.now));
             }
+        }
+    }
+
+    /// The card with her orders, on the left side of the dark screen. Only painted again after a change.
+    unsafe fn draw_orders(&mut self, area: &RECT) {
+        let Some(rest) = self.rest.as_mut().filter(|r| r.shown.as_ref() != Some(&r.orders)) else { return };
+        let (w, h) = ((area.right - area.left) as f32, (area.bottom - area.top) as f32);
+        let scale = (w * 0.27 / draw::ORDERS.0).min(h * 0.4 / draw::ORDERS.1);
+        let Some(mut map) = Pixmap::new((draw::ORDERS.0 * scale) as u32, (draw::ORDERS.1 * scale) as u32) else { return };
+        rest.orders.paint(&mut map, scale);
+        show(self.orders, &map, (area.left + (w * 0.035) as i32, area.top + (h * 0.3) as i32), scale, &rest.orders.labels());
+        rest.shown = Some(rest.orders.clone());
+        if IsWindowVisible(self.orders) == 0 {
+            SetWindowPos(self.orders, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
 
@@ -1856,6 +1878,7 @@ impl App {
                 SetForegroundWindow(rest.before);
             }
             ShowWindow(self.light, SW_HIDE);
+            ShowWindow(self.orders, SW_HIDE);
             ShowWindow(self.curtain, SW_HIDE);
             // Not into a call that has just begun
             if !self.in_call {
@@ -2075,6 +2098,37 @@ mod tests {
             assert!(write(dc, "Світло — 0:12", &mut area, DT_LEFT | DT_WORDBREAK) > 0);
             DeleteDC(dc);
         }
+    }
+
+    /// Every order must fit on its card. Saved to target/orders.png, together with the light.
+    #[test]
+    fn orders_fit_their_card() {
+        let scale = 1.6;
+        let (w, h) = ((draw::ORDERS.0 * scale) as u32, (draw::ORDERS.1 * scale) as u32);
+        let mut sheet = Pixmap::new(w * 3, h + 240).unwrap();
+        sheet.fill(tiny_skia::Color::from_rgba8(30, 22, 38, 255));
+        let kinds = exercise::SHORT.into_iter().chain([exercise::LONG]).flatten().map(|s| s.kind.key());
+        for (i, ((text, _), key)) in exercise::lines().into_iter().zip(kinds.cycle()).enumerate() {
+            let orders = draw::Orders { text: text.to_string(), key, pressed: i % 3 == 1, hearts: i as u32 % 11, left: ["0:24", "15\u{d7}", "5:00"][i % 3].to_string() };
+            let mut map = Pixmap::new(w, h).unwrap();
+            orders.paint(&mut map, scale);
+            let mut written = map.clone();
+            let fits = unsafe {
+                with_labels(&map, scale, &orders.labels(), |_, out| {
+                    written.data_mut().chunks_exact_mut(4).zip(out.chunks_exact(4)).for_each(|(to, from)| to.copy_from_slice(&[from[2], from[1], from[0], from[3]]));
+                })
+            };
+            assert!(fits, "{text}");
+            if i < 3 {
+                sheet.draw_pixmap((i as u32 * w) as i32, 0, written.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+            }
+        }
+        for (i, (glow, age)) in [(Glow::Calm, 1.0), (Glow::Heart, 0.12), (Glow::Heart, 0.5), (Glow::Caught, 0.12), (Glow::Caught, 0.3), (Glow::Missed, 0.2)].into_iter().enumerate() {
+            let mut map = Pixmap::new(240, 240).unwrap();
+            draw::light(&mut map, 1.6, glow, age, 1.0);
+            sheet.draw_pixmap(40 + i as i32 * 260, h as i32, map.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+        }
+        sheet.save_png("target/orders.png").unwrap();
     }
 
     /// Every letter she can write must fit on its paper. Some are saved to target/letters.png, to look at.

@@ -149,11 +149,12 @@ fn any_clock_at_night() {
 fn any_user_in_a_break() {
     let mut dice = Dice(7);
     for round in 0..400 {
-        let steps = if round % 5 == 0 { LONG } else { SHORT[round % 3] };
-        let (mut s, mut time, mut kind, mut before) = (Session::new(steps), 0.0f32, None, 0.0);
+        let steps = if round % 5 == 0 { LONG } else { SHORT[round % SHORT.len()] };
+        let (mut s, mut time, mut kind, mut before) = (Session::new(steps, round as u32), 0.0f32, None, 0.0);
         loop {
             let dt = dice.chance() * 0.2;
-            let you = You { mouse: (dice.chance() * 3.0 - 1.0, dice.chance() * 3.0 - 1.0), aspect: 0.4 + dice.chance() * 3.0, still: dice.chance() * 8.0, tapped: dice.roll(3) == 0, listening: dice.roll(4) == 0 };
+            let arrow = [None, Some(Side::Left), Some(Side::Up), Some(Side::Down)][dice.roll(4) as usize];
+            let you = You { aspect: 0.4 + dice.chance() * 3.0, still: dice.chance() * 8.0, tapped: dice.roll(3) == 0, held: dice.roll(2) == 0, arrow, listening: dice.roll(4) == 0 };
             match s.tick(dt, &you) {
                 Next::Over(_) => break,
                 Next::Go(m) => {

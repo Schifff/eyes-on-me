@@ -22,10 +22,19 @@ pub enum Gesture {
     Think,
     /// Blows you a kiss.
     Kiss,
+    /// Come here.
+    Beckon,
+    /// No, no.
+    Wag,
+    Wink,
+    /// A finger on her lips.
+    Hush,
+    /// Leans towards you, hands on her hips, and waits.
+    Lean,
 }
 
 impl Gesture {
-    pub const IDLE: [Gesture; 3] = [Gesture::Hair, Gesture::Stretch, Gesture::Think];
+    pub const IDLE: [Gesture; 6] = [Gesture::Hair, Gesture::Wink, Gesture::Stretch, Gesture::Lean, Gesture::Think, Gesture::Beckon];
 
     pub fn seconds(self) -> f32 {
         match self {
@@ -33,6 +42,10 @@ impl Gesture {
             Gesture::Stretch => 3.4,
             Gesture::Think => 3.2,
             Gesture::Kiss => 2.4,
+            Gesture::Beckon | Gesture::Wag => 2.6,
+            Gesture::Wink => 1.9,
+            Gesture::Hush => 2.4,
+            Gesture::Lean => 3.0,
         }
     }
 }
@@ -519,6 +532,41 @@ impl Body {
                 places.push((1, at + place, right));
                 nod = turn(0.0, 0.0, if part < 0.45 { 0.0 } else { -9.0 });
             }
+            Gesture::Beckon => {
+                // Her palm is up, and the finger calls you.
+                let calls = (part * TAU * 3.0).sin() > 0.0;
+                arm(&mut hands, 0, Quat::IDENTITY, Quat::IDENTITY, turn(if calls { -22.0 } else { 14.0 }, 0.0, if calls { -24.0 } else { 6.0 }), if calls { Hand::Fist } else { Hand::Point });
+                places.push((0, at + Vec3::new(-0.2, -0.21, -0.27), left));
+                nod = turn(-3.0, 0.0, 8.0);
+            }
+            Gesture::Wag => {
+                let wag = (part * TAU * 3.5).sin();
+                arm(&mut hands, 0, Quat::IDENTITY, Quat::IDENTITY, turn(0.0, 0.0, wag * 20.0), Hand::Point);
+                places.push((0, at + Vec3::new(-0.21 + wag * 0.018, -0.13, -0.19), left));
+                nod = turn(0.0, wag * -5.0, 4.0);
+            }
+            Gesture::Wink => {
+                hand_on_hip(&mut hands, 0);
+                hand_on_hip(&mut hands, 1);
+                nod = turn(0.0, 0.0, 10.0);
+            }
+            Gesture::Hush => {
+                arm(&mut hands, 0, Quat::IDENTITY, Quat::IDENTITY, turn(0.0, 0.0, 6.0), Hand::Point);
+                places.push((0, at + Vec3::new(-0.05, -0.15, -0.13), left));
+                nod = turn(-2.0, 0.0, 5.0);
+            }
+            Gesture::Lean => {
+                hand_on_hip(&mut hands, 0);
+                hand_on_hip(&mut hands, 1);
+                nod = turn(8.0, 0.0, 6.0);
+            }
+        }
+        if gesture == Gesture::Lean {
+            for (bone, q) in [("spine", turn(-9.0, 0.0, 0.0)), ("chest", turn(-5.0, 0.0, 3.0))] {
+                if let Some(&node) = self.model.bones.get(bone) {
+                    goal[node] *= q;
+                }
+            }
         }
         for (bone, q) in hands {
             if let Some(&node) = self.model.bones.get(bone) {
@@ -599,6 +647,8 @@ impl Body {
             let (goal, rate) = match name.as_str() {
                 "blink" if shown == "joy" => (0.0, 30.0),
                 "blink" => (act.eyes_closed, 30.0),
+                // The eye that her hair does not cover
+                "blink_l" => (if act.gesture.is_some_and(|(g, part)| g == Gesture::Wink && (0.3..0.62).contains(&part) || g == Gesture::Kiss && (0.55..0.8).contains(&part)) { 1.0 } else { 0.0 }, 22.0),
                 "a" => (act.lips.open * (1.0 - round * 0.6 - wide * 0.6), 35.0),
                 "o" => (act.lips.open * round * 0.7, 35.0),
                 "i" => (act.lips.open * wide * 0.8, 35.0),
@@ -698,7 +748,7 @@ mod tests {
         sheet("pet", [(0.35, 1.5), (0.4, 1.1), (0.35, 0.6), (0.1, 1.2), (0.9, 0.2)].into_iter().map(|p| (Act { mood: Mood::Proud, pet: Some(p), blush: 1.0, look: (0.3, 0.2), ..ACT }, 2.0)).collect());
         let exercise = |point, look, eyes_closed| Act { point: Some(point), eyes_only: true, look, eyes_closed, ..ACT };
         sheet("exercise", vec![(exercise((1.2, 1.0), (0.6, 0.1), 0.0), 2.0), (exercise((-1.2, 1.0), (-0.6, 0.1), 0.0), 2.0), (exercise((-0.3, 1.9), (-0.2, -0.4), 0.0), 2.0), (exercise((0.03, 1.42), (0.0, 0.1), 0.0), 2.0), (Act { point: Some((0.8, 1.7)), look: (0.5, -0.15), ..ACT }, 2.0)]);
-        sheet("gestures", [(Gesture::Hair, 0.2), (Gesture::Hair, 0.8), (Gesture::Stretch, 0.3), (Gesture::Think, 0.5), (Gesture::Kiss, 0.3), (Gesture::Kiss, 0.7)].into_iter().map(|g| (Act { gesture: Some(g), mood: Mood::Proud, ..ACT }, 1.5)).collect());
+        sheet("gestures", [(Gesture::Beckon, 0.08), (Gesture::Beckon, 0.25), (Gesture::Wag, 0.07), (Gesture::Wink, 0.45), (Gesture::Hush, 0.5), (Gesture::Lean, 0.5), (Gesture::Kiss, 0.3)].into_iter().map(|g| (Act { gesture: Some(g), mood: Mood::Proud, ..ACT }, 1.5)).collect());
         sheet("standing", [0.5, 4.0, 8.0, 11.0].into_iter().map(|time| (Act { time, ..ACT }, 1.2)).collect());
         sheet("dances", (0..DANCES.len()).map(|d| (Act { mood: Mood::Delighted, dance: Some(d), ..ACT }, 1.45)).collect());
     }
@@ -788,7 +838,7 @@ mod tests {
         let mut speeds = [0.0f32; 3];
         let calm = |time| Act { time, ..ACT };
         let mut acts: Vec<Act> = Vec::new();
-        for g in Gesture::IDLE.into_iter().chain([Gesture::Kiss]) {
+        for g in Gesture::IDLE.into_iter().chain([Gesture::Kiss, Gesture::Wag, Gesture::Hush]) {
             let n = (g.seconds() / 0.03) as usize;
             acts.extend((0..n).map(|i| Act { gesture: Some((g, i as f32 / n as f32)), ..ACT }));
             acts.extend([ACT; 30]);
