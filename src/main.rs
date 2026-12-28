@@ -20,6 +20,8 @@ mod night;
 #[cfg(test)]
 mod rule_tests;
 mod rules;
+mod settings;
+mod settings_window;
 mod sites;
 mod sprint;
 mod video;
@@ -135,6 +137,8 @@ const DARKNESS: u64 = 251;
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 /// A window has changed, or the scout has found something out. She looks at once.
 const LOOK_MESSAGE: u32 = WM_APP + 2;
+/// Opens the settings.
+const SETTINGS_MESSAGE: u32 = WM_APP + 3;
 const MENU_QUIT: usize = 1;
 const MENU_HIDE: usize = 2;
 const MENU_SHOW: usize = 3;
@@ -144,6 +148,7 @@ const MENU_START: usize = 6;
 const MENU_DIARY: usize = 7;
 const MENU_LATER: usize = 8;
 const MENU_REPORT: usize = 9;
+const MENU_SETTINGS: usize = 10;
 const MENU_DANCE: usize = 100;
 const MENU_GIFT: usize = 200;
 const MENU_TREAT: usize = 300;
@@ -535,6 +540,7 @@ fn run() {
         assert!(!orders.is_null(), "could not create the card with her orders");
 
         let scale = fitting_scale(&work_area());
+        settings::load();
         let companion = load();
         let body = vrm::load(HER).and_then(Body::new).expect("the model is built in and tested");
         // You see her, but screen shares, recordings and screenshots do not. Debug builds stay
@@ -724,6 +730,7 @@ unsafe extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 journal::cost("tick", || app.tick(hwnd));
             }
         }),
+        SETTINGS_MESSAGE => settings_window::open(),
         TRAY_MESSAGE if matches!(lp as u32, WM_LBUTTONUP | WM_RBUTTONUP) => tray_menu(hwnd),
         // Locked or unlocked. This can arrive while she is busy, so it is only noted here.
         WM_WTSSESSION_CHANGE if [WTS_SESSION_LOCK, WTS_SESSION_UNLOCK].contains(&(wp as u32)) => LOCKED.store(wp as u32 == WTS_SESSION_LOCK, Relaxed),
@@ -795,6 +802,11 @@ fn history_path() -> PathBuf {
 
 fn stamina_path() -> PathBuf {
     journal::file("-stamina")
+}
+
+fn break_plan() -> breaks::Plan {
+    let s = settings::get();
+    breaks::Plan { eyes: s.eye_breaks, long: s.long_breaks, every: s.break_every as u32 * 60 }
 }
 
 fn day_path() -> PathBuf {
@@ -917,6 +929,7 @@ unsafe fn tray_menu(hwnd: HWND) {
     if may_ask {
         AppendMenuW(menu, MF_STRING, MENU_LATER, w!("15 more minutes, please"));
     }
+    AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings..."));
     AppendMenuW(menu, MF_STRING, MENU_REPORT, w!("How was I today?"));
     AppendMenuW(menu, if keeper::starts_with_windows() { MF_CHECKED } else { MF_STRING }, MENU_START, w!("Start with Windows"));
     AppendMenuW(menu, MF_STRING, MENU_DIARY, w!("Open her diary"));
@@ -935,6 +948,8 @@ unsafe fn tray_menu(hwnd: HWND) {
     let leave = picked == MENU_QUIT && APP.with_borrow_mut(|app| app.as_mut().is_none_or(|app| app.wants_to_leave()));
     if leave {
         DestroyWindow(hwnd);
+    } else if picked == MENU_SETTINGS {
+        settings_window::open();
     } else if picked != 0 {
         APP.with_borrow_mut(|app| {
             if let Some(app) = app {
@@ -948,7 +963,7 @@ unsafe fn tray_menu(hwnd: HWND) {
 /// Whether any program is using the microphone or camera, from the list Windows keeps for its
 /// privacy settings. A stop time of zero means "still in use".
 unsafe fn in_call() -> bool {
-    let hour = local_time().wHour;
+    let hour = this_hour();
     let root = "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\";
     ["microphone", "microphone\\NonPackaged", "webcam", "webcam\\NonPackaged"].iter().any(|device| {
         let wide: Vec<u16> = format!("{root}{device}").encode_utf16().chain([0]).collect();
@@ -974,6 +989,12 @@ unsafe fn in_call() -> bool {
         RegCloseKey(key);
         used
     })
+}
+
+/// The hour and the day of the week, as the settings count them.
+fn this_hour() -> settings::When {
+    let now = unsafe { local_time() };
+    settings::When { hour: now.wHour, day: (now.wDayOfWeek as usize + 6) % 7 }
 }
 
 unsafe fn local_time() -> SYSTEMTIME {
@@ -1594,12 +1615,15 @@ impl App {
             self.weak_hours = memory::weak_hours(&String::from_utf8_lossy(&fs::read(journal::path()).unwrap_or_default()), &today);
         }
         // She waits until you are there to hear it.
-        if self.day.is_due(now.wHour) && self.rest.is_none() && self.report.is_none() && !self.is_hidden() && !LOCKED.load(Relaxed) && idle_secs() < 30 && !full_screen() {
+        let chosen = settings::get();
+        let report = chosen.report && chosen.days[this_hour().day] && self.day.is_due(now.wHour, chosen.report_at);
+        if report && self.rest.is_none() && self.report.is_none() && !self.is_hidden() && !LOCKED.load(Relaxed) && idle_secs() < 30 && !full_screen() {
             self.day.reported = true;
             let _ = fs::write(day_path(), self.day.write());
             self.give_report();
         }
         let second = (now.wHour as u32 * 60 + now.wMinute as u32) * 60 + now.wSecond as u32;
+        self.night.plan = night::Plan { reminder: chosen.remind.then(|| night::from_noon(chosen.remind_at)), off: chosen.power_off.then(|| night::from_noon(chosen.power_off_at)) };
         match self.night.tick(second, self.in_call) {
             Some(Event::Say(line)) => {
                 self.hidden_until = 0; // this you should hear
@@ -1752,7 +1776,8 @@ impl App {
         if self.watching_video {
             idle = 0;
         }
-        let working_hour = mood::is_working_hour(now.wHour);
+        let when = this_hour();
+        let working_hour = mood::is_working_hour(when);
         let working = activity == Activity::Work && idle < memory::AWAY_SECS;
         if working && !front.is("explorer.exe") {
             self.last_work = front.window;
@@ -1773,13 +1798,13 @@ impl App {
         }
         // Outside the ban, a chess game may finish before the break.
         // shortcut: any open chess page counts as a game, until the Firefox extension can see the clocks.
-        let hold = self.report.is_some() || full_screen() || activity == Activity::Chess && !mood::forbidden(activity, now.wHour);
-        if let Some(due) = self.breaks.tick(idle, hold) {
+        let hold = self.report.is_some() || full_screen() || activity == Activity::Chess && !mood::forbidden(activity, when);
+        if let Some(due) = self.breaks.tick(idle, hold, break_plan()) {
             self.start_rest(due);
             return;
         }
         let before = self.companion.worked;
-        let mood = self.companion.tick(activity, now.wHour, idle);
+        let mood = self.companion.tick(activity, when, idle);
         self.day.worked += self.companion.worked - before;
         let away = self.presence.tick(idle, self.companion.worked != before);
         if away > 0 {
@@ -1915,7 +1940,7 @@ impl App {
         }
         let page_appears = self.asked.values().any(|a| self.now - a.first < NEW_PAGE_MS);
         // But not forever, if you open one page after the other.
-        if self.now >= self.next_sweep + if page_appears { 2 * SWEEP_MS } else { 0 } && mood::is_working_hour(local_time().wHour) {
+        if self.now >= self.next_sweep + if page_appears { 2 * SWEEP_MS } else { 0 } && mood::is_working_hour(this_hour()) {
             self.next_sweep = self.now + SWEEP_MS;
             for window in browser_windows().into_iter().filter(|&w| describe(w).is_browser()) {
                 self.scout.sweep(window as isize);
@@ -1926,7 +1951,7 @@ impl App {
     /// Closes the banned ones among tabs that you do not see. That happens quietly: they may still be there from
     /// yesterday evening.
     unsafe fn sweep(&mut self, window: isize, tabs: Vec<(String, String, Page)>) {
-        let hour = local_time().wHour;
+        let hour = this_hour();
         self.swept.retain(|_, when| self.now - *when < SWEEP_AGAIN_MS);
         let tried = self.swept.clone(); // two of the same name may go in one round
         for (name, address, page) in tabs {
@@ -1984,12 +2009,12 @@ impl App {
     fn judge_page(&mut self, front: &Front) -> Activity {
         let by_title = mood::classify(front.exe(), &front.title);
         // In the evening it is nobody's business what you look at.
-        if !mood::is_working_hour(unsafe { local_time() }.wHour) {
+        if !mood::is_working_hour(this_hour()) {
             return by_title;
         }
         // The window of a web app is only for this one site and says so from the start, long before the page is there.
         let as_app = mood::classify_web_app(&front.title);
-        if mood::forbidden(as_app, unsafe { local_time() }.wHour) && is_web_app(front.window) {
+        if mood::forbidden(as_app, this_hour()) && is_web_app(front.window) {
             return as_app;
         }
         let title = mood::page_title(&front.title);
@@ -2078,7 +2103,7 @@ impl App {
             return;
         }
         let front = describe(window);
-        let hour = local_time().wHour;
+        let hour = this_hour();
         let browser = front.is_browser();
         if !in_front && !browser && !mood::must_close(front.exe(), hour) {
             return; // other programs only matter while you use them
@@ -2202,7 +2227,7 @@ impl App {
             journal::note("break ended by holding Esc");
             self.day.skipped += 1;
             self.end_rest();
-            self.breaks.postpone();
+            self.breaks.postpone(break_plan());
             self.say(mood::BREAK_ESCAPED);
             return;
         }
@@ -2353,7 +2378,7 @@ impl App {
 
     /// Whether you may quit now. In working hours she wants you to think about it first.
     fn wants_to_leave(&mut self) -> bool {
-        let working = mood::is_working_hour(unsafe { local_time() }.wHour);
+        let working = mood::is_working_hour(this_hour());
         match self.leaving.ask(self.now, working) {
             Reply::Go => {
                 journal::note("you quit");

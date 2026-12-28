@@ -1,14 +1,20 @@
 //! Bedtime. She reminds you, warns you, and at half past one she turns the PC off.
 //! You can ask for 15 more minutes, once a night. No Windows calls here: hundreds of nights can be tested.
 
-/// Switched off for now, as asked on 28 December 2026: no turning off at 1:30 and no warnings about it.
-/// Only the evening reminder stays. The tests always use it, so that it keeps working. To bring it back: true.
-const POWER_OFF: bool = cfg!(test);
-
 const HOUR: u32 = 3600;
-/// Times are counted from noon, so that a night is not cut in two at midnight.
-const REMINDER: u32 = 11 * HOUR + HOUR / 2;
-const OFF: u32 = 13 * HOUR + HOUR / 2;
+/// What you have chosen in the settings, in seconds. Times are counted from noon, so that a night is not cut in two at
+/// midnight. None if you do not want it.
+#[derive(Clone, Copy, Default)]
+pub struct Plan {
+    pub reminder: Option<u32>,
+    pub off: Option<u32>,
+}
+
+/// From minutes since midnight
+pub fn from_noon(minutes: u16) -> u32 {
+    (minutes as u32 * 60 + 12 * HOUR) % (24 * HOUR)
+}
+
 const MORNING: u32 = 18 * HOUR;
 const EXTRA: u32 = 15 * 60;
 /// If the PC is switched on again at night, you get this long.
@@ -33,6 +39,7 @@ pub enum Event {
 
 #[derive(Default)]
 pub struct Night {
+    pub plan: Plan,
     last: Option<u32>,
     /// When the PC woke up or she was started.
     awake_since: u32,
@@ -55,13 +62,10 @@ impl Night {
             }
         };
         let passed = |moment: u32| last < moment && moment <= t;
-        if passed(REMINDER) {
+        if self.plan.reminder.is_some_and(passed) {
             return Some(Event::Say(EVENING));
         }
-        if !POWER_OFF {
-            return None;
-        }
-        let off = self.off();
+        let off = self.off()?;
         if in_call && t + GRACE >= off && t < MORNING {
             // After the call there are five minutes left, beginning with the next tick.
             self.awake_since = t + 1;
@@ -77,15 +81,15 @@ impl Night {
         warnings.into_iter().find(|&(before, line)| off < MORNING && passed(off - before) && !(self.extended && line == HALF_HOUR)).map(|(_, line)| Event::Say(line))
     }
 
-    fn off(&self) -> u32 {
-        let planned = OFF + if self.extended { EXTRA } else { 0 };
+    fn off(&self) -> Option<u32> {
+        let planned = self.plan.off? + if self.extended { EXTRA } else { 0 };
         // Switched on at night: a little time is left, but not a whole evening.
-        if self.awake_since + GRACE > planned { self.awake_since + GRACE } else { planned }
+        Some(planned.max(self.awake_since + GRACE))
     }
 
     /// Whether you may still ask for more time now.
     pub fn may_ask(&self) -> bool {
-        POWER_OFF && !self.extended && self.last.is_some_and(|t| t >= OFF - 1800 && t < MORNING && self.awake_since < OFF)
+        !self.extended && self.plan.off.is_some_and(|off| self.last.is_some_and(|t| t + 1800 >= off && t < MORNING && self.awake_since < off))
     }
 
     /// 15 more minutes. False if you have had them already.
@@ -99,6 +103,11 @@ impl Night {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reminder at 23:30, off at 1:30
+    fn night() -> Night {
+        Night { plan: Plan { reminder: Some(from_noon(23 * 60 + 30)), off: Some(from_noon(90)) }, ..Night::default() }
+    }
 
     fn at(hour: u32, minute: u32) -> u32 {
         hour * HOUR + minute * 60
@@ -118,15 +127,28 @@ mod tests {
     }
 
     #[test]
+    fn only_what_you_want() {
+        let with = |reminder, off| Night { plan: Plan { reminder, off }, ..Night::default() };
+        assert_eq!(run(&mut with(None, None), at(8, 0), at(7, 59), |_| false), [], "neither");
+        assert_eq!(run(&mut with(Some(from_noon(22 * 60)), None), at(8, 0), at(7, 59), |_| false), [(22, 0, Event::Say(EVENING))]);
+        let early = run(&mut with(None, Some(from_noon(23 * 60))), at(8, 0), at(23, 1), |_| false);
+        assert_eq!(early, [(22, 30, Event::Say(HALF_HOUR)), (22, 55, Event::Say(FIVE)), (22, 59, Event::Say(ONE)), (23, 0, Event::PowerOff)]);
+        // Switched on in the settings long after that time: five minutes are left, not zero.
+        let mut late = with(None, None);
+        run(&mut late, at(20, 0), at(23, 30), |_| false);
+        assert!(!late.may_ask());
+    }
+
+    #[test]
     fn a_normal_night() {
-        let mut n = Night::default();
+        let mut n = night();
         let day = run(&mut n, at(8, 0), at(1, 31), |_| false);
         assert_eq!(day, [(23, 30, Event::Say(EVENING)), (1, 0, Event::Say(HALF_HOUR)), (1, 25, Event::Say(FIVE)), (1, 29, Event::Say(ONE)), (1, 30, Event::PowerOff)]);
     }
 
     #[test]
     fn a_hundred_nights_with_one_extension_each() {
-        let mut n = Night::default();
+        let mut n = night();
         for night in 0..100 {
             assert!(!n.may_ask());
             run(&mut n, at(7, 0), at(1, 10), |_| false);
@@ -140,7 +162,7 @@ mod tests {
 
     #[test]
     fn switching_it_on_again_gives_five_minutes() {
-        let mut n = Night::default();
+        let mut n = night();
         run(&mut n, at(20, 0), at(1, 31), |_| false);
         let again = run(&mut n, at(3, 0), at(3, 6), |_| false);
         assert_eq!(again, [(3, 4, Event::Say(ONE)), (3, 5, Event::PowerOff)]);
@@ -151,21 +173,21 @@ mod tests {
 
     #[test]
     fn never_during_a_call() {
-        let mut n = Night::default();
+        let mut n = night();
         let night = run(&mut n, at(1, 20), at(2, 30), |t| t < at(2, 10));
         assert_eq!(night[..3], [(2, 10, Event::Say(FIVE)), (2, 14, Event::Say(ONE)), (2, 15, Event::PowerOff)], "five minutes after the call");
     }
 
     #[test]
     fn tries_again_when_turning_off_fails() {
-        let mut n = Night::default();
+        let mut n = night();
         let offs = run(&mut n, at(1, 0), at(1, 46), |_| false).iter().filter(|e| e.2 == Event::PowerOff).count();
         assert_eq!(offs, 4, "at 1:30, 1:35, 1:40 and 1:45");
     }
 
     #[test]
     fn a_slow_or_changed_clock_does_no_harm() {
-        let mut n = Night::default();
+        let mut n = night();
         // Ticks every 40 seconds still notice every moment.
         let mut said = 0;
         for t in (at(23, 0)..at(23, 59)).step_by(40) {
@@ -173,7 +195,7 @@ mod tests {
         }
         assert_eq!(said, 1);
         // Setting the clock back at night only starts the five minutes anew.
-        let mut n = Night::default();
+        let mut n = night();
         run(&mut n, at(1, 0), at(1, 29), |_| false);
         assert_eq!(n.tick(at(12, 0), false), None);
         assert_eq!(n.tick(at(1, 29), false), None);

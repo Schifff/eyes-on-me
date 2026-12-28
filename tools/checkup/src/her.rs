@@ -12,7 +12,8 @@ pub struct Her {
 }
 
 impl Her {
-    /// `day` is her diary of today. The words in `env` are the test switches of the debug build.
+    /// `day` is her diary of today. The words in `env` are the test switches of the debug build, and `SETTINGS` is the
+    /// content of the file with your choices.
     pub fn start(root: &Path, day: &str, env: &[(&str, &str)]) -> Result<Her, String> {
         let home = root.join("target/checkup/home");
         fs::create_dir_all(&home).map_err(|e| e.to_string())?;
@@ -25,6 +26,9 @@ impl Her {
         if !day.is_empty() {
             let [y, m, d, ..] = pc::now();
             let _ = fs::write(home.join(".focus-companion-day.txt"), format!("{y}{m:02}{d:02} {day}"));
+        }
+        if let Some((_, settings)) = env.iter().find(|e| e.0 == "SETTINGS") {
+            let _ = fs::write(home.join(".focus-companion-settings.txt"), settings);
         }
         let mut her = Command::new(root.join("target/debug/focus-companion.exe"));
         her.env("USERPROFILE", &home).envs(env.iter().copied()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -53,6 +57,10 @@ impl Her {
 
     pub fn wrote(&self, what: &str) -> bool {
         self.diary().iter().any(|l| l.contains(what))
+    }
+
+    pub fn settings(&self) -> String {
+        fs::read_to_string(self.home.join(".focus-companion-settings.txt")).unwrap_or_default()
     }
 
     pub fn day(&self) -> String {

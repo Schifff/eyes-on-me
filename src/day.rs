@@ -197,9 +197,9 @@ impl Day {
         }
     }
 
-    /// From eight to eleven in the evening, once a day.
-    pub fn is_due(&self, hour: u16) -> bool {
-        !self.reported && (20..23).contains(&hour)
+    /// Once a day, in the three hours from the one you have chosen.
+    pub fn is_due(&self, hour: u16, from: u16) -> bool {
+        !self.reported && (from..(from + 3).min(24)).contains(&hour)
     }
 
     pub fn write(&self) -> String {
@@ -262,9 +262,10 @@ mod tests {
     #[test]
     fn comes_once_in_the_evening() {
         let mut d = day(5.0, 0, 0, 0, 0, 0);
-        assert!(!d.is_due(19) && d.is_due(20) && d.is_due(22) && !d.is_due(23) && !d.is_due(3));
+        assert!(!d.is_due(19, 20) && d.is_due(20, 20) && d.is_due(22, 20) && !d.is_due(23, 20) && !d.is_due(3, 20));
+        assert!(d.is_due(23, 23) && !d.is_due(0, 23) && d.is_due(17, 16));
         d.reported = true;
-        assert!(!d.is_due(20));
+        assert!(!d.is_due(20, 20));
         d.turn_page(20261228);
         assert!(d.reported && d.worked > 0);
         d.turn_page(20261229);

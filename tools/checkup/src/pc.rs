@@ -74,6 +74,25 @@ pub fn ask_to_close(window: Window) {
     unsafe { PostMessageW(window as HWND, WM_CLOSE, 0, 0) };
 }
 
+/// Asks her to open the settings, as her menu does.
+pub fn open_settings(her: Window) {
+    unsafe { PostMessageW(her as HWND, WM_APP + 3, 0, 0) };
+}
+
+pub fn key(window: Window, key: u16) {
+    unsafe { PostMessageW(window as HWND, WM_KEYDOWN, key as WPARAM, 0) };
+    std::thread::sleep(Duration::from_millis(60));
+}
+
+/// 0 is Monday.
+pub fn weekday() -> usize {
+    unsafe {
+        let mut t = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        (t.wDayOfWeek as usize + 6) % 7
+    }
+}
+
 /// Windows only lets the program in front hand over the front, so for a moment we belong to it.
 pub fn to_front(window: Window) {
     unsafe {

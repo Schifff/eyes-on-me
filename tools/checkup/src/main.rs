@@ -27,7 +27,7 @@ const MOST_GRAPHICS: f64 = 25.0;
 const MOST_DIFFERENT: usize = 400;
 
 type Part = (&'static str, fn(&mut Report, &Path));
-const PARTS: [Part; 11] = [
+const PARTS: [Part; 12] = [
     ("code", code),
     ("pictures", pictures),
     ("start", start),
@@ -35,6 +35,7 @@ const PARTS: [Part; 11] = [
     ("tabs", tabs),
     ("hidden", hidden),
     ("hours", hours),
+    ("settings", settings),
     ("sprint", sprint),
     ("report", evening_report),
     ("breaks", breaks),
@@ -376,6 +377,69 @@ fn hours(report: &mut Report, root: &Path) {
             check_app(report, "hours", &plain, "LucasR.exe", chess, &format!(" (chess) at {hour}:00"));
         });
     }
+}
+
+fn settings(report: &mut Report, root: &Path) {
+    let plain = root.join("target/checkup/apps");
+    let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let today = pc::weekday();
+    let others: Vec<&str> = days.iter().enumerate().filter(|d| d.0 != today).map(|d| *d.1).collect();
+    let free = format!("days = {}\n", others.join(" "));
+    with_her(report, "settings", root, "21000 0 6 5 0 0 0", &[NOON, CALM, ("SETTINGS", &free)], |report, _| {
+        check_app(report, "settings", &plain, "Discord.exe", false, " on a free day");
+        check_app(report, "settings", &plain, "LucasR.exe", false, " (chess) on a free day");
+    });
+    with_her(report, "settings", root, "21000 0 6 5 0 0 0", &[("TEST_HOUR", "20"), CALM, ("SETTINGS", &free)], |report, her| {
+        let comes = pc::wait(Duration::from_secs(8), || { pc::nudge(); her.shows("FocusCompanionLight", "Report") });
+        report.check("settings", "no report on a free day", comes.is_none(), "");
+    });
+    let late = "work from = 10\nwork to = 22\nchess from = 12\nreport at = 17\n";
+    with_her(report, "settings", root, "0 0 0 0 0 0 1", &[("TEST_HOUR", "9"), CALM, ("SETTINGS", late)], |report, _| check_app(report, "settings", &plain, "Discord.exe", false, " at 9:00, when you work from 10:00"));
+    with_her(report, "settings", root, "21000 0 6 5 0 0 0", &[("TEST_HOUR", "17"), CALM, ("SETTINGS", late)], |report, her| {
+        let comes = pc::wait(Duration::from_secs(15), || { pc::nudge(); her.shows("FocusCompanionLight", "Report") });
+        report.check("settings", "her report comes at the hour you chose", comes.is_some(), "17:00");
+    });
+    with_her(report, "settings", root, "0 0 0 0 0 0 1", &[("TEST_HOUR", "21"), CALM, ("SETTINGS", late)], |report, _| {
+        check_app(report, "settings", &plain, "Discord.exe", true, " at 21:00, when you work until 22:00");
+        check_app(report, "settings", &plain, "LucasR.exe", false, " (chess) at 21:00, when it is allowed from 12:00");
+    });
+    // An hour of work would start the break at once here.
+    with_her(report, "settings", root, "", &[NOON, CALM, ("TEST_BREAK", "0"), ("SETTINGS", "eye breaks = off\nlong breaks = off\n")], |report, her| {
+        let begins = pc::wait(Duration::from_secs(6), || her.wrote("break: "));
+        report.check("settings", "no break when both are switched off", begins.is_none(), "");
+    });
+    // The window itself, with the keyboard
+    with_her(report, "settings", root, "", &[NOON, CALM], |report, her| {
+        const TAB: u16 = 9;
+        const SPACE: u16 = 32;
+        const RIGHT: u16 = 39;
+        const ESCAPE: u16 = 27;
+        let find = || pc::windows("FocusCompanionSettings").into_iter().find(|&w| pc::process_of(w) == her.pid() && pc::is_visible(w));
+        pc::open_settings(her.window);
+        let opens = pc::wait(Duration::from_secs(4), || find().is_some());
+        let Some(window) = find() else { return report.check("settings", "the window opens", false, "not within 4 s") };
+        report.check("settings", "the window opens", true, format!("after {} ms", opens.unwrap_or_default().as_millis()));
+        pc::open_settings(her.window);
+        std::thread::sleep(Duration::from_millis(400));
+        report.check("settings", "a second one is never opened", pc::windows("FocusCompanionSettings").len() == 1, "");
+        check_app(report, "settings", &plain, "Discord.exe", true, " before anything is changed");
+        (0..today).for_each(|_| pc::key(window, TAB));
+        pc::key(window, SPACE);
+        let saved = pc::wait(Duration::from_secs(2), || her.settings().lines().next() == Some(free.trim_end()));
+        report.check("settings", "today is switched off and saved", saved.is_some(), her.settings().lines().next().unwrap_or("nothing").to_string());
+        check_app(report, "settings", &plain, "Discord.exe", false, " right after that");
+        pc::key(window, SPACE);
+        check_app(report, "settings", &plain, "Discord.exe", true, " after switching today on again");
+        (today..7).for_each(|_| pc::key(window, TAB)); // to the first number: when work begins
+        pc::key(window, RIGHT);
+        report.check("settings", "the arrows change a number", her.settings().contains("work from = 9"), "");
+        // Everything once, forwards, wherever it stands
+        (0..60).for_each(|i| pc::key(window, if i % 2 == 0 { TAB } else { SPACE }));
+        report.check("settings", "pressing everything does no harm", her.is_alive() && pc::is_there(window), "");
+        pc::key(window, ESCAPE);
+        let closed = pc::wait(Duration::from_secs(2), || !pc::is_there(window));
+        report.check("settings", "Esc closes the window, and she stays", closed.is_some() && her.is_alive(), "");
+    });
 }
 
 fn sprint(report: &mut Report, root: &Path) {

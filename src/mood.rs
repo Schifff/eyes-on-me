@@ -1,10 +1,7 @@
 //! What you are doing, and how she feels about it. No Windows calls here, so it is easy to test.
 
-use std::ops::Range;
 
-/// Local hours, every day. The end hour is not included.
-const WORK_HOURS: Range<u16> = 8..20;
-const CHESS_BAN_HOURS: Range<u16> = 8..18;
+use crate::settings::{self, When};
 
 /// Trust is measured in seconds of work: 30 minutes makes her proud.
 const PROUD: i32 = 30 * 60;
@@ -181,21 +178,18 @@ fn known_page(page: &str) -> Option<Activity> {
     }
 }
 
-pub fn is_working_hour(hour: u16) -> bool {
-    WORK_HOURS.contains(&hour)
+/// On a working day, in working hours. You choose both in the settings.
+pub fn is_working_hour(when: impl Into<When>) -> bool {
+    settings::get().is_working(when.into())
 }
 
-pub fn forbidden(activity: Activity, hour: u16) -> bool {
-    match activity {
-        Activity::Social | Activity::Fun => WORK_HOURS.contains(&hour),
-        Activity::Chess => CHESS_BAN_HOURS.contains(&hour),
-        _ => false,
-    }
+pub fn forbidden(activity: Activity, when: impl Into<When>) -> bool {
+    settings::get().forbids(activity, when.into())
 }
 
 /// Whether the whole program must be closed. Never true for a browser: there only one tab is the problem.
-pub fn must_close(exe: &str, hour: u16) -> bool {
-    forbidden(classify(exe, ""), hour)
+pub fn must_close(exe: &str, when: impl Into<When>) -> bool {
+    forbidden(classify(exe, ""), when)
 }
 
 /// The only praise after which she pets you.
@@ -238,9 +232,10 @@ pub struct Companion {
 
 impl Companion {
     /// Call once per second.
-    pub fn tick(&mut self, activity: Activity, hour: u16, idle_secs: u32) -> Mood {
-        let working_hours = WORK_HOURS.contains(&hour);
-        let banned = forbidden(activity, hour);
+    pub fn tick(&mut self, activity: Activity, when: impl Into<When>, idle_secs: u32) -> Mood {
+        let when = when.into();
+        let working_hours = is_working_hour(when);
+        let banned = forbidden(activity, when);
         if idle_secs < IDLE_SECS {
             if banned {
                 self.trust -= PENALTY;
