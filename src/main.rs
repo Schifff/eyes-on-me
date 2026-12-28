@@ -62,6 +62,8 @@ use windows_sys::{
 const TICK_MS: u32 = 30;
 /// While she moves, a new picture comes with every picture of the screen, but not more often than this.
 const SMOOTH_MS: f32 = 11.0;
+/// Even standing still she is painted this often, for example because the bar at her feet grows.
+const STILL_MS: u128 = 200;
 /// How fast she gets up to speed and slows down, in metres per second, every second.
 const PUSH: f32 = 1.7;
 const ANGRY_PUSH: f32 = 3.5;
@@ -429,6 +431,11 @@ struct App {
     last_picture: Instant,
     seconds: f32,
     talked: u64,
+    /// What the last picture showed besides her, where it was, and for how many pictures that has been so.
+    painted_on: Option<(bool, bool, bool, (u32, u32), (i32, i32))>,
+    same_place: u32,
+    drawn_at: Instant,
+    blush_drawn: f32,
     locked_since: Option<u64>,
     /// Since when you hold Esc to put the letter away.
     put_away_since: Option<u64>,
@@ -603,6 +610,10 @@ fn run() {
             last_picture: Instant::now(),
             seconds: 0.0,
             talked: 0,
+            painted_on: None,
+            same_place: 0,
+            drawn_at: Instant::now(),
+            blush_drawn: 0.0,
             locked_since: None,
             put_away_since: None,
             #[cfg(debug_assertions)]
@@ -1415,6 +1426,17 @@ impl App {
                 None => return,
             }
         }
+        let bubble = (self.now < self.quiet_at || exercise.is_some()) && self.silent;
+        // A picture in which nothing has moved by half a point looks the same as the last one.
+        let painted_on = (bubble, joyful, self.full, size, pos);
+        self.same_place = if self.painted_on == Some(painted_on) { self.same_place + 1 } else { 0 };
+        self.painted_on = Some(painted_on);
+        if self.same_place >= 3 && !joyful && !self.body.has_new_face() && self.drawn_at.elapsed().as_millis() < STILL_MS && self.is_still(size) {
+            self.draw_light(&area);
+            self.draw_letter(&area);
+            return;
+        }
+        self.drawn_at = Instant::now();
         // A picture from a moment ago belongs where she was a moment ago.
         let was = std::mem::replace(&mut self.pos, pos);
         let pos = if journal::cost(" draw her", || self.draw_her()) { was } else { pos };
@@ -1436,7 +1458,6 @@ impl App {
         clear_right_of(&mut self.map, area.right - pos.0);
         self.draw_light(&area);
         self.draw_letter(&area);
-        let bubble = (self.now < self.quiet_at || exercise.is_some()) && self.silent;
         if bubble {
             draw::bubble(&mut self.map, self.scale);
         }
@@ -1472,7 +1493,15 @@ impl App {
 
     /// Draws the model. Graphics cards can vanish for a moment, for example during a driver update.
     /// Draws the model. True if the picture shows her a moment ago.
+    fn is_still(&mut self, size: (u32, u32)) -> bool {
+        let full = draw::FULL_HEIGHT * self.scale;
+        let camera = draw::camera(size.0 as f32, full, self.body.place);
+        let blush = self.body.cheek().w;
+        self.gpu.as_mut().is_some_and(|g| (blush - self.blush_drawn).abs() < 0.02 && g.is_still(camera, &self.body.bones, size, full))
+    }
+
     fn draw_her(&mut self) -> bool {
+        self.blush_drawn = self.body.cheek().w;
         let full = draw::FULL_HEIGHT * self.scale;
         if self.gpu.as_ref().is_some_and(|g| g.seen_at < full * 0.95) {
             (self.gpu, self.next_gpu) = (None, 0); // a larger screen needs finer textures

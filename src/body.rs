@@ -707,6 +707,11 @@ impl Body {
         changed.into_iter().map(|m| (m, self.points[m].as_slice())).collect()
     }
 
+    /// Her expression has changed since the last picture.
+    pub fn has_new_face(&self) -> bool {
+        !self.face_changed.is_empty()
+    }
+
     /// All faces must be sent again, because the renderer is new.
     pub fn resend_faces(&mut self) {
         self.face_changed = (0..self.points.len()).filter(|&m| !self.points[m].is_empty()).collect();

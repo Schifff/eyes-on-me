@@ -292,6 +292,10 @@ pub struct Gpu {
     /// These points tell how much room she needs, together with the number of bones of each mesh.
     outposts: Vec<Vec<Vertex>>,
     joints: Vec<usize>,
+    /// Where they are in this moment, and where they were in the last picture.
+    posts: Vec<glam::Vec2>,
+    posts_drawn: Vec<glam::Vec2>,
+    measured: Option<Area>,
     /// Mesh and part, in drawing order.
     order: Vec<(usize, usize)>,
     canvas: Option<Canvas>,
@@ -422,11 +426,31 @@ const CUBE: f32 = 0.02;
 type Area = (u32, u32, u32, u32);
 
 impl Gpu {
+    /// Nothing of her has moved by half a point since the last picture, so a new one would look the same.
+    pub fn is_still(&mut self, camera: Mat4, bones: &[[Mat4; MAX_BONES]], size: (u32, u32), full_height: f32) -> bool {
+        let still = self.moved(camera, bones, size, full_height) < 0.5;
+        if still {
+            self.measured = None; // by the next picture she will be in another pose
+        }
+        still
+    }
+
+    /// How far she has moved since the last picture: the largest way of any part of her, in points of the screen.
+    /// Call it right before `draw`, which then need not look again.
+    fn moved(&mut self, camera: Mat4, bones: &[[Mat4; MAX_BONES]], size: (u32, u32), full_height: f32) -> f32 {
+        self.measured = Some(self.room(camera, bones, size, full_height));
+        if self.posts.len() != self.posts_drawn.len() || self.canvas.as_ref().is_none_or(|c| c.of != size) {
+            return f32::INFINITY;
+        }
+        self.posts.iter().zip(&self.posts_drawn).map(|(a, b)| a.distance_squared(*b)).fold(0.0, f32::max).sqrt()
+    }
+
     /// The part of the picture that she can fill in this pose.
-    fn room(&self, camera: Mat4, bones: &[[Mat4; MAX_BONES]], (w, h): (u32, u32), full_height: f32) -> Area {
+    fn room(&mut self, camera: Mat4, bones: &[[Mat4; MAX_BONES]], (w, h): (u32, u32), full_height: f32) -> Area {
         // Beside each of these points there are others, and her outline.
         let (more_x, more_y) = (1.5 * CUBE * camera.x_axis.x.abs(), 1.5 * CUBE * camera.y_axis.y.abs());
         let (mut low, mut high) = (glam::Vec2::MAX, glam::Vec2::MIN);
+        self.posts.clear();
         for ((points, bones), mesh) in self.outposts.iter().zip(bones).zip(&self.joints) {
             let to_screen: Vec<Mat4> = bones[..*mesh].iter().map(|b| camera * *b).collect();
             for v in points {
@@ -437,6 +461,7 @@ impl Gpu {
                 }
                 debug_assert!(at.z > 0.0 && at.z < at.w, "she reaches out of the depth: {}", at.z / at.w);
                 let to_picture = |x: f32, y: f32| glam::Vec2::new((x / at.w * 0.5 + 0.5) * w as f32, (0.5 - y / at.w * 0.5) * full_height);
+                self.posts.push(to_picture(at.x, at.y));
                 low = low.min(to_picture(at.x - more_x, at.y + more_y));
                 high = high.max(to_picture(at.x + more_x, at.y - more_y));
             }
@@ -607,6 +632,9 @@ impl Gpu {
                 outposts: model.meshes.iter().map(outposts).collect(),
                 joints: model.meshes.iter().map(|m| m.joints.len()).collect(),
                 order,
+                posts: Vec::new(),
+                posts_drawn: Vec::new(),
+                measured: None,
                 canvas: None,
                 seen_at,
                 drawn: 0,
@@ -733,7 +761,8 @@ impl Gpu {
     /// True if the picture is the one from the time before.
     pub fn draw(&mut self, model: &Model, camera: Mat4, light: Vec3, cheek: Vec4, bones: &[[Mat4; MAX_BONES]], map: &mut Pixmap, full_height: f32) -> Result<bool> {
         let size = (map.width(), map.height());
-        let room = self.room(camera, bones, size, full_height);
+        let room = self.measured.take().unwrap_or_else(|| self.room(camera, bones, size, full_height));
+        std::mem::swap(&mut self.posts, &mut self.posts_drawn);
         #[cfg(test)]
         let room = if self.all_of_it { (0, 0, size.0, size.1) } else { room };
         self.canvas(size, (room.2, room.3))?;
@@ -993,6 +1022,59 @@ mod tests {
         }
     }
 
+    /// How many pictures a second are needed so that nothing jumps further than half a point. Run with:
+    /// cargo test pictures_needed -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn pictures_needed() {
+        use crate::{body::{tests::ACT, Act, Gesture}, mood::Mood};
+        let file = include_bytes!("../model/companion.vrm");
+        let mut body = crate::body::Body::new(crate::vrm::load(file).unwrap()).unwrap();
+        let posts: Vec<_> = body.model.meshes.iter().map(outposts).collect();
+        let lips = |t: f32| crate::voice::Lips { open: (t * 9.0).sin().abs(), wide: (t * 5.0).sin() };
+        let cases: [(&str, f32, Box<dyn Fn(f32) -> Act>); 6] = [
+            ("standing in the corner", 30.0, Box::new(|t| Act { time: t, ..ACT })),
+            ("the same on battery", 16.0, Box::new(|t| Act { time: t, ..ACT })),
+            ("angry, full height", 60.0, Box::new(|t| Act { time: t, mood: Mood::Angry, ..ACT })),
+            ("angry and talking", 60.0, Box::new(move |t| Act { time: t, mood: Mood::Angry, talking: true, lips: lips(t), ..ACT })),
+            ("a gesture", 60.0, Box::new(|t| Act { time: t, gesture: Some((Gesture::Lean, (t / 3.0) % 1.0)), ..ACT })),
+            ("a dance", 60.0, Box::new(|t| Act { time: t, mood: Mood::Delighted, dance: Some(1), ..ACT })),
+        ];
+        for (name, rate, act) in cases {
+            let camera = crate::draw::camera(745.0, 1528.0, 0.0);
+            let mut shown: Vec<glam::Vec2> = Vec::new();
+            let (mut steps, mut mesh_moves) = (Vec::new(), [0.0f32; 3]);
+            let mut drawn = [0; 3];
+            let limits = [0.25, 0.5, 1.0];
+            let mut last = [Vec::new(), Vec::new(), Vec::new()];
+            for i in 0..(rate as usize * 14) {
+                body.update(&act(i as f32 / rate), 1.0 / rate);
+                if i < rate as usize * 4 { continue; }
+                let mut at = Vec::new();
+                let mut starts = Vec::new();
+                for (posts, bones) in posts.iter().zip(&body.bones) {
+                    starts.push(at.len());
+                    at.extend(posts.iter().map(|v| {
+                        let p: Vec3 = v.joints.iter().zip(v.weights).map(|(&j, w)| bones[j as usize].transform_point3(v.position) * w).sum();
+                        let c = camera * p.extend(1.0);
+                        glam::Vec2::new(c.x / c.w * 372.5, c.y / c.w * 764.0)
+                    }));
+                }
+                let far = |a: &[glam::Vec2], b: &[glam::Vec2]| a.iter().zip(b).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max);
+                if !shown.is_empty() {
+                    steps.push(far(&at, &shown));
+                    for m in 0..3 { let r = starts[m]..starts.get(m + 1).copied().unwrap_or(at.len()); mesh_moves[m] += far(&at[r.clone()], &shown[r]); }
+                }
+                for (k, limit) in limits.iter().enumerate() {
+                    if last[k].is_empty() || far(&at, &last[k]) >= *limit { last[k] = at.clone(); drawn[k] += 1; }
+                }
+                shown = at;
+            }
+            steps.sort_by(f32::total_cmp);
+            println!("NEED {name}, {rate} a second: step half {:.2}, 95% {:.2} points; by part face {:.2} body {:.2} hair {:.2}; needed for 0.25: {}, 0.5: {}, 1: {}", steps[steps.len() / 2], steps[steps.len() * 95 / 100], mesh_moves[0] / steps.len() as f32, mesh_moves[1] / steps.len() as f32, mesh_moves[2] / steps.len() as f32, drawn[0] / 10, drawn[1] / 10, drawn[2] / 10);
+        }
+    }
+
     /// What the card does in a picture, step by step. Run with: cargo test where_the_time_goes -- --ignored --nocapture
     #[test]
     #[ignore = "a measurement, not a check"]
@@ -1090,6 +1172,26 @@ mod tests {
             }
         }
         assert!(sizes.len() == 2 && sizes[1] < sizes[0], "{sizes:?}");
+    }
+
+    #[test]
+    fn notices_how_far_she_has_moved() {
+        let file = include_bytes!("../model/companion.vrm");
+        let model = crate::vrm::load(file).unwrap();
+        let mut gpu = Gpu::new(&model, file, 500.0).unwrap();
+        let bones = vec![[Mat4::IDENTITY; MAX_BONES]; model.meshes.len()];
+        let mut map = Pixmap::new(300, 500).unwrap();
+        let camera = |x: f32| crate::draw::camera(300.0, 500.0, x);
+        assert_eq!(gpu.moved(camera(0.0), &bones, (300, 500), 500.0), f32::INFINITY, "there is no picture yet");
+        gpu.draw(&model, camera(0.0), Vec3::NEG_Z, Vec4::ZERO, &bones, &mut map, 500.0).unwrap();
+        assert_eq!(gpu.moved(camera(0.0), &bones, (300, 500), 500.0), 0.0);
+        // Many small steps count together, because each is measured from the last picture.
+        let centimetre = 0.01 / crate::draw::METRES / crate::draw::FULL_HEIGHT * 500.0;
+        for i in 1..=5 {
+            let far = gpu.moved(camera(0.01 * i as f32), &bones, (300, 500), 500.0);
+            assert!((0.8..1.4).contains(&(far / (centimetre * i as f32))), "{far} after {i} cm");
+        }
+        assert_eq!(gpu.moved(camera(0.0), &bones, (300, 400), 500.0), f32::INFINITY, "another size");
     }
 
     #[test]
