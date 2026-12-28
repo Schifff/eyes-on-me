@@ -635,6 +635,7 @@ fn run() {
         };
         let mut app = app;
         app.say(if private { mood::HELLO } else { mood::NOT_PRIVATE });
+        body::forget_tiny_numbers();
         APP.set(Some(app));
         tray(hwnd, NIM_ADD);
         WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);

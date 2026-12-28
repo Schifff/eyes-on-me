@@ -189,7 +189,7 @@ const SAMPLES: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC { Count: 8, Quality: 0 };
 /// Points along one side of the picture that the light sees.
 const SHADOW_SIZE: u32 = 2048;
 /// So many pictures later the canvas may become smaller again.
-const SHRINK_AFTER: u32 = 900;
+const SHRINK_AFTER: u32 = 300;
 
 /// In steps, so that breathing does not change the size.
 fn room_for(needed: u32) -> u32 {
@@ -688,8 +688,9 @@ impl Gpu {
             turn: 0,
             waiting: None,
             of,
-            needed,
-            counted: 0,
+            // The first pose is often not the usual one, so it does not count, and she looks again soon.
+            needed: if before == (0, 0) { (0, 0) } else { needed },
+            counted: if before == (0, 0) { SHRINK_AFTER - 40 } else { 0 },
             smooth,
         });
         Ok(())
@@ -968,6 +969,30 @@ mod tests {
         }
     }
 
+    /// Processor cycles of the whole program for a picture, with the same pauses as in real life. Milliseconds say
+    /// nothing here, because the clock changes. Run with: cargo test cycles_for_a_picture -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn cycles_for_a_picture() {
+        use windows_sys::Win32::System::{Threading::{GetCurrentProcess, GetCurrentThread}, WindowsProgramming::{QueryProcessCycleTime, QueryThreadCycleTime}};
+        let cycles = || unsafe { let (mut p, mut t) = (0, 0); QueryProcessCycleTime(GetCurrentProcess(), &mut p); QueryThreadCycleTime(GetCurrentThread(), &mut t); (p, t) };
+        let file = include_bytes!("../model/companion.vrm");
+        let mut body = crate::body::Body::new(crate::vrm::load(file).unwrap()).unwrap();
+        (0..60).for_each(|_| body.rest_for_test());
+        let mut gpu = Gpu::new(&body.model, file, 1528.0).unwrap();
+        gpu.ahead = true;
+        let mut map = Pixmap::new(745, 857).unwrap();
+        for _ in 0..3 {
+            let before = cycles();
+            for _ in 0..90 {
+                gpu.draw(&body.model, crate::draw::camera(745.0, 1528.0, body.place), crate::draw::LIGHT, body.cheek(), &body.bones, &mut map, 1528.0).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            let after = cycles();
+            println!("CYCLES {:.2} million for a picture, {:.2} of them in this thread", (after.0 - before.0) as f64 / 90e6, (after.1 - before.1) as f64 / 90e6);
+        }
+    }
+
     /// What the card does in a picture, step by step. Run with: cargo test where_the_time_goes -- --ignored --nocapture
     #[test]
     #[ignore = "a measurement, not a check"]
@@ -1045,6 +1070,26 @@ mod tests {
             }
         }
         println!("widest canvas {widest} of {w}, at most {most} points differ");
+    }
+
+    #[test]
+    fn the_canvas_becomes_small_again_and_then_stays() {
+        let file = include_bytes!("../model/companion.vrm");
+        let mut body = crate::body::Body::new(crate::vrm::load(file).unwrap()).unwrap();
+        let mut gpu = Gpu::new(&body.model, file, 764.0).unwrap();
+        let mut map = Pixmap::new(373, 428).unwrap();
+        let apart = vec![[Mat4::IDENTITY; MAX_BONES]; body.model.meshes.len()];
+        let mut sizes = Vec::new();
+        for i in 0..700 {
+            body.rest_for_test();
+            let bones = if i == 0 { &apart } else { &body.bones };
+            gpu.draw(&body.model, crate::draw::camera(373.0, 764.0, body.place), crate::draw::LIGHT, body.cheek(), bones, &mut map, 764.0).unwrap();
+            let width = gpu.canvas.as_ref().unwrap().width;
+            if sizes.last() != Some(&width) {
+                sizes.push(width);
+            }
+        }
+        assert!(sizes.len() == 2 && sizes[1] < sizes[0], "{sizes:?}");
     }
 
     #[test]

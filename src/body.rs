@@ -328,6 +328,16 @@ pub struct Body {
     pointing: usize,
 }
 
+/// A movement that fades out ends in numbers like 1e-40. The processor needs a hundred times longer for each of those,
+/// so on this thread they count as zero.
+pub fn forget_tiny_numbers() {
+    use std::arch::x86_64::*;
+    const FLUSH_TO_ZERO: u32 = 0x8000;
+    const TINY_IS_ZERO: u32 = 0x0040;
+    #[allow(deprecated)]
+    unsafe { _mm_setcsr(_mm_getcsr() | FLUSH_TO_ZERO | TINY_IS_ZERO) };
+}
+
 impl Body {
     /// None if the model has more bones than the renderer can take.
     pub fn new(model: Model) -> Option<Body> {
@@ -869,6 +879,16 @@ pub mod tests {
             }
             before = now;
         }
+    }
+
+    #[test]
+    fn tiny_numbers_are_zero() {
+        std::thread::spawn(|| {
+            let tiny = std::hint::black_box(1e-30f32);
+            assert!(tiny * std::hint::black_box(1e-10) > 0.0);
+            forget_tiny_numbers();
+            assert_eq!(std::hint::black_box(tiny) * std::hint::black_box(1e-10), 0.0);
+        }).join().unwrap();
     }
 
     #[test]
