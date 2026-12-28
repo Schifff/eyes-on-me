@@ -488,8 +488,10 @@ struct Work {
 impl Work {
     /// None if the answer has to wait.
     fn look(&mut self, question: Question) -> Option<Answer> {
+        crate::journal::trace(|| format!("  begins to read window {:x}", question.window));
         let page = self.tools.as_ref().and_then(|t| shown_page(t, question.window));
         let certain = page.is_some();
+        crate::journal::trace(|| format!("  read window {:x}: {:?} seen {} | title {}", question.window, page.as_ref().map(|p| p.address.chars().take(40).collect::<String>()), page.as_ref().is_some_and(|p| p.visible), question.title));
         let page = page.or_else(|| {
             let address = self.tools.as_ref().and_then(|t| address(t, question.window))?;
             Some(Shown { address, visible: true })
@@ -567,7 +569,9 @@ impl Scout {
                             looks.push(question);
                         }
                         Order::Close { window, address } => {
-                            if !work.tools.as_ref().is_some_and(|t| close_shown_tab(t, window, &address)) {
+                            let done = work.tools.as_ref().is_some_and(|t| close_shown_tab(t, window, &address));
+                            crate::journal::trace(|| format!("  closing in window {window:x}: {done}"));
+                            if !done {
                                 let _ = reply.send(Reply::NotClosed(window));
                                 wake();
                             }

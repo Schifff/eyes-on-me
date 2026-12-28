@@ -1801,6 +1801,11 @@ impl App {
         if !mood::is_working_hour(unsafe { local_time() }.wHour) {
             return by_title;
         }
+        // The window of a web app is only for this one site and says so from the start, long before the page is there.
+        let as_app = mood::classify_web_app(&front.title);
+        if mood::forbidden(as_app, unsafe { local_time() }.wHour) && is_web_app(front.window) {
+            return as_app;
+        }
         let title = mood::page_title(&front.title);
         let guess = self.lessons.read(&title);
         let Some(page) = self.look(front, &title, guess.learn < LEARNING) else {
@@ -1895,6 +1900,7 @@ impl App {
         let id = window as isize;
         let guessed = self.guessed.clone();
         let activity = self.judge(&front);
+        journal::trace(|| format!("window {id:x} front {in_front} {activity:?} {} | {}", front.exe(), front.title.chars().take(50).collect::<String>()));
         if !in_front {
             self.guessed = guessed; // corrections are about what you use
         }
@@ -1914,12 +1920,12 @@ impl App {
             close_program(front.exe())
         } else if !mood::forbidden(activity, hour) {
             return;
+        } else if browser && is_web_app(front.window) {
+            PostMessageW(front.window, WM_CLOSE, 0, 0) != 0
         } else if browser && !self.is_certain(&front) {
             return; // the page is being read
         } else if browser && !in_front && !self.seen.get(&id).is_some_and(|s| s.answer.certain && s.answer.visible) {
             return; // behind other windows it does not disturb
-        } else if browser && is_web_app(front.window) {
-            PostMessageW(front.window, WM_CLOSE, 0, 0) != 0
         } else if let Some(address) = self.seen.get(&id).filter(|s| browser && s.answer.certain && !self.by_keyboard.contains(&id)).map(|s| s.answer.address.clone()) {
             self.scout.close(id, &address);
             true
@@ -1934,6 +1940,7 @@ impl App {
             // Only words gave it away, so be gentle: the program may still ask you to save.
             PostMessageW(front.window, WM_CLOSE, 0, 0) != 0
         };
+        journal::trace(|| format!("told window {id:x} to close: {closed}"));
         // Ctrl+W hits whatever is there, so a slow browser must not be told twice.
         let pause = if self.by_keyboard.contains(&id) { CLOSE_PAUSE_MS - CLOSE_AGAIN_MS } else { 0 };
         self.closing.insert(id, self.now + pause);
@@ -1949,7 +1956,8 @@ impl App {
         self.gesture = Some((Gesture::Wag, self.now));
         self.day.caught += 1;
         journal::note(&format!("{} {activity:?}: {} | {}", if closed { "closed" } else { "could not close" }, front.exe(), mood::title_for_diary(&front.title)));
-        if self.visible && self.coach.strike(self.now / 1000) {
+        let calm = cfg!(debug_assertions) && std::env::var_os("TEST_CALM").is_some(); // no sprints while measuring
+        if self.visible && !calm && self.coach.strike(self.now / 1000) {
             journal::note("a sprint begins");
             self.say(sprint::START);
             self.gesture = Some((Gesture::Lean, self.now));

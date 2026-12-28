@@ -88,6 +88,16 @@ fn classify_page(title: &str) -> Activity {
     page_names(title).iter().find_map(|name| known_page(&name.to_lowercase())).unwrap_or(Activity::Work)
 }
 
+/// What a web app is, by the name of its window: "Page — Name (Company) in Profile — Mozilla Firefox". The name is
+/// there from the start, long before the page is.
+pub fn classify_web_app(title: &str) -> Activity {
+    let names = page_names(title);
+    let app = names[0].rsplit(" — ").next().unwrap_or_default();
+    let app = app.rsplit_once(" in ").map_or(app, |(name, _)| name);
+    let app = app.split(" (").next().unwrap_or_default().trim().to_lowercase();
+    known_page(&app).unwrap_or(Activity::Work)
+}
+
 /// The title of the page in a window, without the name of the browser and without a counter of unread things.
 pub fn page_title(title: &str) -> String {
     page_names(title).swap_remove(0)
@@ -456,6 +466,16 @@ mod tests {
                 assert!(word.to_lowercase().chars().any(|c| "aeiouy".contains(c)), "{word} in {line:?}");
             }
             assert!(!line.contains("..") && !line.contains(':'), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn knows_web_apps_from_their_first_moment() {
+        for title in ["Instagram (Facebook) in Originalprofil — Mozilla Firefox", "Instagram (Facebook) in Originalprofil – Mozilla Firefox", "Instagram — Instagram (Facebook) in Originalprofil — Mozilla Firefox", "(3) Discord | Friends — Discord in Originalprofil — Mozilla Firefox"] {
+            assert_eq!(classify_web_app(title), Activity::Social, "{title}");
+        }
+        for title in ["", "Mozilla Firefox", "Notion in Originalprofil — Mozilla Firefox", "How Instagram works — Moodle in Originalprofil — Mozilla Firefox", "Instagram — Notion (Notion Labs) in Work — Mozilla Firefox"] {
+            assert_eq!(classify_web_app(title), Activity::Work, "{title}");
         }
     }
 

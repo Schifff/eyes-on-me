@@ -32,6 +32,22 @@ fn write(path: &Path, when: &str, text: &str) -> std::io::Result<()> {
     fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(format!("{when}  {text}\r\n").as_bytes())
 }
 
+/// With TEST_TRACE, what she notices is written with the time in milliseconds, to find out where time is lost.
+#[cfg(debug_assertions)]
+pub fn trace(what: impl FnOnce() -> String) {
+    use std::io::Write;
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("TEST_TRACE").is_some());
+    if *ON {
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis() % 1_000_000);
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(file("-trace")) {
+            let _ = writeln!(f, "{ms} {}", what());
+        }
+    }
+}
+
+#[cfg(not(debug_assertions))]
+pub fn trace(_: impl FnOnce() -> String) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
