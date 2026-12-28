@@ -11,17 +11,6 @@ const STRIDE: f32 = 1.0;
 /// How much of her walking the hair feels.
 const WIND: f32 = 0.3;
 
-/// Out of her corner and back she takes stairs, with this many steps.
-const STAIRS: f32 = 4.0;
-
-/// How high she is on the stairs, 0 to 1, at a point of the way. She rises with every step.
-pub fn climbed(way: f32) -> f32 {
-    let steps = way.clamp(0.0, 1.0) * STAIRS;
-    let part = steps.fract();
-    let smooth = part * part * (3.0 - 2.0 * part);
-    (steps.floor() + smooth * 0.8 + part * 0.2) / STAIRS
-}
-
 /// Small things she does now and then.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Gesture {
@@ -72,8 +61,6 @@ pub struct Act {
     pub look: (f32, f32),
     /// Speed towards the right of the screen in metres per second.
     pub speed: f32,
-    /// How far she is on the stairs, while she takes them.
-    pub stairs: Option<f32>,
     /// What she does, and how much of it is done, 0 to 1.
     pub gesture: Option<(Gesture, f32)>,
     /// Seconds since anything, for movement that repeats.
@@ -213,21 +200,16 @@ fn pose(act: &Act, step: f32, walking: f32) -> Turns {
     let slow = (act.time * 0.9).sin();
     // She shifts her weight from one leg to the other every few seconds.
     let shift = ((act.time * 0.42).sin() * 2.2).clamp(-1.0, 1.0);
-    let sway = act.stairs.map_or(step.sin() * walking * 2.2, |way| (way * STAIRS / 2.0 * TAU).sin() * 5.0);
-    let hip = if act.dance.is_some() && walking < 0.4 {
-        0.0
-    } else if act.stairs.is_some() { sway } else { sway + shift * 2.6 * (1.0 - walking) };
+    let hip = if act.dance.is_some() && walking < 0.4 { 0.0 } else { step.sin() * walking * 2.2 + shift * 2.6 * (1.0 - walking) };
     for (side, leg) in LEGS.iter().enumerate() {
         // Standing: a little apart, toes slightly out
         let out_to_side = if side == 0 { 1.0 } else { -1.0 };
         let (swing, knee) = stride((step / TAU + side as f32 * 0.5).fract());
         let (swing, knee) = (swing * walking, knee * walking);
         // Resting on one leg, the other knee is loose.
-        let loose = if act.stairs.is_none() { (shift * out_to_side).max(0.0) * 9.0 * (1.0 - walking) } else { 0.0 };
-        // On the stairs one knee after the other comes up, only so far that her skirt stays where it is.
-        let up = act.stairs.map_or(0.0, |way| ((way * STAIRS / 2.0 + side as f32 * 0.5) * TAU).sin().max(0.0));
-        let knee = knee + loose * 1.6 + up * 50.0;
-        let swing = swing + loose * 0.4 + up * 6.0;
+        let loose = (shift * out_to_side).max(0.0) * 9.0 * (1.0 - walking);
+        let knee = knee + loose * 1.6;
+        let swing = swing + loose * 0.4;
         out.push((leg[0], turn(swing + knee * 0.35, 8.0 * out_to_side * (1.0 - walking), -2.5 * out_to_side * (1.0 - walking) - hip)));
         out.push((leg[1], turn(-knee, 0.0, 0.0)));
         out.push((leg[2], turn((knee * 0.65 - swing) * 0.6, 0.0, 2.5 * out_to_side * (1.0 - walking))));
@@ -238,12 +220,6 @@ fn pose(act: &Act, step: f32, walking: f32) -> Turns {
     }
     let breathe = (act.time * 1.6).sin();
     out.extend([("spine", turn(0.8 * breathe, slow * 1.5, -hip * 1.3)), ("chest", turn(0.8 * breathe, step.sin() * -7.0 * walking, 0.0)), ("hips", turn(0.0, step.sin() * 5.0 * walking, hip)), ("head", turn(0.0, 0.0, hip * 0.5 + slow * 1.2))]);
-    if let Some(way) = act.stairs {
-        for side in 0..2 {
-            arm_down(&mut out, side, -((way * STAIRS / 2.0 + side as f32 * 0.5) * TAU).sin() * 20.0);
-        }
-        return out;
-    }
     if walking > 0.3 && act.mood != Mood::Angry {
         for side in 0..2 {
             arm_down(&mut out, side, (step + side as f32 * PI + PI).sin() * 22.0 * walking);
@@ -451,8 +427,8 @@ impl Body {
             self.gesture(&mut goal, gesture, part);
         }
         self.blush += (act.blush - self.blush) * ease(2.0);
-        // Dances are quick, and stairs must keep up with her feet.
-        let quick = if act.dance.is_some() { 26.0 } else if act.stairs.is_some() { 14.0 } else { 8.0 };
+        // Dances are quick.
+        let quick = if act.dance.is_some() { 26.0 } else { 8.0 };
         self.quick += (quick - self.quick) * ease(3.0);
         let rate = ease(self.quick);
         for ((now, towards), goal) in self.turns.iter_mut().zip(&mut self.towards).zip(goal) {
@@ -692,7 +668,7 @@ mod tests {
     use crate::gpu::Gpu;
     use tiny_skia::*;
 
-    const ACT: Act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Lips { open: 0.0, wide: 0.0 }, talking: false, pet: None, point: None, eyes_only: false, blush: 0.0, look: (0.0, 0.15), speed: 0.0, stairs: None, gesture: None, time: 0.0 };
+    const ACT: Act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Lips { open: 0.0, wide: 0.0 }, talking: false, pet: None, point: None, eyes_only: false, blush: 0.0, look: (0.0, 0.15), speed: 0.0, gesture: None, time: 0.0 };
 
     fn her() -> Body {
         Body::new(crate::vrm::load(include_bytes!("../model/companion.vrm")).unwrap()).unwrap()
@@ -734,7 +710,6 @@ mod tests {
         sheet("pet", [(0.35, 1.5), (0.4, 1.1), (0.35, 0.6), (0.1, 1.2), (0.9, 0.2)].into_iter().map(|p| (Act { mood: Mood::Proud, pet: Some(p), blush: 1.0, look: (0.3, 0.2), ..ACT }, 2.0)).collect());
         let exercise = |point, look, eyes_closed| Act { point: Some(point), eyes_only: true, look, eyes_closed, ..ACT };
         sheet("exercise", vec![(exercise((1.2, 1.0), (0.6, 0.1), 0.0), 2.0), (exercise((-1.2, 1.0), (-0.6, 0.1), 0.0), 2.0), (exercise((-0.3, 1.9), (-0.2, -0.4), 0.0), 2.0), (exercise((0.03, 1.42), (0.0, 0.1), 0.0), 2.0), (Act { point: Some((0.8, 1.7)), look: (0.5, -0.15), ..ACT }, 2.0)]);
-        sheet("stairs", (0..6).map(|i| (Act { stairs: Some(0.05 + i as f32 * 0.09), ..ACT }, 1.0)).collect());
         sheet("gestures", [(Gesture::Hair, 0.2), (Gesture::Hair, 0.8), (Gesture::Stretch, 0.3), (Gesture::Think, 0.5), (Gesture::Wave, 0.4), (Gesture::Kiss, 0.3), (Gesture::Kiss, 0.7)].into_iter().map(|g| (Act { gesture: Some(g), mood: Mood::Proud, ..ACT }, 1.5)).collect());
         sheet("standing", [0.5, 4.0, 8.0, 11.0].into_iter().map(|time| (Act { time, ..ACT }, 1.2)).collect());
         sheet("dances", (0..DANCES.len()).map(|d| (Act { mood: Mood::Delighted, dance: Some(d), ..ACT }, 1.45)).collect());
@@ -830,7 +805,6 @@ mod tests {
             acts.extend((0..n).map(|i| Act { gesture: Some((g, i as f32 / n as f32)), ..ACT }));
             acts.extend([ACT; 30]);
         }
-        acts.extend((0..56).map(|i| Act { stairs: Some(i as f32 / 56.0), ..ACT }));
         acts.extend([Act { speed: 0.85, ..ACT }; 60]);
         acts.extend([ACT; 40]);
         for (i, act) in acts.iter().enumerate() {
@@ -843,12 +817,6 @@ mod tests {
             }
             before = now;
         }
-    }
-
-    #[test]
-    fn climbs_steadily() {
-        assert_eq!((climbed(0.0), climbed(1.0)), (0.0, 1.0));
-        assert!((0..1000).all(|i| climbed(i as f32 / 1000.0) <= climbed((i + 1) as f32 / 1000.0)));
     }
 
     #[test]

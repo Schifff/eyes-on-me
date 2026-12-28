@@ -41,32 +41,35 @@ use rules::Rules;
 use sprint::{Coach, Feed, News, Offences};
 use video::{Page, Question, Scout};
 use voice::Speech;
+use std::time::Instant;
 use std::{cell::RefCell, fs, io, path::PathBuf, mem::{size_of, zeroed}, ptr::{null, null_mut}};
 use tiny_skia::Pixmap;
 use windows_sys::{
     core::w,
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
+        Graphics::{Dwm::DwmFlush, Gdi::*},
         Security::*,
-        System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, Power::{IsPwrHibernateAllowed, SetSuspendState}, Shutdown::{InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED}, SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64}, Threading::*},
+        System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, Power::{GetSystemPowerStatus, IsPwrHibernateAllowed, SetSuspendState, SYSTEM_POWER_STATUS}, Shutdown::{InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED}, SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64}, Threading::*},
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
 
 /// How often she moves. Everything that takes time uses the clock, because timers run late.
 const TICK_MS: u32 = 30;
-/// While she walks or takes the stairs, twice as many pictures make it smooth.
-const MOVING_TICK_MS: u32 = 15;
-/// How long she takes for the stairs out of her corner. Angry, she is quicker.
-const STAIRS_MS: f32 = 2_000.0;
-const ANGRY_STAIRS_MS: f32 = 1_200.0;
+/// While she moves, a new picture comes with every picture of the screen, but not more often than this.
+const SMOOTH_MS: f32 = 11.0;
+/// How fast she gets up to speed and slows down, in metres per second, every second.
+const PUSH: f32 = 1.7;
+const ANGRY_PUSH: f32 = 3.5;
+/// So much of her window must leave the screen until nothing of her is seen.
+const OUT: f32 = 0.85;
 /// About this long she stands still between two small gestures.
 const GESTURE_PAUSE_MS: u64 = 25_000;
 /// Your mouse on her face makes her talk at most this often.
 const TEASE_PAUSE_MS: u64 = 90_000;
-/// Time between two pictures while nothing happens.
-const CALM_FRAME_MS: u64 = 85;
+/// Standing quietly in her corner on battery she needs fewer pictures.
+const SAVING_FRAME_MS: u64 = 60;
 const BUBBLE_MS: u64 = 6_000;
 /// Her size compared to normal text size, unless the screen is too small for her full height.
 const SIZE: f32 = 1.35;
@@ -173,6 +176,11 @@ struct Report {
     /// Set after the last sentence.
     ends: Option<u64>,
     letter: Letter,
+    /// The empty paper, and who is painting it: that takes too long to do it between two pictures.
+    paper: Option<Pixmap>,
+    painter: Option<std::thread::JoinHandle<Option<Pixmap>>>,
+    /// When she began with this part.
+    since: u64,
     /// When she arrived and showed you the letter.
     shown: Option<u64>,
     /// When she began to say what she thinks of your day.
@@ -218,6 +226,8 @@ struct App {
     day: Day,
     report: Option<Report>,
     card: HWND,
+    /// The heart and the stamp on the letter.
+    heart: HWND,
     /// Shows the light to follow during a break.
     light: HWND,
     /// Short breaks so far, so that they take turns.
@@ -252,8 +262,19 @@ struct App {
     /// Windows sound is at zero. Only then her words are written in a bubble.
     silent: bool,
     /// 0 when you see her to the waist, 1 at her full height.
-    rise: f32,
-    tick_ms: u32,
+    /// All of her is shown. In her corner it is only half.
+    full: bool,
+    /// She is moving, so pictures must come evenly.
+    lively: bool,
+    on_battery: bool,
+    /// Her own clock. The one of Windows jumps by 16 ms, and so would she.
+    clock: (Instant, u64),
+    last_picture: Instant,
+    seconds: f32,
+    talked: u64,
+    /// Every picture, to measure how smoothly she moves: when, checks and painting in ms, place, whether all of her is shown.
+    #[cfg(debug_assertions)]
+    pace: Vec<(f32, f32, f32, f32, bool, f32)>,
     gesture: Option<(Gesture, u64)>,
     next_gesture: u64,
     /// How far she has walked from the right corner, in pixels.
@@ -341,13 +362,15 @@ fn run() {
         assert!(!light.is_null(), "could not create the light");
         let card = CreateWindowExW(style, light_class.lpszClassName, w!("Report"), WS_POPUP, 0, 0, 0, 0, curtain, null_mut(), instance, null());
         assert!(!card.is_null(), "could not create the report card");
+        let heart = CreateWindowExW(style, light_class.lpszClassName, w!("Heart"), WS_POPUP, 0, 0, 0, 0, curtain, null_mut(), instance, null());
+        assert!(!heart.is_null(), "could not create the heart");
 
         let scale = fitting_scale(&work_area());
         let companion = load();
         let body = vrm::load(HER).and_then(Body::new).expect("the model is built in and tested");
         // You see her, but screen shares, recordings and screenshots do not. Debug builds stay
         // capturable, so the drawing can be checked with a screenshot.
-        let private = cfg!(debug_assertions) || [hwnd, curtain, light, card].iter().all(|&w| SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE) != 0);
+        let private = cfg!(debug_assertions) || [hwnd, curtain, light, card, heart].iter().all(|&w| SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE) != 0);
         let now = GetTickCount64();
         #[cfg(debug_assertions)]
         let breaks = std::env::var("TEST_BREAK").ok().and_then(|n| n.parse().ok()).map_or_else(Breaks::default, Breaks::due);
@@ -362,6 +385,7 @@ fn run() {
             day: fs::read_to_string(day_path()).ok().and_then(|t| Day::read(&t)).unwrap_or_default(),
             report: None,
             card,
+            heart,
             light,
             breaks_taken: 0,
             next_guard: 0,
@@ -389,8 +413,15 @@ fn run() {
             speech: None,
             silent: false,
             companion,
-            rise: 0.0,
-            tick_ms: TICK_MS,
+            full: false,
+            lively: false,
+            on_battery: false,
+            clock: (Instant::now(), now),
+            last_picture: Instant::now(),
+            seconds: 0.0,
+            talked: 0,
+            #[cfg(debug_assertions)]
+            pace: Vec::new(),
             gesture: None,
             next_gesture: now + GESTURE_PAUSE_MS,
             walked: 0.0,
@@ -425,8 +456,29 @@ fn run() {
         SetTimer(hwnd, 1, TICK_MS, None);
 
         let mut msg = zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            DispatchMessageW(&msg);
+        'running: loop {
+            if APP.with_borrow(|app| app.as_ref().is_some_and(|a| a.lively)) {
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == WM_QUIT {
+                        break 'running;
+                    }
+                    DispatchMessageW(&msg);
+                }
+                // Wait for the screen. If it is off, there is nothing to wait for.
+                let asked = Instant::now();
+                if DwmFlush() != 0 || asked.elapsed().as_millis() == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                APP.with_borrow_mut(|app| {
+                    if let Some(app) = app.as_mut().filter(|a| a.last_picture.elapsed().as_secs_f32() * 1000.0 >= SMOOTH_MS) {
+                        app.tick(hwnd);
+                    }
+                });
+            } else if GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                DispatchMessageW(&msg);
+            } else {
+                break;
+            }
         }
         // Let go of the graphics card while its helper threads still run, or the program never ends.
         APP.set(None);
@@ -436,7 +488,8 @@ fn run() {
 unsafe extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER => APP.with_borrow_mut(|app| {
-            if let Some(app) = app {
+            // While she moves, the main loop does this. A menu stops that loop, but not this timer.
+            if let Some(app) = app.as_mut().filter(|a| !a.lively || a.last_picture.elapsed().as_millis() > 40) {
                 app.tick(hwnd);
             }
         }),
@@ -549,6 +602,11 @@ fn save() {
             // If this fails, the next minute tries again.
             let _ = write_save(&app.companion);
             let _ = fs::write(day_path(), app.day.write());
+            #[cfg(debug_assertions)]
+            if !app.pace.is_empty() {
+                let rows: String = app.pace.iter().map(|p| format!("{:.2},{:.2},{:.2},{:.2},{},{:.2}\n", p.0, p.1, p.2, p.3, p.4 as u8, p.5)).collect();
+                let _ = fs::write(journal::file("-pace"), rows);
+            }
         }
     });
 }
@@ -793,6 +851,29 @@ unsafe fn front() -> Front {
 }
 
 /// The screen without the taskbar.
+/// One step of walking: gets up to speed, and slows down in time to stop at the goal.
+fn walk(place: f32, speed: f32, goal: f32, near: f32, top: f32, push: f32, dt: f32) -> (f32, f32) {
+    let away = goal - place;
+    if away.abs() <= near && speed == 0.0 {
+        return (if near <= 1.0 { goal } else { place }, 0.0);
+    }
+    let wanted = away.signum() * top.min((2.0 * 0.8 * push * away.abs()).sqrt());
+    let speed = speed + (wanted - speed).clamp(-push * dt, push * dt);
+    let step = speed * dt;
+    if step * away > 0.0 && step.abs() >= away.abs() || away.abs() <= 1.0 {
+        return (goal, 0.0);
+    }
+    (place + step, speed)
+}
+
+/// Makes everything transparent from this column on.
+fn clear_right_of(map: &mut Pixmap, column: i32) {
+    let (w, column) = (map.width() as usize, column.max(0) as usize);
+    if column < w {
+        map.data_mut().chunks_exact_mut(w * 4).for_each(|row| row[column * 4..].fill(0));
+    }
+}
+
 unsafe fn work_area() -> RECT {
     let mut area = zeroed();
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut area as *mut RECT as _, 0);
@@ -843,11 +924,15 @@ unsafe fn idle_secs() -> u32 {
 
 impl App {
     unsafe fn tick(&mut self, hwnd: HWND) {
-        self.now = GetTickCount64();
+        #[cfg(debug_assertions)]
+        let began = Instant::now();
+        self.now = self.clock.1 + self.clock.0.elapsed().as_millis() as u64;
         if self.now >= self.next_call_check {
             self.next_call_check = self.now + CALL_CHECK_MS;
             self.in_call = in_call() || self.is_serious();
             self.show_in_call &= self.in_call;
+            let mut power: SYSTEM_POWER_STATUS = zeroed();
+            self.on_battery = GetSystemPowerStatus(&mut power) != 0 && power.ACLineStatus == 0;
             self.silent = voice::is_silent(); // you may switch the sound off while she talks
         }
         if self.now >= self.next_second {
@@ -870,6 +955,7 @@ impl App {
                 self.day.reported = false;
                 journal::note("report interrupted");
             }
+            ShowWindow(self.heart, SW_HIDE);
             ShowWindow(self.card, SW_HIDE);
             self.last_tick = self.now;
             if self.speech.take().is_some() {
@@ -944,15 +1030,22 @@ impl App {
             self.gesture = Some((Gesture::IDLE[any % Gesture::IDLE.len()], self.now));
             self.next_gesture = self.now + GESTURE_PAUSE_MS + any as u64 % 20 * 1_000;
         }
-        let acts = self.gesture.is_some() || exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry || self.speech.is_some() || self.rise > 0.0 || self.walked > 0.0;
-        if !acts && self.now >= self.lively_until && self.now - self.last_tick < CALM_FRAME_MS {
+        let acts = self.gesture.is_some() || exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry || self.speech.is_some() || self.full || self.walked != 0.0;
+        self.lively = acts || self.now < self.lively_until;
+        if !self.lively && self.now - self.last_tick < SAVING_FRAME_MS && self.on_battery {
             return;
         }
         let area = work_area();
         self.scale = fitting_scale(&area); // the screen may have changed
 
-        let dt = ((self.now - self.last_tick) as f32 / 1000.0).min(0.1);
+        #[cfg(debug_assertions)]
+        let checked = began.elapsed();
+        #[cfg(debug_assertions)]
+        let at = self.clock.0.elapsed();
+        let dt = self.last_picture.elapsed().as_secs_f32().min(0.1);
+        self.last_picture = Instant::now();
         self.last_tick = self.now;
+        self.seconds = (self.seconds + dt) % 3_600.0;
 
         // Angry, she stands up and walks to your mouse. Happy, she walks out, dances and comes back.
         let width = (draw::WIDTH * self.scale) as i32;
@@ -967,30 +1060,26 @@ impl App {
             _ if petting => ((area.right - width / 2 - mouse.x) as f32 + PET_REACH * self.scale / draw::METRES).clamp(0.0, room),
             _ => 0.0,
         };
+        // To show all of her she walks out of the picture, and comes back in from there. The same on her way home.
+        let wants = exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry;
+        let out = width as f32 * OUT;
+        if self.full != wants && self.walked <= 1.0 - out {
+            self.full = wants;
+        }
+        let leaves = self.full != wants;
+        let goal = if leaves { -out } else { goal };
         let away = goal - self.walked;
         // Small movements of your mouse are not worth a walk.
-        let near = if self.speed == 0.0 && goal > 0.0 { 60.0 * self.scale } else { 2.0 };
-        let stands = goal > 0.0 || self.walked > 0.0 || mood == Mood::Angry || exercise.is_some() || reporting || joyful || petting;
-        // Down the stairs she goes when she is back in her corner.
-        let climb = dt * 1000.0 / if mood == Mood::Angry { ANGRY_STAIRS_MS } else { STAIRS_MS };
-        self.rise = if stands { (self.rise + climb).min(1.0) } else { (self.rise - climb).max(0.0) };
-        // She only walks once her feet are on the ground, and slows down before she arrives.
+        let near = if self.speed == 0.0 && goal > 0.0 && self.walked > 0.0 { 60.0 * self.scale } else { 1.0 };
         let pixels_per_metre = self.scale / draw::METRES;
-        let top_speed = if mood == Mood::Angry { ANGRY_WALK } else { WALK } * pixels_per_metre;
-        let wanted = if away.abs() <= near || self.rise < 1.0 { 0.0 } else { (away * 2.5).clamp(-top_speed, top_speed) };
-        self.speed += (wanted - self.speed) * (1.0 - (-5.0 * dt).exp());
-        let step = self.speed * dt;
-        if away.abs() <= near || (step.abs() >= away.abs() && step * away > 0.0) {
+        let (top, push) = if mood == Mood::Angry { (ANGRY_WALK, ANGRY_PUSH) } else { (WALK, PUSH) };
+        (self.walked, self.speed) = walk(self.walked, self.speed, goal, near, top * pixels_per_metre, push * pixels_per_metre, dt);
+        self.walked = self.walked.clamp(-out, room);
+        if away.abs() <= near {
             self.speed = 0.0;
-            if away.abs() <= 2.0 || step.abs() >= away.abs() {
-                self.walked = goal;
-            }
-        } else {
-            self.walked += step;
         }
-        self.walked = self.walked.clamp(0.0, room);
 
-        let height = draw::HEIGHT + (draw::FULL_HEIGHT - draw::HEIGHT) * body::climbed(self.rise);
+        let height = if self.full { draw::FULL_HEIGHT } else { draw::HEIGHT };
         let size = (width as u32, (height * self.scale) as u32);
         let pos = (area.right - width - self.walked as i32, area.bottom - size.1 as i32);
         // How far the mouse is from her eyes, as an angle
@@ -1012,13 +1101,15 @@ impl App {
                 target = (eye_x + 1.2 * pixels_per_metre, eye_y - 0.3 * pixels_per_metre);
                 point = place(target.0, target.1);
             }
-            // She reads her letter, shows you the line, and looks at you for the rest.
+            // She shows you a line of her letter, and then tells you what she thinks of it.
             _ => {
-                if let Some(Report { part: part @ (Part::Row(_) | Part::Verdict), shown: Some(_), letter, .. }) = &self.report {
+                if let Some(Report { part: Part::Row(i), since, shown: Some(_), letter, .. }) = &self.report {
                     let (paper, scale) = letter_place(&area);
-                    let y = paper.top as f32 + scale * if let Part::Row(i) = part { letter.row_top(*i) + 24.0 } else { letter::HEART.1 };
-                    point = place(paper.right as f32 - 40.0 * scale, y);
-                    if matches!(part, Part::Row(_)) {
+                    let y = paper.top as f32 + scale * (letter.row_top(*i) + 16.0);
+                    if self.now - since < 1_300 {
+                        point = place(paper.right as f32 - 40.0 * scale, y);
+                    }
+                    if self.now - since < 900 {
                         target = (paper.right as f32 - 200.0 * scale, y);
                     }
                 }
@@ -1053,26 +1144,24 @@ impl App {
             // Not like a clock, and sometimes twice
             _ => [0, 3_100, 7_900, 8_200, 12_400].contains(&(self.now % 15_000 / 100 * 100)),
         };
-        let tick_ms = if self.speed != 0.0 || (self.rise > 0.0 && self.rise < 1.0) { MOVING_TICK_MS } else { TICK_MS };
-        if tick_ms != self.tick_ms {
-            self.tick_ms = tick_ms;
-            SetTimer(hwnd, 1, tick_ms, None);
+        // Between two sentences her hands do not drop.
+        if self.speech.is_some() {
+            self.talked = self.now;
         }
         let act = Act {
             mood,
             dance: joyful.then_some(self.companion.dance),
             eyes_closed: if closed { 1.0 } else { 0.0 },
             lips: self.speech.as_ref().map(|s| s.mouth(self.now)).unwrap_or_default(),
-            talking: self.speech.is_some(),
+            talking: self.talked > 0 && self.now - self.talked < 1_200,
             pet,
             point,
             eyes_only: matches!(exercise, Some(Show::Light { .. })),
             blush,
             look: self.look,
             speed: -self.speed / pixels_per_metre,
-            stairs: (self.rise > 0.0 && self.rise < 1.0).then_some(self.rise),
             gesture: self.gesture.map(|(g, since)| (g, (self.now - since) as f32 / 1000.0 / g.seconds())),
-            time: (self.now % 3_600_000) as f32 / 1000.0,
+            time: self.seconds,
         };
         self.body.update(&act, dt);
 
@@ -1086,7 +1175,7 @@ impl App {
         if joyful {
             draw::hearts(&mut self.map, self.scale, (JOY_MS - (self.joy_until - self.now)) as f32 / 1000.0);
         }
-        if self.rise == 0.0 {
+        if !self.full {
             let session = self.companion.worked % SESSION;
             if let Some(part) = self.coach.progress() {
                 draw::progress(&mut self.map, self.scale, part, true);
@@ -1094,15 +1183,23 @@ impl App {
                 draw::progress(&mut self.map, self.scale, session as f32 / SESSION as f32, false);
             }
         }
+        // Beside this screen there may be another one.
+        clear_right_of(&mut self.map, area.right - pos.0);
         self.draw_light(&area);
         self.draw_letter(&area);
-        // What she reads out is already written on her letter.
-        let bubble = (self.now < self.quiet_at || exercise.is_some()) && self.silent && self.report.as_ref().is_none_or(|r| r.shown.is_none());
+        let bubble = (self.now < self.quiet_at || exercise.is_some()) && self.silent;
         if bubble {
             draw::bubble(&mut self.map, self.scale);
         }
         let words = Label { text: &self.text, area: draw::TEXT_BOX, size: 14.0, rgb: 0x3a2a4d, font: Font::Bold, align: Align::Middle, turn: 0.0 };
+        #[cfg(debug_assertions)]
+        let painted = began.elapsed();
         show(hwnd, &self.map, pos, self.scale, if bubble { std::slice::from_ref(&words) } else { &[] });
+        #[cfg(debug_assertions)]
+        if std::env::var_os("TEST_PACE").is_some() {
+            let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;
+            self.pace.push((ms(at), ms(checked), ms(painted - checked), self.walked, self.full, ms(began.elapsed() - painted)));
+        }
     }
 
     /// The light is a small window of its own, so that moving it costs almost nothing.
@@ -1196,7 +1293,7 @@ impl App {
         let grade = self.day.grade();
         journal::note(&format!("report: {} ({:.0} points): {:?}", grade.letter(), self.day.score(), self.day.rows().into_iter().map(|r| r.0).collect::<Vec<_>>()));
         (self.joy_until, self.pet_until) = (0, 0);
-        self.report = Some(Report { grade, speech: self.day.speech().into_iter(), part: Part::Opening, next: self.now, ends: None, letter: Letter::new(&self.day), shown: None, verdict: None, painted: None });
+        self.report = Some(Report { grade, speech: self.day.speech().into_iter(), part: Part::Opening, next: self.now, ends: None, letter: Letter::new(&self.day), paper: None, painter: None, since: self.now, shown: None, verdict: None, painted: None });
     }
 
     /// Sentence by sentence, then she praises you or sends you off.
@@ -1231,6 +1328,7 @@ impl App {
         match report.speech.next() {
             Some((part, line)) => {
                 report.part = part;
+                report.since = self.now;
                 if part == Part::Verdict {
                     report.verdict = Some(self.now);
                 }
@@ -1253,25 +1351,44 @@ impl App {
         let Some(report) = &mut self.report else {
             if IsWindowVisible(self.card) != 0 {
                 ShowWindow(self.card, SW_HIDE);
+                ShowWindow(self.heart, SW_HIDE);
             }
             return;
         };
-        if report.shown.is_none() && (self.rise < 0.95 || self.speed != 0.0 || self.walked == 0.0) {
+        let (place, scale) = letter_place(area);
+        let size = ((letter::SIZE.0 * scale) as u32, (letter::SIZE.1 * scale) as u32);
+        if report.paper.as_ref().is_none_or(|p| (p.width(), p.height()) != size) {
+            match report.painter.take() {
+                Some(painter) if painter.is_finished() => report.paper = painter.join().ok().flatten(),
+                Some(painter) => report.painter = Some(painter),
+                None => report.painter = Some(std::thread::spawn(move || letter::paper(scale))),
+            }
+            return;
+        }
+        if report.shown.is_none() && (!self.full || self.speed != 0.0 || self.walked <= 0.0) {
             return; // she brings it when she has arrived
         }
         report.shown.get_or_insert(self.now);
         let step = Step::at(report.letter.row_count(), report.part, report.verdict.map_or(0, |v| self.now - v));
-        let (place, scale) = letter_place(area);
+        let front = |window: HWND| {
+            if IsWindowVisible(window) == 0 {
+                SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+        };
         let same = |a: &RECT, b: &RECT| (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom);
-        if report.painted.as_ref().is_some_and(|(s, p)| *s == step && same(p, &place)) {
-            return;
+        if !report.painted.as_ref().is_some_and(|(s, p)| report.letter.is_same(*s, step) && same(p, &place)) {
+            let Some(mut map) = report.paper.clone() else { return };
+            report.letter.paint(&mut map, scale, step);
+            show(self.card, &map, (place.left, place.top), scale, &report.letter.labels(step));
+            report.painted = Some((step, place));
+            front(self.card);
         }
-        let Some(mut map) = Pixmap::new((place.right - place.left) as u32, (place.bottom - place.top) as u32) else { return };
-        report.letter.paint(&mut map, scale, step);
-        show(self.card, &map, (place.left, place.top), scale, &report.letter.labels(step));
-        report.painted = Some((step, place));
-        if IsWindowVisible(self.card) == 0 {
-            SetWindowPos(self.card, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if step.filled > 0.0 {
+            let [left, top, right, bottom] = letter::MOVING;
+            let Some(mut map) = Pixmap::new(((right - left) * scale) as u32, ((bottom - top) * scale) as u32) else { return };
+            report.letter.paint_moving(&mut map, scale, step);
+            show(self.heart, &map, (place.left + (left * scale) as i32, place.top + (top * scale) as i32), scale, &report.letter.moving_labels(step));
+            front(self.heart);
         }
     }
 
@@ -1862,20 +1979,89 @@ mod tests {
             let day = Day { date: 20260929 + i as u32 % 2, worked, caught, breaks: 5, perfect: 4, skipped: caught, sprints: caught / 3, reported: false };
             let letter = Letter::new(&day);
             let step = Step::at(letter.row_count(), Part::Closing, 99_250);
-            let mut map = Pixmap::new(w, h).unwrap();
+            let mut map = letter::paper(scale).unwrap();
             letter.paint(&mut map, scale, step);
-            let mut written = map.clone();
-            let fits = unsafe {
-                with_labels(&map, scale, &letter.labels(step), |_, out| {
-                    written.data_mut().chunks_exact_mut(4).zip(out.chunks_exact(4)).for_each(|(to, from)| to.copy_from_slice(&[from[2], from[1], from[0], from[3]]));
-                })
+            let write = |map: &Pixmap, labels: &[Label]| {
+                let mut written = map.clone();
+                let fits = unsafe {
+                    with_labels(map, scale, labels, |_, out| {
+                        written.data_mut().chunks_exact_mut(4).zip(out.chunks_exact(4)).for_each(|(to, from)| to.copy_from_slice(&[from[2], from[1], from[0], from[3]]));
+                    })
+                };
+                (written, fits)
             };
+            let (mut written, fits) = write(&map, &letter.labels(step));
             all_fit &= fits;
+            let [left, top, right, bottom] = letter::MOVING;
+            let mut moving = Pixmap::new(((right - left) * scale) as u32, ((bottom - top) * scale) as u32).unwrap();
+            // Also while the stamp comes down
+            for step in [Step::at(letter.row_count(), Part::Verdict, 1_400), step] {
+                moving.fill(tiny_skia::Color::TRANSPARENT);
+                letter.paint_moving(&mut moving, scale, step);
+                let edge = (0..moving.width()).flat_map(|x| [(x, 0), (x, moving.height() - 1)]).chain((0..moving.height()).flat_map(|y| [(0, y), (moving.width() - 1, y)]));
+                assert!(edge.into_iter().all(|(x, y)| moving.pixel(x, y).unwrap().alpha() == 0), "the heart is cut off: {day:?}");
+            }
+            let (moving, fits) = write(&moving, &letter.moving_labels(step));
+            all_fit &= fits;
+            written.draw_pixmap((left * scale) as i32, (top * scale) as i32, moving.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
             assert!(written.data() != map.data(), "something must be written");
             sheet.draw_pixmap((i as u32 * w) as i32, 0, written.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
         }
         sheet.save_png("target/letters.png").unwrap();
         assert!(all_fit);
+    }
+
+    /// Run with: cargo test --release picture_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn picture_cost() {
+        let scale = 2.02;
+        let time = |name: &str, f: &mut dyn FnMut()| {
+            let mut ms: Vec<f32> = (0..15).map(|_| { let t = Instant::now(); f(); t.elapsed().as_secs_f32() * 1000.0 }).collect();
+            ms.sort_by(f32::total_cmp);
+            println!("{name}: {:.1} ms, worst {:.1}", ms[7], ms[14]);
+        };
+        let mut body = Body::new(vrm::load(HER).unwrap()).unwrap();
+        let mut gpu = Gpu::new(&body.model, HER).unwrap();
+        let mut map = Pixmap::new(745, 1528).unwrap();
+        let act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Default::default(), talking: false, pet: None, point: None, eyes_only: false, blush: 0.0, look: (0.0, 0.0), speed: 0.5, gesture: None, time: 0.0 };
+        time("body", &mut || body.update(&act, 0.016));
+        time("graphics card", &mut || gpu.draw(&body.model, draw::camera(745.0, 1528.0, body.place), draw::LIGHT, body.cheek(), &body.bones, &mut map, 1528.0).unwrap());
+        time("her window's bitmap", &mut || unsafe { with_labels(&map, scale, &[], |_, _| ()); });
+        let letter = Letter::new(&Day { date: 20261228, worked: 20_000, sprints: 1, ..Day::default() });
+        let mut paper = letter::paper(scale).unwrap();
+        let all = Step::at(4, Part::Closing, 5_000);
+        time("empty paper", &mut || drop(letter::paper(scale)));
+        time("letter", &mut || letter.paint(&mut paper, scale, all));
+        let mut moving = Pixmap::new(909, 363).unwrap();
+        time("heart and stamp", &mut || letter.paint_moving(&mut moving, scale, all));
+        time("letter's texts", &mut || unsafe { with_labels(&paper, scale, &letter.labels(all), |_, _| ()); });
+    }
+
+    #[test]
+    fn walks_softly_and_arrives() {
+        for (start, goal, dt) in [(0.0, 900.0, 0.0166), (900.0, -640.0, 0.0166), (-640.0, 0.0, 0.033), (0.0, 30.0, 0.0166), (0.0, 1500.0, 0.1), (5.0, 5.0, 0.0166)] {
+            let (mut place, mut speed, mut steps) = (start, 0.0f32, 0);
+            while place != goal {
+                let before = speed;
+                (place, speed) = walk(place, speed, goal, 1.0, 660.0, 1400.0, dt);
+                assert!((speed - before).abs() <= 1400.0 * dt + 1.0 || place == goal, "jerks from {before} to {speed}");
+                steps += 1;
+                assert!(steps < 1000 && speed.abs() <= 661.0, "from {start} to {goal}: at {place}");
+            }
+            assert_eq!(speed, 0.0);
+        }
+    }
+
+    #[test]
+    fn nothing_of_her_is_on_the_next_screen() {
+        let mut map = Pixmap::new(10, 4).unwrap();
+        map.fill(tiny_skia::Color::BLACK);
+        clear_right_of(&mut map, 6);
+        assert!((0..4).all(|y| map.pixel(5, y).unwrap().alpha() == 255 && map.pixel(6, y).unwrap().alpha() == 0));
+        clear_right_of(&mut map, 50);
+        clear_right_of(&mut map, -5);
+        assert!(map.data().iter().all(|&b| b == 0));
     }
 
     #[test]
