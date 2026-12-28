@@ -1205,7 +1205,7 @@ impl App {
                 point = place(target.0, target.1);
             }
             Some(Show::Thumb) => {
-                target = (eye_x + 0.02 * pixels_per_metre, eye_y + 0.04 * pixels_per_metre);
+                target = (eye_x + 0.2 * pixels_per_metre, eye_y + 0.16 * pixels_per_metre);
                 point = place(target.0, target.1);
             }
             Some(Show::Distance) => {
@@ -1267,6 +1267,7 @@ impl App {
             talking: self.talked > 0 && self.now - self.talked < 1_200,
             pet,
             point,
+            thumb: exercise == Some(Show::Thumb),
             eyes_only: matches!(exercise, Some(Show::Light { .. })),
             blush,
             look: self.look,
@@ -2248,7 +2249,7 @@ mod tests {
         let mut gpu = Gpu::new(&body.model, HER).unwrap();
         println!("getting ready: {} ms", began.elapsed().as_millis());
         let mut map = Pixmap::new(745, 1528).unwrap();
-        let act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Default::default(), talking: false, pet: None, point: None, eyes_only: false, blush: 0.0, look: (0.0, 0.0), speed: 0.5, gesture: None, time: 0.0 };
+        let act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Default::default(), talking: false, pet: None, point: None, thumb: false, eyes_only: false, blush: 0.0, look: (0.0, 0.0), speed: 0.5, gesture: None, time: 0.0 };
         time("body", &mut || body.update(&act, 0.016));
         time("graphics card", &mut || assert!(!gpu.draw(&body.model, draw::camera(745.0, 1528.0, body.place), draw::LIGHT, body.cheek(), &body.bones, &mut map, 1528.0).unwrap()));
         time("her window's bitmap", &mut || unsafe { with_labels(&map, scale, &[], |_, _| ()); });

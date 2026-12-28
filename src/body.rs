@@ -64,6 +64,8 @@ pub struct Act {
     pub pet: Option<(f32, f32)>,
     /// Her finger points at this place, measured in the same way.
     pub point: Option<(f32, f32)>,
+    /// She shows her thumb there instead of her finger.
+    pub thumb: bool,
     /// She looks with her eyes only and keeps her head still, as you should.
     pub eyes_only: bool,
     /// 0 to 1.
@@ -96,6 +98,7 @@ enum Hand {
     Fist,
     Open,
     Point,
+    Thumb,
 }
 
 const FINGERS: [[[&str; 3]; 5]; 2] = [
@@ -124,6 +127,7 @@ fn arm(out: &mut Turns, side: usize, upper: Quat, lower: Quat, wrist: Quat, hand
     for (finger, joints) in FINGERS[side].iter().enumerate() {
         let bend = match (hand, finger) {
             (Hand::Point, 1) | (Hand::Open, _) => 4.0,
+            (Hand::Thumb, 0) => -12.0,
             (Hand::Relaxed, 0) => 6.0,
             (Hand::Relaxed, f) => 14.0 + f as f32 * 4.0,
             (_, 0) => 32.0,
@@ -408,7 +412,7 @@ impl Body {
         if let Some((x, _)) = act.point {
             // Change arms only when the place is clearly on the other side.
             self.pointing = if x > 0.15 { 0 } else if x < -0.15 { 1 } else { self.pointing };
-            arm(&mut goals, self.pointing, Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY, Hand::Point);
+            arm(&mut goals, self.pointing, Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY, if act.thumb { Hand::Thumb } else { Hand::Point });
         }
         for (bone, q) in &goals {
             if let Some(&node) = self.model.bones.get(*bone) {
@@ -429,6 +433,10 @@ impl Body {
         }
         if let Some(place) = act.point.filter(|_| self.walking < 0.4) {
             self.reach(&mut goal, self.pointing, place, None);
+            if let Some(&hand) = self.model.bones.get(ARMS[self.pointing][3]).filter(|_| act.thumb) {
+                // Turned so that the thumb is on top
+                goal[hand] = if self.pointing == 0 { turn(95.0, 0.0, 0.0) } else { mirror(turn(95.0, 0.0, 0.0)) };
+            }
         }
         if let Some((gesture, part)) = act.gesture.filter(|_| self.walking < 0.4 && act.point.is_none() && act.pet.is_none()) {
             self.gesture(&mut goal, gesture, part);
@@ -706,7 +714,7 @@ mod tests {
     use crate::gpu::Gpu;
     use tiny_skia::*;
 
-    const ACT: Act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Lips { open: 0.0, wide: 0.0 }, talking: false, pet: None, point: None, eyes_only: false, blush: 0.0, look: (0.0, 0.15), speed: 0.0, gesture: None, time: 0.0 };
+    const ACT: Act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Lips { open: 0.0, wide: 0.0 }, talking: false, pet: None, point: None, thumb: false, eyes_only: false, blush: 0.0, look: (0.0, 0.15), speed: 0.0, gesture: None, time: 0.0 };
 
     fn her() -> Body {
         Body::new(crate::vrm::load(include_bytes!("../model/companion.vrm")).unwrap()).unwrap()
@@ -747,7 +755,7 @@ mod tests {
         sheet("talk", vec![(say(0.0, 0.3), 1.5), (say(1.0, 0.0), 1.5), (say(1.0, 0.4), 1.5), (say(1.0, 1.0), 1.5), (Act { mood: Mood::Delighted, blush: 1.0, ..ACT }, 2.0)]);
         sheet("pet", [(0.35, 1.5), (0.4, 1.1), (0.35, 0.6), (0.1, 1.2), (0.9, 0.2)].into_iter().map(|p| (Act { mood: Mood::Proud, pet: Some(p), blush: 1.0, look: (0.3, 0.2), ..ACT }, 2.0)).collect());
         let exercise = |point, look, eyes_closed| Act { point: Some(point), eyes_only: true, look, eyes_closed, ..ACT };
-        sheet("exercise", vec![(exercise((1.2, 1.0), (0.6, 0.1), 0.0), 2.0), (exercise((-1.2, 1.0), (-0.6, 0.1), 0.0), 2.0), (exercise((-0.3, 1.9), (-0.2, -0.4), 0.0), 2.0), (exercise((0.03, 1.42), (0.0, 0.1), 0.0), 2.0), (Act { point: Some((0.8, 1.7)), look: (0.5, -0.15), ..ACT }, 2.0)]);
+        sheet("exercise", vec![(exercise((1.2, 1.0), (0.6, 0.1), 0.0), 2.0), (exercise((-1.2, 1.0), (-0.6, 0.1), 0.0), 2.0), (exercise((-0.3, 1.9), (-0.2, -0.4), 0.0), 2.0), (exercise((0.03, 1.42), (0.0, 0.1), 0.0), 2.0), (Act { point: Some((0.8, 1.7)), look: (0.5, -0.15), ..ACT }, 2.0), (Act { point: Some((0.2, 1.24)), thumb: true, look: (0.2, 0.15), ..ACT }, 2.0)]);
         sheet("gestures", [(Gesture::Beckon, 0.08), (Gesture::Beckon, 0.25), (Gesture::Wag, 0.07), (Gesture::Wink, 0.45), (Gesture::Hush, 0.5), (Gesture::Lean, 0.5), (Gesture::Kiss, 0.3)].into_iter().map(|g| (Act { gesture: Some(g), mood: Mood::Proud, ..ACT }, 1.5)).collect());
         sheet("standing", [0.5, 4.0, 8.0, 11.0].into_iter().map(|time| (Act { time, ..ACT }, 1.2)).collect());
         sheet("dances", (0..DANCES.len()).map(|d| (Act { mood: Mood::Delighted, dance: Some(d), ..ACT }, 1.45)).collect());
