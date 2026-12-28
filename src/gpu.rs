@@ -11,13 +11,16 @@ use windows::{
 };
 
 const SHADERS: &str = r#"
-cbuffer Frame : register(b0) { float4x4 camera; float4 light; float4 cheek; };
-cbuffer Look : register(b1) { float4 color; float4 shade; float4 outline; float cutoff; float shift; float toony; float width; float blushes; float hair; float2 unused; float4 shine; };
+cbuffer Frame : register(b0) { float4x4 camera; float4 light; float4 cheek; float4x4 sun; };
+cbuffer Look : register(b1) { float4 color; float4 shade; float4 outline; float cutoff; float shift; float toony; float width; float blushes; float kind; float2 unused; float4 shine; };
 cbuffer Bones : register(b2) { float4x4 bones[256]; };
 Texture2D lit_map : register(t0);
 Texture2D shade_map : register(t1);
 Texture2D relief_map : register(t2);
 Texture2D shine_map : register(t3);
+Texture2D<float> shadow_map : register(t4);
+SamplerComparisonState shadow_sampler : register(s1);
+static const int PAINTED = 0, SKIN = 1, FACE = 2, CLOTH = 3, LEATHER = 4, HAIR = 5;
 SamplerState smooth_sampler : register(s0);
 struct Input { float3 position : POSITION; float3 normal : NORMAL; float2 uv : TEXCOORD; uint4 joints : JOINTS; float4 weights : WEIGHTS; };
 struct Point { float4 position : SV_POSITION; centroid float3 normal : NORMAL; centroid float2 uv : TEXCOORD0; centroid float3 rest : TEXCOORD1; centroid float3 world : TEXCOORD2; };
@@ -34,6 +37,13 @@ Point place(Input v, float grow) {
 }
 Point body_vertex(Input v) { return place(v, 0); }
 Point outline_vertex(Input v) { return place(v, width); }
+// Seen from the light, to know what lies in the shadow
+Point shadow_vertex(Input v) {
+    Point p = place(v, 0);
+    p.position = mul(sun, float4(p.world, 1));
+    return p;
+}
+void shadow_pixel(Point p) { clip(lit_map.Sample(smooth_sampler, p.uv).a - 0.5); }
 
 struct Shown { float4 color : SV_Target; uint samples : SV_Coverage; };
 
@@ -60,6 +70,27 @@ float3 with_relief(float3 n, float3 world, float2 uv) {
     float size = rsqrt(max(max(dot(t, t), dot(u, u)), 1e-20));
     return normalize(t * size * bump.x - u * size * bump.y + n * max(bump.z, 0.2));
 }
+// 1 in the light, 0 in the shadow, with a soft edge
+float lit(float3 world, float3 n, float softness) {
+    float4 at = mul(sun, float4(world + n * 0.007, 1));
+    float2 uv = float2(at.x * 0.5 + 0.5, 0.5 - at.y * 0.5);
+    static const float2 around[12] = { float2(-0.33, -0.84), float2(0.41, -0.71), float2(-0.86, -0.31), float2(-0.12, -0.25), float2(0.87, -0.27), float2(0.35, 0.05), float2(-0.55, 0.22), float2(-0.91, 0.38), float2(0.12, 0.5), float2(0.74, 0.44), float2(-0.35, 0.79), float2(0.4, 0.88) };
+    float sum = 0;
+    [unroll] for (int i = 0; i < 12; i++) sum += shadow_map.SampleCmpLevelZero(shadow_sampler, uv + around[i] * softness, at.z - 0.0015);
+    return sum / 12;
+}
+// Folds and seams are painted on her clothes. This makes them stand out.
+float3 with_folds(float3 n, float3 world, float height, float strength) {
+    float3 dx = ddx(world), dy = ddy(world);
+    float3 a = cross(dy, n), b = cross(n, dx);
+    float size = dot(dx, a);
+    float3 slope = sign(size) * (ddx(height) * a + ddy(height) * b);
+    return normalize(max(abs(size), 1e-12) * n - clamp(strength * slope, -abs(size), abs(size)));
+}
+float gloss(float3 n, float power) {
+    float3 between = normalize(light.xyz + float3(0, 0, -1));
+    return pow(saturate(dot(n, between)), power);
+}
 Shown body_pixel(Point p, bool front : SV_IsFrontFace) {
     Shown o;
     float4 bright = solid(lit_map.Sample(smooth_sampler, p.uv), color, o.samples);
@@ -67,19 +98,55 @@ Shown body_pixel(Point p, bool front : SV_IsFrontFace) {
     dark = dark / max(dark.a, 0.001) * float4(shade.rgb, 1) * bright.a;
     float3 n = normalize(p.normal) * (front ? 1 : -1);
     float facing = dot(n, light.xyz);
-    float amount = saturate((facing - shift) / max(lerp(1, shift, toony) - shift, 0.001));
-    float3 seen = lerp(dark.rgb, bright.rgb, amount);
-    if (hair > 0) {
+    int what = (int)(kind + 0.5);
+    float3 seen = bright.rgb;
+    float brightness = dot(bright.rgb, float3(0.3, 0.6, 0.1));
+    // Her stockings and gloves are painted on her skin.
+    if (what == SKIN && brightness < 0.3) what = CLOTH;
+    float open = 0.5 + 0.5 * n.y; // light that comes from everywhere, but less from below
+
+    if (what == HAIR) {
         float3 strand = with_relief(n, p.world, p.uv);
+        float sunny = lerp(0.62, 1, lit(p.world, n, 0.004));
         seen *= clamp(1 + 0.9 * (dot(strand, light.xyz) - facing), 0.72, 1.2);
-        seen *= lerp(0.8, 1.04, smoothstep(-0.35, 0.65, facing));
+        seen *= lerp(0.8, 1.04, smoothstep(-0.35, 0.65, facing)) * sunny;
         float3 ring = shine_map.Sample(smooth_sampler, p.uv).rgb * shine.rgb;
-        seen += ring * bright.a * saturate(0.25 + 0.75 * -strand.z) * 0.5;
+        seen += ring * bright.a * saturate(0.25 + 0.75 * -strand.z) * 0.5 * sunny;
+        seen += float3(0.3, 0.17, 0.12) * pow(1 - saturate(-n.z), 4) * saturate(0.4 + 0.6 * facing) * bright.a;
+    } else if (what == SKIN || what == FACE) {
+        bool face = what == FACE;
+        float3 fine = face ? n : with_relief(n, p.world, p.uv);
+        float sunny = lit(p.world, n, face ? 0.003 : 0.005);
+        // A face is lit softly from the front, or every small shape would look like a wrinkle.
+        float day = smoothstep(-0.35, face ? 0.35 : 0.6, dot(fine, light.xyz)) * lerp(face ? 0.25 : 0.2, 1, sunny);
+        // Between light and shadow skin turns warm, not grey.
+        float3 shadow_tint = float3(0.86, 0.66, 0.63), warm = float3(1.0, 0.86, 0.80);
+        float3 tint = day < 0.5 ? lerp(shadow_tint, warm, day * 2) : lerp(warm, float3(1.0, 1.0, 0.998), day * 2 - 1);
+        seen *= tint * lerp(0.95, 1.01, open);
+        // Lips are a little wet.
+        float lips = face ? smoothstep(0.22, 0.4, bright.r - bright.g) : 0;
+        seen += (lips * 0.3 * gloss(n, 24) + 0.035 * gloss(fine, 10)) * sunny * bright.a;
+        seen += float3(0.10, 0.05, 0.045) * pow(1 - saturate(-n.z), 3) * bright.a;
+    } else if (what == CLOTH || what == LEATHER) {
+        bool leather = what == LEATHER;
+        float3 folded = with_folds(n, p.world, brightness, leather ? 0.02 : 0.012);
+        float sunny = lit(p.world, n, 0.005);
+        float day = smoothstep(-0.3, 0.9, dot(folded, light.xyz)) * lerp(0.3, 1, sunny);
+        // Black cloth is never quite black: it shows its shape by what it throws back.
+        seen *= lerp(float3(0.62, 0.62, 0.72), float3(1.32, 1.28, 1.28), day) * lerp(0.9, 1.05, open);
+        float metal = smoothstep(0.42, 0.6, brightness);
+        float edge = pow(1 - saturate(-folded.z), 3);
+        float3 thrown = leather ? 0.05 * gloss(folded, 8) + 0.22 * gloss(folded, 45) : 0.045 * gloss(folded, 5) + 0.03 * gloss(folded, 18);
+        thrown += metal * 0.5 * gloss(folded, 30);
+        seen += thrown * float3(0.95, 0.95, 1.05) * lerp(0.35, 1, sunny) * bright.a;
+        seen += float3(0.17, 0.155, 0.2) * edge * lerp(0.4, 1, saturate(0.5 + facing)) * bright.a;
+    } else {
+        float amount = saturate((facing - shift) / max(lerp(1, shift, toony) - shift, 0.001));
+        seen = lerp(dark.rgb, bright.rgb, amount);
+        // Her fringe also falls on her eyes.
+        seen *= lerp(0.78, 1, lit(p.world, float3(0, 0, -1), 0.003));
     }
-    // A soft edge of light, so that dark clothes do not vanish on a dark screen
-    float edge = pow(1 - saturate(-n.z), 4) * saturate(0.4 + 0.6 * facing);
-    seen += (hair > 0 ? float3(0.3, 0.17, 0.12) : float3(0.13, 0.11, 0.14)) * edge * bright.a * (1 - blushes);
-    // Blush: a soft pink spot on both cheeks. cheek is x, y, unused, strength.
+    // Blush: a soft pink spot on both cheeks. cheek is x, y, where she stands, strength.
     float2 from_cheek = (float2(abs(p.rest.x), p.rest.y) - cheek.xy) / float2(0.023, 0.012);
     float pink = blushes * cheek.w * 0.5 * exp(-dot(from_cheek, from_cheek)) * step(p.rest.z, 0);
     seen = lerp(seen, float3(1.0, 0.45, 0.46) * bright.a, pink);
@@ -96,6 +163,8 @@ Shown outline_pixel(Point p) {
 
 /// Points per pixel. Every card of this generation can do it.
 const SAMPLES: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC { Count: 8, Quality: 0 };
+/// Points along one side of the picture that the light sees.
+const SHADOW_SIZE: u32 = 2048;
 /// The size of the bone list in the shader.
 pub const MAX_BONES: usize = 256;
 
@@ -104,6 +173,7 @@ struct FrameData {
     camera: Mat4,
     light: Vec4,
     cheek: Vec4,
+    sun: Mat4,
 }
 
 #[repr(C)]
@@ -116,7 +186,7 @@ struct Look {
     toony: f32,
     width: f32,
     blushes: f32,
-    hair: f32,
+    kind: f32,
     unused: [f32; 2],
     shine: Vec4,
 }
@@ -153,6 +223,10 @@ pub struct Gpu {
     outline: (ID3D11VertexShader, ID3D11PixelShader),
     layout: ID3D11InputLayout,
     sampler: ID3D11SamplerState,
+    shadow: (ID3D11VertexShader, ID3D11PixelShader),
+    shadow_sampler: ID3D11SamplerState,
+    /// What the light sees: to write and to read.
+    shadow_map: (ID3D11DepthStencilView, ID3D11ShaderResourceView),
     blend: ID3D11BlendState,
     solid_depth: ID3D11DepthStencilState,
     blended_depth: ID3D11DepthStencilState,
@@ -236,6 +310,18 @@ impl Gpu {
             let (body, code) = shaders(s!("body_vertex"), s!("body_pixel"))?;
             let (outline, _) = shaders(s!("outline_vertex"), s!("outline_pixel"))?;
 
+            let (shadow, _) = shaders(s!("shadow_vertex"), s!("shadow_pixel"))?;
+            let shadow_map = {
+                let desc = D3D11_TEXTURE2D_DESC { Width: SHADOW_SIZE, Height: SHADOW_SIZE, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_R32_TYPELESS, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BindFlags: (D3D11_BIND_DEPTH_STENCIL.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, ..Default::default() };
+                let (mut map, mut write, mut read) = (None, None, None);
+                device.CreateTexture2D(&desc, None, Some(&mut map))?;
+                let map = made(map)?;
+                device.CreateDepthStencilView(&map, Some(&D3D11_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT_D32_FLOAT, ViewDimension: D3D11_DSV_DIMENSION_TEXTURE2D, ..Default::default() }), Some(&mut write))?;
+                let seen = D3D11_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32_FLOAT, ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D, Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 } } };
+                device.CreateShaderResourceView(&map, Some(&seen), Some(&mut read))?;
+                (made(write)?, made(read)?)
+            };
+
             let element = |name: PCSTR, format, offset| D3D11_INPUT_ELEMENT_DESC { SemanticName: name, Format: format, AlignedByteOffset: offset as u32, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, ..Default::default() };
             let mut layout = None;
             device.CreateInputLayout(
@@ -253,6 +339,11 @@ impl Gpu {
             let mut sampler = None;
             let wrap = D3D11_TEXTURE_ADDRESS_WRAP;
             device.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_ANISOTROPIC, AddressU: wrap, AddressV: wrap, AddressW: wrap, MaxAnisotropy: 16, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut sampler))?;
+
+            let mut shadow_sampler = None;
+            // Outside of what the light sees nothing lies in the shadow.
+            let border = D3D11_TEXTURE_ADDRESS_BORDER;
+            device.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT, AddressU: border, AddressV: border, AddressW: border, ComparisonFunc: D3D11_COMPARISON_LESS_EQUAL, BorderColor: [1.0; 4], ..Default::default() }, Some(&mut shadow_sampler))?;
 
             let mut blend_desc = D3D11_BLEND_DESC::default();
             blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
@@ -286,7 +377,7 @@ impl Gpu {
             white.fill(tiny_skia::Color::WHITE);
             let white = texture(&device, &context, &white)?;
             let paint = |m: &Material| -> Result<Paint> {
-                let look = Look { color: m.color, shade: m.shade, outline: m.outline_color, cutoff: m.cutoff, shift: m.shade_shift, toony: m.shade_toony, width: m.outline, blushes: m.face as u8 as f32, hair: m.shine.is_some() as u8 as f32, unused: [0.0; 2], shine: m.shine_color };
+                let look = Look { color: m.color, shade: m.shade, outline: m.outline_color, cutoff: m.cutoff, shift: m.shade_shift, toony: m.shade_toony, width: m.outline, blushes: m.face as u8 as f32, kind: m.kind as u8 as f32, unused: [0.0; 2], shine: m.shine_color };
                 let pick = |t: Option<usize>| Some(t.and_then(|t| textures[t].as_ref()).unwrap_or(&white).clone());
                 Ok(Paint { look: buffer(&device, &[look], D3D11_BIND_CONSTANT_BUFFER)?, textures: [pick(m.texture), pick(m.shade_texture), pick(m.relief), pick(m.shine)], blended: m.blended, two_sided: m.two_sided, outlined: m.outline > 0.0 && !m.blended })
             };
@@ -305,11 +396,14 @@ impl Gpu {
                 outline,
                 layout: made(layout)?,
                 sampler: made(sampler)?,
+                shadow,
+                shadow_sampler: made(shadow_sampler)?,
+                shadow_map,
                 blend: made(blend)?,
                 solid_depth: depth(D3D11_DEPTH_WRITE_MASK_ALL)?,
                 blended_depth: depth(D3D11_DEPTH_WRITE_MASK_ZERO)?,
                 sides: [side(D3D11_CULL_BACK)?, side(D3D11_CULL_NONE)?, side(D3D11_CULL_FRONT)?],
-                frame: buffer(&device, &[FrameData { camera: Mat4::IDENTITY, light: Vec4::ZERO, cheek: Vec4::ZERO }], D3D11_BIND_CONSTANT_BUFFER)?,
+                frame: buffer(&device, &[FrameData { camera: Mat4::IDENTITY, light: Vec4::ZERO, cheek: Vec4::ZERO, sun: Mat4::IDENTITY }], D3D11_BIND_CONSTANT_BUFFER)?,
                 paints: model.materials.iter().map(paint).collect::<Result<_>>()?,
                 shapes: model.meshes.iter().map(shape).collect::<Result<_>>()?,
                 order,
@@ -363,19 +457,44 @@ impl Gpu {
         let Some(canvas) = &self.canvas else { return Ok(()) };
         let c = &self.context;
         unsafe {
-            let data = FrameData { camera, light: light.normalize().extend(0.0), cheek };
+            let light = light.normalize();
+            let middle = Vec3::new(cheek.z, 0.85, 0.0);
+            let sun = Mat4::orthographic_rh(-1.05, 1.05, -1.05, 1.05, 0.1, 6.0) * Mat4::look_at_rh(middle + light * 3.0, middle, Vec3::Y);
+            let data = FrameData { camera, light: light.extend(0.0), cheek, sun };
             c.UpdateSubresource(&self.frame, 0, None, &data as *const _ as *const c_void, 0, 0);
             for (shape, bones) in self.shapes.iter().zip(bones) {
                 c.UpdateSubresource(&shape.bones, 0, None, bones.as_ptr() as *const c_void, 0, 0);
+            }
+            // First what the light sees
+            c.PSSetShaderResources(4, Some(&[None]));
+            c.ClearDepthStencilView(&self.shadow_map.0, D3D11_CLEAR_DEPTH.0 as u32, 1.0, 0);
+            c.OMSetRenderTargets(None, &self.shadow_map.0);
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: SHADOW_SIZE as f32, Height: SHADOW_SIZE as f32, MaxDepth: 1.0, ..Default::default() }]));
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c.IASetInputLayout(&self.layout);
+            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone()), Some(self.shadow_sampler.clone())]));
+            c.OMSetDepthStencilState(&self.solid_depth, 0);
+            c.VSSetShader(&self.shadow.0, None);
+            c.PSSetShader(&self.shadow.1, None);
+            c.RSSetState(&self.sides[1]);
+            for &(m, p) in &self.order {
+                let (shape, part) = (&self.shapes[m], &model.meshes[m].parts[p]);
+                let paint = &self.paints[part.material];
+                if paint.blended {
+                    continue;
+                }
+                c.IASetVertexBuffers(0, 1, Some(&Some(shape.points.clone())), Some(&(size_of::<Vertex>() as u32)), Some(&0));
+                c.IASetIndexBuffer(&shape.indices, DXGI_FORMAT_R32_UINT, 0);
+                c.VSSetConstantBuffers(0, Some(&[Some(self.frame.clone()), Some(paint.look.clone()), Some(shape.bones.clone())]));
+                c.PSSetShaderResources(0, Some(&paint.textures));
+                c.DrawIndexed(part.count, part.start, 0);
             }
             c.ClearRenderTargetView(&canvas.target, &[0.0; 4]);
             c.ClearDepthStencilView(&canvas.depth, D3D11_CLEAR_DEPTH.0 as u32, 1.0, 0);
             c.OMSetRenderTargets(Some(&[Some(canvas.target.clone())]), &canvas.depth);
             c.OMSetBlendState(&self.blend, None, u32::MAX);
             c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: canvas.width as f32, Height: full_height, MinDepth: 0.0, MaxDepth: 1.0 }]));
-            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            c.IASetInputLayout(&self.layout);
-            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            c.PSSetShaderResources(4, Some(&[Some(self.shadow_map.1.clone())]));
             for &(m, p) in &self.order {
                 let (shape, part) = (&self.shapes[m], &model.meshes[m].parts[p]);
                 let paint = &self.paints[part.material];

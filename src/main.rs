@@ -1072,12 +1072,9 @@ impl App {
             Some(Show::Standing) => Mood::Proud,
             Some(_) => Mood::Happy,
             None if self.now < self.anger_until => Mood::Angry,
-            // However the day went, she ends kindly.
-            None if self.report.as_ref().is_some_and(|r| r.part == Part::Closing) => Mood::Proud,
             None if reporting => match self.report.as_ref().map(|r| r.grade) {
                 Some(Grade::Star | Grade::A) => Mood::Proud,
-                Some(Grade::B) => Mood::Happy,
-                Some(Grade::C) => Mood::Suspicious,
+                Some(Grade::B | Grade::C) => Mood::Suspicious,
                 _ => Mood::Disappointed,
             },
             None if joyful => Mood::Delighted,
@@ -1380,8 +1377,6 @@ impl App {
                 let grade = report.grade;
                 self.report = None;
                 if grade == Grade::Star {
-                    self.joy_until = self.now + JOY_MS;
-                } else if grade >= Grade::B {
                     self.pet_until = self.now + PET_MS;
                 }
             }
@@ -1404,7 +1399,10 @@ impl App {
             }
             None => {
                 report.ends = Some(self.now + 9_000); // time to read the letter
-                self.gesture = Some((Gesture::Kiss, self.now));
+                // That has to be earned.
+                if report.grade >= Grade::A {
+                    self.gesture = Some((Gesture::Kiss, self.now));
+                }
             }
         }
     }
@@ -1524,7 +1522,9 @@ impl App {
         let changed = mood != self.spoken_mood && (finished || mood == Mood::Angry);
         let nags = mood == Mood::Angry && self.now >= self.quiet_at + NAG_MS && idle < 60;
         if let Some(praise) = self.companion.finish_session(before, GetTickCount() / 7) {
-            self.pet_until = self.now + PET_MS;
+            if praise == mood::RARE_PRAISE {
+                self.pet_until = self.now + PET_MS;
+            }
             self.say(praise);
             let _ = write_save(&self.companion);
         } else if changed || nags || (self.companion.worked != before && self.companion.worked % SESSION == SESSION / 2) {

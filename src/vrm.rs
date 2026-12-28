@@ -40,6 +40,18 @@ pub struct Part {
     pub material: usize,
 }
 
+/// What something is made of decides how it takes the light. The numbers are used by the shader.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    /// Eyes, brows and mouth: just as they are painted.
+    Painted = 0,
+    Skin = 1,
+    Face = 2,
+    Cloth = 3,
+    Leather = 4,
+    Hair = 5,
+}
+
 pub struct Material {
     pub color: Vec4,
     pub shade: Vec4,
@@ -57,6 +69,7 @@ pub struct Material {
     pub order: i64,
     /// The skin of the face, which can blush.
     pub face: bool,
+    pub kind: Kind,
     /// Fine relief, like the strands of her hair.
     pub relief: Option<usize>,
     /// The ring of light on her hair, and its colour.
@@ -365,7 +378,9 @@ fn read_material(m: &Value, textures: usize) -> Material {
     let (f, v, t) = (&m["floatProperties"], &m["vectorProperties"], &m["textureProperties"]);
     let mode = number(&f["_BlendMode"], 0.0) as i32;
     let texture = |name: &str| index(&t[name]).filter(|&i| i < textures);
-    // Only her hair shines. For other things the relief would be loaded for nothing.
+    let name = m["name"].as_str().unwrap_or("");
+    let kind = [("HAIR", Kind::Hair), ("Face_00_SKIN", Kind::Face), ("_SKIN", Kind::Skin), ("Shoes", Kind::Leather), ("_CLOTH", Kind::Cloth)].into_iter().find(|k| name.contains(k.0)).map_or(Kind::Painted, |k| k.1);
+    // Only her hair shines.
     let shine_color = Vec4::from_array(floats(&v["_EmissionColor"], [0.0; 4]));
     let shines = shine_color.truncate().length() > 0.0;
     Material {
@@ -381,8 +396,9 @@ fn read_material(m: &Value, textures: usize) -> Material {
         outline: if number(&f["_OutlineWidthMode"], 0.0) > 0.0 { number(&f["_OutlineWidth"], 0.0) * 0.01 } else { 0.0 },
         outline_color: Vec4::from_array(floats(&v["_OutlineColor"], [0.0, 0.0, 0.0, 1.0])),
         order: m["renderQueue"].as_i64().unwrap_or(2000),
-        face: m["name"].as_str().is_some_and(|n| n.contains("Face_00_SKIN")),
-        relief: texture("_BumpMap").filter(|_| shines),
+        face: kind == Kind::Face,
+        kind,
+        relief: texture("_BumpMap").filter(|_| [Kind::Hair, Kind::Skin].contains(&kind)),
         shine: texture("_EmissionMap").filter(|_| shines),
         shine_color,
     }

@@ -89,7 +89,7 @@ impl Letter {
 
     pub fn labels(&self, step: Step) -> Vec<Label<'_>> {
         let label = |text, area, size, rgb, font, turn| Label { text, area, size, rgb, font, align: Align::Middle, turn };
-        let mut all = vec![label("To my sweet boy", [28.0, 28.0, 412.0, 72.0], 25.0, RED, Font::Pen, 0.0), label(&self.date, [28.0, 70.0, 412.0, 92.0], 11.5, 0x8d6b86, Font::Note, 0.0)];
+        let mut all = vec![label("For my boy", [28.0, 28.0, 412.0, 72.0], 25.0, RED, Font::Pen, 0.0), label(&self.date, [28.0, 70.0, 412.0, 92.0], 11.5, 0x8d6b86, Font::Note, 0.0)];
         for (i, (fact, ..)) in self.rows.iter().enumerate().take(step.rows) {
             let top = self.row_top(i);
             all.push(Label { align: Align::Left, ..label(fact, [68.0, top, 412.0, top + 34.0], 18.5, PLUM, Font::NoteBold, 0.0) });
@@ -98,7 +98,7 @@ impl Letter {
             all.push(label(&self.percent, [28.0, 494.0, 412.0, 518.0], 14.0, PLUM, Font::NoteBold, 0.0));
         }
         if step.closing {
-            all.push(Label { align: Align::Left, ..label("Your girl. And you're mine.", [40.0, 532.0, 300.0, 564.0], 16.0, RED, Font::Pen, -3.0) });
+            all.push(Label { align: Align::Left, ..label("You're mine. Don't forget it.", [40.0, 532.0, 300.0, 564.0], 16.0, RED, Font::Pen, -3.0) });
         }
         all
     }
@@ -144,7 +144,7 @@ impl Letter {
 
     pub fn moving_labels(&self, step: Step) -> Vec<Label<'_>> {
         let area = [STAMP[0] - MOVING[0], STAMP[1] - MOVING[1], STAMP[2] - MOVING[0], STAMP[3] - MOVING[1]];
-        step.stamp.map(|size| Label { text: self.grade.stamp(), area, size: 18.0 * size, rgb: RED, font: Font::Bold, align: Align::Middle, turn: STAMP_TURN }).into_iter().collect()
+        step.stamp.map(|size| Label { text: self.grade.stamp(), area, size: 17.0 * size, rgb: RED, font: Font::Bold, align: Align::Middle, turn: STAMP_TURN }).into_iter().collect()
     }
 
     /// It fills like a glass and beats.

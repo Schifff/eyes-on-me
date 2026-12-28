@@ -182,6 +182,9 @@ pub fn must_close(exe: &str, hour: u16) -> bool {
     forbidden(classify(exe, ""), hour)
 }
 
+/// The only praise after which she pets you.
+pub const RARE_PRAISE: &str = "Now that is my breadwinner. Come here. You've earned it.";
+
 /// Said right after she closed something.
 pub const CLOSED: [&str; 4] = [
     "Nice try, handsome. Closed.",
@@ -198,7 +201,7 @@ pub const NOT_LEARNING: [&str; 3] = [
 /// Said when you scroll on the YouTube start page for too long.
 pub const ENOUGH_FEED: [&str; 1] = ["Enough scrolling. If you need something to look at, look up."];
 pub const CANNOT_CLOSE: &str = "I can't close this one. So you will. Be a good boy.";
-pub const RULE_LEARNED: &str = "Fine, you win this one. Don't get used to it.";
+pub const RULE_LEARNED: &str = "Fine. I allow this one. Don't get used to it.";
 pub const THINK_ABOUT_IT: &str = "Leaving me? Cute. Think for 5 minutes, then ask nicely.";
 pub const NOT_PRIVATE: &str = "Careful. Screen shares can see me on this computer!";
 pub const HELLO: &str = "There you are. I was getting bored without you. Let's work.";
@@ -207,8 +210,8 @@ pub const BREAK_ESCAPED: &str = "Running away from me? You have 5 minutes. I'll 
 /// Upper limit of luck out of 100, praise, and the bonus coins.
 const SESSION_PRAISE: [(u32, &str, u32); 3] = [
     (70, "Session done. Good boy. You may look at me now.", 10),
-    (95, "Beautiful focus! Now I almost want to distract you.", 25),
-    (100, "Wow. That's my breadwinner! Okay, now I'm the one staring.", 100),
+    (95, "Good focus. See how well you do under my rules?", 25),
+    (100, RARE_PRAISE, 100),
 ];
 
 /// Everything that survives a restart.
@@ -411,7 +414,7 @@ fn lines(mood: Mood, activity: Activity) -> &'static [&'static str] {
             "Look up at me. Now look guilty. Good. Back to work.",
         ],
         (Mood::Suspicious, _) => &["Is this for work? Look at me. You're a terrible liar.", "YouTube? It had better be a lecture, handsome."],
-        (Mood::Disappointed, _) => &["Now you'll have to be extra sweet to me.", "I'm sulking. You can fix that. You know how."],
+        (Mood::Disappointed, _) => &["You'll earn my trust back. Slowly.", "I expect more from you. And I don't lower my expectations."],
         (Mood::Delighted, _) => &["You make me so happy!"],
         (Mood::Proud, _) => &[
             "Good boy. See how easy it is to do as I say?",
@@ -426,14 +429,14 @@ fn lines(mood: Mood, activity: Activity) -> &'static [&'static str] {
             "One more step. For me. You can't say no to me anyway.",
             "Focus, darling. I know I'm distracting.",
             "One thing at a time. And I'm number one.",
-            "Don't mind me. I'm just enjoying the view.",
+            "I'm watching you. Every single minute.",
         ],
     }
 }
 
 /// When your mouse rests on her face.
 pub const TOUCHED: [&str; 5] = [
-    "Hey. Did I say you could touch? Fine. Keep going.",
+    "Did I say you could touch? Hands back on your work.",
     "You can't keep your hands off me, can you?",
     "Nice try. Work first, cuddles later.",
     "Careful, darling. I bite.",

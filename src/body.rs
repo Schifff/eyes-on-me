@@ -20,20 +20,18 @@ pub enum Gesture {
     Stretch,
     /// A finger on her chin.
     Think,
-    Wave,
     /// Blows you a kiss.
     Kiss,
 }
 
 impl Gesture {
-    pub const IDLE: [Gesture; 4] = [Gesture::Hair, Gesture::Stretch, Gesture::Think, Gesture::Wave];
+    pub const IDLE: [Gesture; 3] = [Gesture::Hair, Gesture::Stretch, Gesture::Think];
 
     pub fn seconds(self) -> f32 {
         match self {
             Gesture::Hair => 2.8,
             Gesture::Stretch => 3.4,
             Gesture::Think => 3.2,
-            Gesture::Wave => 2.2,
             Gesture::Kiss => 2.4,
         }
     }
@@ -514,12 +512,6 @@ impl Body {
                 places.push((0, at + Vec3::new(-0.1, -0.17, -0.12), left));
                 nod = turn(0.0, 0.0, 8.0);
             }
-            Gesture::Wave => {
-                let wave = (part * TAU * 3.0).sin();
-                arm(&mut hands, 0, Quat::IDENTITY, Quat::IDENTITY, turn(0.0, 0.0, wave * 14.0), Hand::Open);
-                places.push((0, at + Vec3::new(-0.25 + wave * 0.035, -0.04, -0.14), left));
-                nod = turn(0.0, 0.0, 7.0);
-            }
             Gesture::Kiss => {
                 arm(&mut hands, 1, Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY, Hand::Open);
                 let place = if part < 0.45 { Vec3::new(0.1, -0.15, -0.12) } else { Vec3::new(0.2, -0.12, -0.36) };
@@ -538,9 +530,9 @@ impl Body {
         goal[head] *= nod;
     }
 
-    /// For the renderer: where the cheeks are, and how red.
+    /// For the renderer: where the cheeks are, where she stands, and how red she is.
     pub fn cheek(&self) -> Vec4 {
-        Vec4::new(self.cheek.0, self.cheek.1, 0.0, self.blush)
+        Vec4::new(self.cheek.0, self.cheek.1, self.place, self.blush)
     }
 
     fn lowest_ankle(&self) -> f32 {
@@ -705,7 +697,7 @@ mod tests {
         sheet("pet", [(0.35, 1.5), (0.4, 1.1), (0.35, 0.6), (0.1, 1.2), (0.9, 0.2)].into_iter().map(|p| (Act { mood: Mood::Proud, pet: Some(p), blush: 1.0, look: (0.3, 0.2), ..ACT }, 2.0)).collect());
         let exercise = |point, look, eyes_closed| Act { point: Some(point), eyes_only: true, look, eyes_closed, ..ACT };
         sheet("exercise", vec![(exercise((1.2, 1.0), (0.6, 0.1), 0.0), 2.0), (exercise((-1.2, 1.0), (-0.6, 0.1), 0.0), 2.0), (exercise((-0.3, 1.9), (-0.2, -0.4), 0.0), 2.0), (exercise((0.03, 1.42), (0.0, 0.1), 0.0), 2.0), (Act { point: Some((0.8, 1.7)), look: (0.5, -0.15), ..ACT }, 2.0)]);
-        sheet("gestures", [(Gesture::Hair, 0.2), (Gesture::Hair, 0.8), (Gesture::Stretch, 0.3), (Gesture::Think, 0.5), (Gesture::Wave, 0.4), (Gesture::Kiss, 0.3), (Gesture::Kiss, 0.7)].into_iter().map(|g| (Act { gesture: Some(g), mood: Mood::Proud, ..ACT }, 1.5)).collect());
+        sheet("gestures", [(Gesture::Hair, 0.2), (Gesture::Hair, 0.8), (Gesture::Stretch, 0.3), (Gesture::Think, 0.5), (Gesture::Kiss, 0.3), (Gesture::Kiss, 0.7)].into_iter().map(|g| (Act { gesture: Some(g), mood: Mood::Proud, ..ACT }, 1.5)).collect());
         sheet("standing", [0.5, 4.0, 8.0, 11.0].into_iter().map(|time| (Act { time, ..ACT }, 1.2)).collect());
         sheet("dances", (0..DANCES.len()).map(|d| (Act { mood: Mood::Delighted, dance: Some(d), ..ACT }, 1.45)).collect());
     }

@@ -40,7 +40,7 @@ pub enum Part {
 }
 
 // Of two versions she takes turns, day by day.
-const OPENING: [&str; 2] = ["Eight o'clock, darling. Come here, I wrote you something.", "There's my boy. Come closer. I wrote you a little letter."];
+const OPENING: [&str; 2] = ["Eight o'clock. Stand up straight. Time for your report.", "Come here. Eyes on me. Let's see if you deserve your evening."];
 /// Everything she can say in a report, and in which mood.
 #[cfg(test)]
 pub fn lines() -> Vec<(&'static str, crate::mood::Tone)> {
@@ -49,7 +49,6 @@ pub fn lines() -> Vec<(&'static str, crate::mood::Tone)> {
     let grades = [(Grade::Star, Tone::Proud), (Grade::A, Tone::Proud), (Grade::B, Tone::Calm), (Grade::C, Tone::Annoyed), (Grade::D, Tone::Disappointed), (Grade::Nothing, Tone::Sad)];
     for (grade, tone) in grades {
         all.extend(grade.verdict().map(|l| (l, tone)));
-        // However the day went, she ends warmly.
         all.push((grade.wish(), if grade >= Grade::A { Tone::Proud } else { Tone::Calm }));
     }
     all.extend(OPENING.map(|l| (l, Tone::Calm)));
@@ -66,12 +65,12 @@ pub fn lines() -> Vec<(&'static str, crate::mood::Tone)> {
 impl Grade {
     fn verdict(self) -> [&'static str; 2] {
         match self {
-            Grade::Star => ["Oh, look at that. My perfect boy. I could just eat you up.", "I'm so proud, I drew you a crown. Don't get cocky."],
-            Grade::A => ["Good boy. Come here, you've earned my very best smile.", "Good boy. I knew there was a reason I picked you."],
-            Grade::B => ["Cute. You tried for me today. I like it when you try.", "Not bad, handsome. I saw you trying, and I liked it."],
-            Grade::C => ["You're lucky you're so cute. And lucky you're mine.", "My sweet troublemaker. What am I going to do with you?"],
-            Grade::D => ["Oh, darling. Is that all? Good thing I love you anyway.", "You were a handful today. Still mine, though. Always mine."],
-            Grade::Nothing => ["You didn't work today? Then I hope you missed me, at least.", "No work at all? I hope you rested. And thought about me."],
+            Grade::Star => ["Perfect. Exactly as I told you to. That's my good boy.", "Look at me. You obeyed, and it shows. I'm proud of you."],
+            Grade::A => ["Good boy. You did as you were told. Keep it that way.", "Good. I expect this every day now, not just today."],
+            Grade::B => ["Acceptable. I didn't pick you to be acceptable. Do better.", "Not bad. But don't smile yet. I wanted more than that."],
+            Grade::C => ["I'm not impressed. You know exactly what I expect of you.", "Look at me when I'm talking. That was lazy, and you know it."],
+            Grade::D => ["Is that all? Tomorrow you'll meet my really strict side.", "Disappointing. You're lucky that you're mine."],
+            Grade::Nothing => ["Nothing? Not one minute? You'd better have a good excuse.", "You didn't work at all. We'll talk about that tomorrow."],
         }
     }
 
@@ -89,24 +88,24 @@ impl Grade {
 
     pub fn stamp(self) -> &'static str {
         match self {
-            Grade::Star => "MY PERFECT BOY",
-            Grade::A => "MY GOOD BOY",
-            Grade::B => "CUTE. ALL MINE.",
-            Grade::C => "MY TROUBLEMAKER",
-            Grade::D => "STILL MINE",
-            Grade::Nothing => "I MISSED YOU",
+            Grade::Star => "MY GOOD BOY",
+            Grade::A => "GOOD BOY",
+            Grade::B => "DO BETTER",
+            Grade::C => "BEHAVE",
+            Grade::D => "NOT IMPRESSED",
+            Grade::Nothing => "EXPLAIN YOURSELF",
         }
     }
 
-    /// How her letter ends.
+    /// Her last words.
     pub fn wish(self) -> &'static str {
         match self {
-            Grade::Star => "Now come here. I'll play with your hair, and you'll let me.",
-            Grade::A => "Put your head on my shoulder. No, you don't get to say no.",
-            Grade::B => "I'm keeping you. Come here and tell me about your day.",
-            Grade::C => "I should be cross with you. Come here anyway. You're mine.",
-            Grade::D => "Bad days don't scare me. You're mine on those too. Come here.",
-            Grade::Nothing => "Next time, rest with me. I want to hold your hand meanwhile.",
+            Grade::Star => "The evening is yours. I decided that. You may thank me.",
+            Grade::A => "You're dismissed. But come here first. That wasn't a question.",
+            Grade::B => "Tomorrow you give me one hour more. Say yes.",
+            Grade::C => "Tomorrow you behave from the first minute. Understood?",
+            Grade::D => "Tomorrow at eight you start again, and I watch every minute.",
+            Grade::Nothing => "Go and rest. Tomorrow you work, and I won't discuss it.",
         }
     }
 }
@@ -159,24 +158,24 @@ impl Day {
         let mut rows = vec![
             match hours {
                 0 if self.worked < 60 => ("You didn't work today".to_string(), "Were you hiding from me, darling?", false),
-                0 => (format!("You worked {worked} for me"), "Playing hard to get, are we?", false),
-                1..=2 => (format!("You worked {worked} for me"), "I could watch you for longer, you know.", false),
-                3..=4 => (format!("You worked {worked} for me"), "You're handsome when you concentrate.", true),
+                0 => (format!("You worked {worked} for me"), "That was a warm-up, darling, not a day.", false),
+                1..=2 => (format!("You worked {worked} for me"), "Too short. I decide when you're done.", false),
+                3..=4 => (format!("You worked {worked} for me"), "Good. See what happens when you listen to me?", true),
                 _ => (format!("You worked {worked} for me"), "That's my man.", true),
             },
             match self.caught {
                 0 => ("You looked at nobody but me".to_string(), "Exactly how I like it.", true),
-                1..=4 => (format!("I caught you {}", times(self.caught)), "I see everything. It's because I care.", self.caught < 3),
-                _ => (format!("I caught you {}", times(self.caught)), "If you want my attention, just ask.", false),
+                1..=4 => (format!("I caught you {}", times(self.caught)), "I see everything. Don't test me.", self.caught < 3),
+                _ => (format!("I caught you {}", times(self.caught)), "Did you think I wouldn't notice? Cute.", false),
             },
             match (self.breaks, self.breaks + self.skipped) {
-                (_, 0) => ("No eye breaks today".to_string(), "Then look at me instead. Longer. Good.", true),
-                (0, _) => ("You skipped all my eye breaks".to_string(), "Those pretty eyes are mine. Be nice to them.", false),
+                (_, 0) => ("No eye breaks today".to_string(), "Tomorrow you take them. I insist.", true),
+                (0, _) => ("You skipped all my eye breaks".to_string(), "Those eyes are mine. You don't get to ruin them.", false),
                 (done, all) => (format!("You rested your eyes {}", times(done)), if done * 2 >= all { "Good. Those pretty eyes are mine." } else { "Not enough. Those pretty eyes are mine." }, done * 2 >= all),
             },
         ];
         if self.sprints > 0 {
-            rows.push((format!("You made it up to me {}", times(self.sprints)), "I melt a little when you do that.", true));
+            rows.push((format!("You made it up to me {}", times(self.sprints)), "Good. You know how to say sorry.", true));
         }
         rows
     }
