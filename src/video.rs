@@ -3,7 +3,7 @@
 
 use crate::{brain::{Guess, Lessons}, mood};
 use serde_json::Value;
-use std::{collections::HashMap, ptr::{null, null_mut}, sync::{mpsc::{channel, Receiver, RecvTimeoutError, Sender}, Arc}, time::{Duration, Instant}};
+use std::{collections::HashMap, ptr::{null, null_mut}, sync::{mpsc::{channel, Receiver, RecvTimeoutError, Sender}, Arc, LazyLock}, time::{Duration, Instant}};
 use windows::Win32::{
     Foundation::HWND,
     System::{Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED}, Variant::VARIANT},
@@ -108,7 +108,22 @@ impl Drop for Handle {
 
 /// Asks YouTube about a video.
 pub fn fetch(id: &str) -> Option<Video> {
-    read_page(&download("www.youtube.com", &format!("/watch?v={id}"), MAX_PAGE)?)
+    let mut looked = 0;
+    read_page(&download("www.youtube.com", &format!("/watch?v={id}"), MAX_PAGE, |page| has_video(page, &mut looked))?)
+}
+
+/// Whether everything about the video has arrived. That is a good half of the page, and she does not wait for the rest.
+/// `looked` is how far this has been searched already.
+fn has_video(page: &[u8], looked: &mut usize) -> bool {
+    const START: &[u8] = b"ytInitialPlayerResponse = {";
+    let find = |from: usize, what: &[u8]| page[from.min(page.len())..].windows(what.len()).position(|w| w == what).map(|at| from + at);
+    let Some(start) = find(*looked, START) else {
+        *looked = page.len().saturating_sub(START.len());
+        return false;
+    };
+    *looked = start;
+    // It ends where the script goes on.
+    find(start, b"};var ").or_else(|| find(start, b"};</script>")).is_some()
 }
 
 /// How a site describes itself on its start page.
@@ -128,7 +143,7 @@ fn is_shop(page: &str, words: &str) -> bool {
 }
 
 pub fn about(host: &str) -> Option<About> {
-    let page = download(host, "/", 1 << 20)?;
+    let page = download(host, "/", 1 << 20, |_| false)?;
     let words = describe(&page);
     // Sites that check for robots first say nothing about themselves.
     if words.starts_with("Just a moment") || words.starts_with("Access denied") || words.starts_with("Attention Required") {
@@ -167,17 +182,25 @@ pub fn describe(page: &str) -> String {
 }
 
 /// Downloads a page. Your browser cookies are not used, so it is not linked to your accounts.
-fn download(host: &str, path: &str, limit: usize) -> Option<String> {
+/// Stops early once there is `enough`.
+fn download(host: &str, path: &str, limit: usize, mut enough: impl FnMut(&[u8]) -> bool) -> Option<String> {
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     unsafe {
-        let session = Handle(WinHttpOpen(w!("Mozilla/5.0"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0));
-        if session.0.is_null() {
+        // One for the whole time, so that the connection to YouTube stays open.
+        static SESSION: LazyLock<usize> = LazyLock::new(|| unsafe {
+            let session = WinHttpOpen(w!("Mozilla/5.0"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0);
+            if !session.is_null() {
+                WinHttpSetTimeouts(session, 4_000, 4_000, 4_000, 6_000);
+                let unpack = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+                WinHttpSetOption(session, WINHTTP_OPTION_DECOMPRESSION, &unpack as *const _ as _, 4);
+            }
+            session as usize
+        });
+        let session = *SESSION as *mut core::ffi::c_void;
+        if session.is_null() {
             return None;
         }
-        WinHttpSetTimeouts(session.0, 4_000, 4_000, 4_000, 6_000);
-        let unpack = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
-        WinHttpSetOption(session.0, WINHTTP_OPTION_DECOMPRESSION, &unpack as *const _ as _, 4);
-        let server = Handle(WinHttpConnect(session.0, wide(host).as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0));
+        let server = Handle(WinHttpConnect(session, wide(host).as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0));
         if server.0.is_null() {
             return None;
         }
@@ -196,7 +219,7 @@ fn download(host: &str, path: &str, limit: usize) -> Option<String> {
                 return None;
             }
             // The beginning of a page is enough to see how it describes itself.
-            if got == 0 || page.len() > limit {
+            if got == 0 || page.len() > limit || enough(&page) {
                 return Some(String::from_utf8_lossy(&page).into_owned());
             }
             page.extend_from_slice(&part[..got as usize]);
@@ -682,6 +705,18 @@ mod tests {
 
     fn answer(page: Page, certain: bool) -> Answer {
         Answer { window: 1, title: "Startseite / X".into(), page, address: String::new(), visible: true, certain }
+    }
+
+    #[test]
+    fn stops_when_the_video_has_arrived() {
+        let page = r#"<script>var a = {};var b = 1;</script><script>var ytInitialPlayerResponse = {"videoDetails":{"title":"A"},"microformat":{}};var meta = 1;</script>rest"#.as_bytes();
+        let end = page.windows(6).rposition(|w| w == b"};var ").unwrap() + 6;
+        // It arrives in small pieces.
+        let mut looked = 0;
+        let arrived = (0..=page.len()).find(|&n| has_video(&page[..n], &mut looked)).unwrap();
+        assert_eq!(arrived, end);
+        assert_eq!(read_page(std::str::from_utf8(&page[..arrived]).unwrap()).unwrap().title, "A");
+        assert!(!has_video(b"", &mut 0) && !has_video(b"no video here};var ", &mut 0));
     }
 
     #[test]
