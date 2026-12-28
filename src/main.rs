@@ -14,6 +14,7 @@ mod journal;
 mod letter;
 mod keeper;
 mod media;
+mod memory;
 mod mood;
 mod night;
 mod rules;
@@ -35,6 +36,7 @@ use draw::{Align, Font, Label};
 use gpu::Gpu;
 use letter::{Letter, Step};
 use keeper::{Leaving, Reply};
+use memory::{Drift, Temptation, Temptations};
 use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
 use night::{Event, Night};
 use rules::Rules;
@@ -43,7 +45,7 @@ use video::{Page, Question, Scout, Seen};
 use voice::Speech;
 use std::sync::{atomic::{AtomicBool, Ordering::Relaxed}, mpsc, Arc, Mutex};
 use std::time::Instant;
-use std::{cell::RefCell, collections::HashMap, fs, io, path::PathBuf, mem::{size_of, zeroed}, ptr::{null, null_mut}};
+use std::{cell::RefCell, collections::HashMap, fs, io::{self, Write}, path::PathBuf, mem::{size_of, zeroed}, ptr::{null, null_mut}};
 use tiny_skia::Pixmap;
 use windows_sys::{
     core::w,
@@ -385,6 +387,12 @@ struct App {
     leaving: Leaving,
     coach: Coach,
     feed: Feed,
+    temptations: Temptations,
+    drift: Drift,
+    /// When you usually slip, and the hour she has warned you about last.
+    weak_hours: Vec<u16>,
+    weak_hours_of: u32,
+    warned: Option<u16>,
     night: Night,
     next_second: u64,
     /// The last window in which you worked.
@@ -557,6 +565,11 @@ fn run() {
             leaving: Leaving::default(),
             coach: Coach::default(),
             feed: Feed::default(),
+            temptations: Temptations::default(),
+            drift: Drift::default(),
+            weak_hours: Vec::new(),
+            weak_hours_of: 0,
+            warned: None,
             night: Night::default(),
             next_second: 0,
             last_work: null_mut(),
@@ -749,6 +762,11 @@ unsafe fn write(dc: HDC, text: &str, area: &mut RECT, how: u32) -> i32 {
 
 fn save_path() -> PathBuf {
     journal::file("")
+}
+
+/// One line for every day that is over.
+fn history_path() -> PathBuf {
+    journal::file("-history")
 }
 
 fn day_path() -> PathBuf {
@@ -1514,7 +1532,17 @@ impl App {
     /// Bedtime. Also works while she is hidden.
     unsafe fn watch_the_clock(&mut self) {
         let now = local_time();
+        let before = self.day.clone();
         self.day.turn_page(now.wYear as u32 * 10_000 + now.wMonth as u32 * 100 + now.wDay as u32);
+        if self.day.date != before.date || self.weak_hours_of != self.day.date {
+            if self.day.date != before.date && before.worked + before.caught > 0 {
+                // One line for every day that is over
+                let _ = fs::OpenOptions::new().create(true).append(true).open(history_path()).and_then(|mut f| f.write_all((before.write() + "\n").as_bytes()));
+            }
+            self.weak_hours_of = self.day.date;
+            let today = format!("{:04}-{:02}-{:02}", now.wYear, now.wMonth, now.wDay);
+            self.weak_hours = memory::weak_hours(&String::from_utf8_lossy(&fs::read(journal::path()).unwrap_or_default()), &today);
+        }
         // She waits until you are there to hear it.
         if self.day.is_due(now.wHour) && self.rest.is_none() && self.report.is_none() && !self.is_hidden() && !LOCKED.load(Relaxed) && idle_secs() < 30 && !full_screen() {
             self.day.reported = true;
@@ -1542,6 +1570,7 @@ impl App {
         if self.rest.is_some() {
             return; // one thing at a time
         }
+        self.day.trend = memory::trend(&fs::read_to_string(history_path()).unwrap_or_default(), &self.day);
         let grade = self.day.grade();
         journal::note(&format!("report: {} ({:.0} points): {:?}", grade.letter(), self.day.score(), self.day.rows().into_iter().map(|r| r.0).collect::<Vec<_>>()));
         (self.joy_until, self.pet_until) = (0, 0);
@@ -1725,6 +1754,15 @@ impl App {
             self.say(mood::line(mood, activity, self.said_count));
             self.said_count += 1;
             self.spoken_mood = mood;
+        } else if working_hour && idle < 60 && finished && self.weak_hours.contains(&now.wHour) && self.warned != Some(now.wHour) {
+            self.warned = Some(now.wHour);
+            self.say(memory::WEAK_HOUR[now.wDay as usize % memory::WEAK_HOUR.len()]);
+        }
+        if self.drift.tick(activity, working_hour && idle < 60) && finished {
+            journal::note("drifting");
+            self.say(memory::DRIFTING[self.said_count % memory::DRIFTING.len()]);
+            self.said_count += 1;
+            self.gesture = Some((Gesture::Lean, self.now));
         }
     }
 
@@ -2033,6 +2071,8 @@ impl App {
         self.companion.caught();
         self.gesture = Some((Gesture::Wag, self.now));
         self.day.caught += 1;
+        let address = self.seen.get(&id).map(|s| s.answer.address.clone()).filter(|a| browser && !a.is_empty() && !a.starts_with("about:"));
+        let remark = self.temptations.caught(Temptation::of(activity, address.as_deref().unwrap_or(if browser { &front.title } else { front.exe() }), browser), self.day.date, self.said_count);
         journal::note(&format!("{} {activity:?}: {} | {}", if closed { "closed" } else { "could not close" }, front.exe(), mood::title_for_diary(&front.title)));
         let calm = cfg!(debug_assertions) && std::env::var_os("TEST_CALM").is_some(); // no sprints while measuring
         if self.visible && !calm && self.coach.strike(self.now / 1000) {
@@ -2041,14 +2081,8 @@ impl App {
             self.gesture = Some((Gesture::Lean, self.now));
             self.return_to_work();
         } else if !speaking {
-            let lines: &[&str] = match activity {
-                _ if !closed => &[mood::CANNOT_CLOSE],
-                Activity::Fun if mood::classify(front.exe(), &front.title) == Activity::YouTube && mood::video_title(&front.title).is_none() => &mood::ENOUGH_FEED,
-                Activity::Fun if browser => &mood::NOT_LEARNING[..2],
-                Activity::Fun => &mood::NOT_LEARNING[2..],
-                _ => &mood::CLOSED,
-            };
-            self.say(lines[self.said_count % lines.len()]);
+            let feed = activity == Activity::Fun && mood::classify(front.exe(), &front.title) == Activity::YouTube && mood::video_title(&front.title).is_none();
+            self.say(if !closed { mood::CANNOT_CLOSE } else if feed { mood::ENOUGH_FEED[0] } else { remark });
             self.said_count += 1;
         }
         self.spoken_mood = Mood::Angry;
@@ -2440,7 +2474,7 @@ mod tests {
         let mut sheet = Pixmap::new(w * 4, h).unwrap();
         let mut all_fit = true;
         for (i, (worked, caught)) in [(24_000, 0), (13_000, 3), (4_500, 9), (0, 0), (18_000, 1), (7_300, 12), (86_400, 10_000)].into_iter().enumerate() {
-            let day = Day { date: 20260929 + i as u32 % 2, worked, caught, breaks: 5, perfect: 4, skipped: caught, sprints: caught / 3, reported: false };
+            let day = Day { date: 20260929 + i as u32 % 2, worked, caught, breaks: 5, perfect: 4, skipped: caught, sprints: caught / 3, reported: false, trend: if caught > 2 { memory::Trend::Worse } else { memory::Trend::Better } };
             let letter = Letter::new(&day);
             let step = Step::at(letter.row_count(), Part::Closing, 99_250);
             let mut map = letter::paper(scale).unwrap();

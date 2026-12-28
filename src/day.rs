@@ -1,6 +1,8 @@
 //! Her diary of your day, and the report she gives you at eight in the evening.
 //! No Windows calls here, so it is easy to test.
 
+use crate::memory::Trend;
+
 /// This much work in a day is worth full marks. Nobody works twelve hours with full attention.
 const FULL_DAY: f32 = 6.0 * 3600.0;
 
@@ -17,6 +19,8 @@ pub struct Day {
     pub skipped: u32,
     pub sprints: u32,
     pub reported: bool,
+    /// Compared with the days before. Only known when she gives her report, and not saved.
+    pub trend: Trend,
 }
 
 #[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
@@ -55,7 +59,8 @@ pub fn lines() -> Vec<(&'static str, crate::mood::Tone)> {
     // Every remark that some day can get
     for worked in [0, 600, 4_000, 12_000, 20_000] {
         for (caught, breaks, skipped) in [(0, 0, 0), (2, 0, 1), (9, 2, 1), (0, 1, 3)] {
-            let rows = Day { worked, caught, breaks, skipped, sprints: 1, ..Day::default() }.rows();
+            let trend = if worked > 5_000 { Trend::Better } else { Trend::Worse };
+            let rows = Day { worked, caught, breaks, skipped, sprints: 1, trend, ..Day::default() }.rows();
             all.extend(rows.into_iter().map(|(_, remark, good)| (remark, if good { Tone::Proud } else { Tone::Annoyed })));
         }
     }
@@ -177,6 +182,11 @@ impl Day {
         if self.sprints > 0 {
             rows.push((format!("You made it up to me {}", times(self.sprints)), "Good. You know how to say sorry.", true));
         }
+        match self.trend {
+            Trend::Better => rows.push(("More than on your usual day".to_string(), "Better than usual. I noticed. I always notice.", true)),
+            Trend::Worse => rows.push(("Less than on your usual day".to_string(), "You've done much better for me before. I remember it.", false)),
+            Trend::Usual => {}
+        }
         rows
     }
 
@@ -200,7 +210,7 @@ impl Day {
         let n: Vec<u32> = text.split_whitespace().map(|p| p.parse().ok()).collect::<Option<_>>()?;
         let &[date, worked, caught, breaks, perfect, skipped, sprints, reported] = n.as_slice() else { return None };
         // No day has more than 86400 seconds, and nobody takes thousands of breaks.
-        (worked <= 86_400 && [caught, breaks, perfect, skipped, sprints].iter().all(|&n| n <= 10_000)).then_some(Day { date, worked, caught, breaks, perfect, skipped, sprints, reported: reported != 0 })
+        (worked <= 86_400 && [caught, breaks, perfect, skipped, sprints].iter().all(|&n| n <= 10_000)).then_some(Day { date, worked, caught, breaks, perfect, skipped, sprints, reported: reported != 0, trend: Trend::Usual })
     }
 }
 
@@ -209,7 +219,7 @@ mod tests {
     use super::*;
 
     fn day(hours: f32, caught: u32, breaks: u32, perfect: u32, skipped: u32, sprints: u32) -> Day {
-        Day { date: 20261228, worked: (hours * 3600.0) as u32, caught, breaks, perfect, skipped, sprints, reported: false }
+        Day { date: 20261228, worked: (hours * 3600.0) as u32, caught, breaks, perfect, skipped, sprints, reported: false, trend: Trend::Usual }
     }
 
     #[test]

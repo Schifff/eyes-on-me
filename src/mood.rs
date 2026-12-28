@@ -208,12 +208,6 @@ pub const CLOSED: [&str; 4] = [
     "Again? You just like it when I'm strict with you.",
     "No. Say, yes darling, and get back to work.",
 ];
-/// Said when a video or an unknown program turned out to be entertainment.
-pub const NOT_LEARNING: [&str; 3] = [
-    "That video teaches you nothing. I could, though. Sit.",
-    "Watch something clever. I like my men smart.",
-    "Entertainment? Darling, you already have me.",
-];
 /// Said when you scroll on the YouTube start page for too long.
 pub const ENOUGH_FEED: [&str; 1] = ["Enough scrolling. If you need something to look at, look up."];
 pub const CANNOT_CLOSE: &str = "I can't close this one. So you will. Be a good boy.";
@@ -386,7 +380,7 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
     }
     all.extend(CLOSED.map(|l| (l, Tone::Angry)));
     all.extend(TOUCHED.map(|l| (l, Tone::Proud)));
-    all.extend(NOT_LEARNING.map(|l| (l, Tone::Annoyed)));
+    all.extend(crate::memory::lines().into_iter().map(|(l, annoyed)| (l, if annoyed { Tone::Annoyed } else { Tone::Calm })));
     all.extend(SESSION_PRAISE.map(|p| (p.1, Tone::Happy)));
     // The shop is not recorded while it is closed.
     if COINS && !cfg!(test) {
