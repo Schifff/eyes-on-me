@@ -16,11 +16,11 @@ const GRACE: u32 = 5 * 60;
 /// A gap this long between two ticks means that the PC was asleep.
 const ASLEEP: u32 = 90;
 
-const EVENING: &str = "It's late. Finish up, and get ready for bed.";
-const HALF_HOUR: &str = "Half an hour left. Then I turn this off.";
+const EVENING: &str = "It's late, darling. Bed. Don't make me come and get you.";
+const HALF_HOUR: &str = "Half an hour left. Then I turn this off, and you off to bed.";
 const FIVE: &str = "5 minutes. Save your work now.";
 const ONE: &str = "One minute. Good night, sweetheart.";
-pub const GRANTED: &str = "Fine. 15 minutes, and not one more.";
+pub const GRANTED: &str = "Those puppy eyes. Fine, 15 minutes. Not one more.";
 
 #[cfg(test)]
 pub const LINES: [&str; 5] = [EVENING, HALF_HOUR, FIVE, ONE, GRANTED];

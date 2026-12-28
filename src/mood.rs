@@ -184,31 +184,31 @@ pub fn must_close(exe: &str, hour: u16) -> bool {
 
 /// Said right after she closed something.
 pub const CLOSED: [&str; 4] = [
-    "Pathetic. Other men are working right now.",
-    "Closed. Not during working hours.",
-    "Again? I'll close it every single time.",
-    "No. Back to work, and make me proud.",
+    "Nice try, handsome. Closed.",
+    "Oh no, it's gone. Who could have done that?",
+    "Again? You just like it when I'm strict with you.",
+    "No. Say, yes darling, and get back to work.",
 ];
 /// Said when a video or an unknown program turned out to be entertainment.
 pub const NOT_LEARNING: [&str; 3] = [
-    "That video teaches you nothing. Closed.",
-    "Watch something that makes you smarter.",
-    "Entertainment? Not in my working hours.",
+    "That video teaches you nothing. I could, though. Sit.",
+    "Watch something clever. I like my men smart.",
+    "Entertainment? Darling, you already have me.",
 ];
 /// Said when you scroll on the YouTube start page for too long.
-pub const ENOUGH_FEED: [&str; 1] = ["Enough scrolling. Search for what you need, or go back to work."];
-pub const CANNOT_CLOSE: &str = "I can't close this one. So you will. Now.";
-pub const RULE_LEARNED: &str = "Understood. I'll remember that.";
-pub const THINK_ABOUT_IT: &str = "Leaving me? Think for 5 minutes. Then ask me again.";
+pub const ENOUGH_FEED: [&str; 1] = ["Enough scrolling. If you need something to look at, look up."];
+pub const CANNOT_CLOSE: &str = "I can't close this one. So you will. Be a good boy.";
+pub const RULE_LEARNED: &str = "Fine, you win this one. Don't get used to it.";
+pub const THINK_ABOUT_IT: &str = "Leaving me? Cute. Think for 5 minutes, then ask nicely.";
 pub const NOT_PRIVATE: &str = "Careful: this PC lets screen shares see me!";
-pub const HELLO: &str = "I'm watching you now. Let's get to work.";
-pub const NEW_DANCE: &str = "A new dance, for me? Watch closely.";
-pub const BREAK_ESCAPED: &str = "Fine. Urgent things first. I'll be back in 5 minutes.";
+pub const HELLO: &str = "There you are. I was getting bored without you. Let's work.";
+pub const NEW_DANCE: &str = "A new dance? Watch closely. And close your mouth, darling.";
+pub const BREAK_ESCAPED: &str = "Running away from me? You have 5 minutes. I'll find you.";
 /// Upper limit of luck out of 100, praise, and the bonus coins.
 const SESSION_PRAISE: [(u32, &str, u32); 3] = [
-    (70, "Session done. Good boy. Now rest your eyes a little.", 10),
-    (95, "Beautiful focus! You're becoming a real provider.", 25),
-    (100, "Wow. I'm so proud of you. That's my breadwinner!", 100),
+    (70, "Session done. Good boy. You may look at me now.", 10),
+    (95, "Beautiful focus! Now I almost want to distract you.", 25),
+    (100, "Wow. That's my breadwinner! Okay, now I'm the one staring.", 100),
 ];
 
 /// Everything that survives a restart.
@@ -365,7 +365,8 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
             all.extend(lines(mood, activity).iter().map(|&l| (l, tone(mood))));
         }
     }
-    all.extend(CLOSED.map(|l| (l, Tone::Angry)));
+    all.extend(CLOSED.map(|l| (l, Tone::Annoyed)));
+    all.extend(TOUCHED.map(|l| (l, Tone::Happy)));
     all.extend(NOT_LEARNING.map(|l| (l, Tone::Annoyed)));
     all.extend(SESSION_PRAISE.map(|p| (p.1, Tone::Happy)));
     // The shop is not recorded while it is closed.
@@ -401,23 +402,43 @@ pub fn line(mood: Mood, activity: Activity, n: usize) -> &'static str {
 
 fn lines(mood: Mood, activity: Activity) -> &'static [&'static str] {
     match (mood, activity) {
-        (Mood::Angry, Activity::Chess) => &["Chess, before six? I don't think so. Close it.", "Your next move is back to work. Go."],
-        (Mood::Angry, _) => &["Pathetic. Other men are building their future right now.", "Close that. I won't ask twice.", "Did I say you could open that?", "Eyes on your work. Now.", "Look up at me. Is this the man you want to be?"],
-        (Mood::Suspicious, _) => &["Is this video for work? Look at me. Be honest.", "YouTube? It had better be a lecture."],
-        (Mood::Disappointed, _) => &["You'll have to earn my trust back.", "I expect more from you, because you can do more."],
+        (Mood::Angry, Activity::Chess) => &["Chess, before six? You only get to lose to me, darling.", "Your next move is back to work. Check."],
+        (Mood::Angry, _) => &[
+            "Excuse me? You're supposed to be busy impressing me.",
+            "Close that. I won't ask twice, and you know it.",
+            "Did I say you could open that? Cute. No.",
+            "Eyes on your work. You can stare at me later.",
+            "Look up at me. Now look guilty. Good. Back to work.",
+        ],
+        (Mood::Suspicious, _) => &["Is this for work? Look at me. You're a terrible liar.", "YouTube? It had better be a lecture, handsome."],
+        (Mood::Disappointed, _) => &["Now you'll have to be extra sweet to me.", "I'm sulking. You can fix that. You know how."],
         (Mood::Delighted, _) => &["You make me so happy!"],
-        (Mood::Proud, _) => &["Good boy. Exactly what I expect of you.", "That's my breadwinner.", "You keep your word. I like that in a man.", "Our family can count on you."],
+        (Mood::Proud, _) => &[
+            "Good boy. See how easy it is to do as I say?",
+            "That's my breadwinner. Don't blush, keep working.",
+            "You're so handsome when you do as you're told.",
+            "Mm. I could get used to you behaving like this.",
+        ],
         (Mood::Happy, _) => &[
-            "Sit up straight. Begin.",
-            "Work now, sweetheart. I'll take care of the praise.",
+            "Sit up straight. I want something nice to look at.",
+            "Work now, sweetheart. I'll do the bossing around.",
             "Keep going. I'll say when you can stop.",
-            "One more step. For me.",
-            "Stay with it. It's for our future.",
-            "One thing at a time. I'm right here.",
-            "I like watching you work.",
+            "One more step. For me. You can't say no to me anyway.",
+            "Focus, darling. I know I'm distracting.",
+            "One thing at a time. And I'm number one.",
+            "Don't mind me. I'm just enjoying the view.",
         ],
     }
 }
+
+/// When your mouse rests on her face.
+pub const TOUCHED: [&str; 5] = [
+    "Hey. Did I say you could touch? ...Fine. Keep going.",
+    "You can't keep your hands off me, can you?",
+    "Mm, nice try. Work first, cuddles later.",
+    "Careful, darling. I bite.",
+    "Are you blushing? I'm not blushing. You are.",
+];
 
 #[cfg(test)]
 mod tests {

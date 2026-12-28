@@ -7,9 +7,48 @@ use glam::{EulerRot, Mat4, Quat, Vec3, Vec4};
 use std::f32::consts::{PI, TAU};
 
 /// How far one full cycle of two steps takes her, in metres.
-const STRIDE: f32 = 1.25;
+const STRIDE: f32 = 1.0;
 /// How much of her walking the hair feels.
 const WIND: f32 = 0.3;
+
+/// Out of her corner and back she takes stairs, with this many steps.
+const STAIRS: f32 = 4.0;
+
+/// How high she is on the stairs, 0 to 1, at a point of the way. She rises with every step.
+pub fn climbed(way: f32) -> f32 {
+    let steps = way.clamp(0.0, 1.0) * STAIRS;
+    let part = steps.fract();
+    let smooth = part * part * (3.0 - 2.0 * part);
+    (steps.floor() + smooth * 0.8 + part * 0.2) / STAIRS
+}
+
+/// Small things she does now and then.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Gesture {
+    /// Runs her hand through her hair.
+    Hair,
+    /// Hands behind her head, back straight.
+    Stretch,
+    /// A finger on her chin.
+    Think,
+    Wave,
+    /// Blows you a kiss.
+    Kiss,
+}
+
+impl Gesture {
+    pub const IDLE: [Gesture; 4] = [Gesture::Hair, Gesture::Stretch, Gesture::Think, Gesture::Wave];
+
+    pub fn seconds(self) -> f32 {
+        match self {
+            Gesture::Hair => 2.8,
+            Gesture::Stretch => 3.4,
+            Gesture::Think => 3.2,
+            Gesture::Wave => 2.2,
+            Gesture::Kiss => 2.4,
+        }
+    }
+}
 
 /// Everything that decides what she is doing right now.
 #[derive(Clone, Copy)]
@@ -33,6 +72,10 @@ pub struct Act {
     pub look: (f32, f32),
     /// Speed towards the right of the screen in metres per second.
     pub speed: f32,
+    /// How far she is on the stairs, while she takes them.
+    pub stairs: Option<f32>,
+    /// What she does, and how much of it is done, 0 to 1.
+    pub gesture: Option<(Gesture, f32)>,
     /// Seconds since anything, for movement that repeats.
     pub time: f32,
 }
@@ -156,7 +199,7 @@ fn dance(out: &mut Turns, which: usize, t: f32) {
 /// Thigh and knee angle at a point of the walking cycle. In the first half the foot is on the ground
 /// and moves back steadily, as fast as she moves forward. In the second half it swings to the front.
 fn stride(cycle: f32) -> (f32, f32) {
-    const REACH: f32 = 24.5;
+    const REACH: f32 = 19.4;
     if cycle < 0.5 {
         (REACH * (1.0 - cycle * 4.0), 3.0)
     } else {
@@ -168,12 +211,24 @@ fn stride(cycle: f32) -> (f32, f32) {
 fn pose(act: &Act, step: f32, walking: f32) -> Turns {
     let mut out = Turns::new();
     let slow = (act.time * 0.9).sin();
+    // She shifts her weight from one leg to the other every few seconds.
+    let shift = ((act.time * 0.42).sin() * 2.2).clamp(-1.0, 1.0);
+    let sway = act.stairs.map_or(step.sin() * walking * 2.2, |way| (way * STAIRS / 2.0 * TAU).sin() * 5.0);
+    let hip = if act.dance.is_some() && walking < 0.4 {
+        0.0
+    } else if act.stairs.is_some() { sway } else { sway + shift * 2.6 * (1.0 - walking) };
     for (side, leg) in LEGS.iter().enumerate() {
         // Standing: a little apart, toes slightly out
         let out_to_side = if side == 0 { 1.0 } else { -1.0 };
         let (swing, knee) = stride((step / TAU + side as f32 * 0.5).fract());
         let (swing, knee) = (swing * walking, knee * walking);
-        out.push((leg[0], turn(swing + knee * 0.35, 8.0 * out_to_side * (1.0 - walking), -2.5 * out_to_side * (1.0 - walking))));
+        // Resting on one leg, the other knee is loose.
+        let loose = if act.stairs.is_none() { (shift * out_to_side).max(0.0) * 9.0 * (1.0 - walking) } else { 0.0 };
+        // On the stairs one knee after the other comes up, only so far that her skirt stays where it is.
+        let up = act.stairs.map_or(0.0, |way| ((way * STAIRS / 2.0 + side as f32 * 0.5) * TAU).sin().max(0.0));
+        let knee = knee + loose * 1.6 + up * 50.0;
+        let swing = swing + loose * 0.4 + up * 6.0;
+        out.push((leg[0], turn(swing + knee * 0.35, 8.0 * out_to_side * (1.0 - walking), -2.5 * out_to_side * (1.0 - walking) - hip)));
         out.push((leg[1], turn(-knee, 0.0, 0.0)));
         out.push((leg[2], turn((knee * 0.65 - swing) * 0.6, 0.0, 2.5 * out_to_side * (1.0 - walking))));
     }
@@ -182,10 +237,16 @@ fn pose(act: &Act, step: f32, walking: f32) -> Turns {
         return out;
     }
     let breathe = (act.time * 1.6).sin();
-    out.extend([("spine", turn(0.8 * breathe, slow * 1.5, 0.0)), ("chest", turn(0.8 * breathe, step.sin() * -7.0 * walking, 0.0)), ("hips", turn(0.0, step.sin() * 5.0 * walking, slow * 0.8))]);
+    out.extend([("spine", turn(0.8 * breathe, slow * 1.5, -hip * 1.3)), ("chest", turn(0.8 * breathe, step.sin() * -7.0 * walking, 0.0)), ("hips", turn(0.0, step.sin() * 5.0 * walking, hip)), ("head", turn(0.0, 0.0, hip * 0.5 + slow * 1.2))]);
+    if let Some(way) = act.stairs {
+        for side in 0..2 {
+            arm_down(&mut out, side, -((way * STAIRS / 2.0 + side as f32 * 0.5) * TAU).sin() * 20.0);
+        }
+        return out;
+    }
     if walking > 0.3 && act.mood != Mood::Angry {
         for side in 0..2 {
-            arm_down(&mut out, side, (step + side as f32 * PI + PI).sin() * 26.0 * walking);
+            arm_down(&mut out, side, (step + side as f32 * PI + PI).sin() * 22.0 * walking);
         }
         return out;
     }
@@ -249,6 +310,11 @@ struct Link {
 pub struct Body {
     pub model: Model,
     turns: Vec<Quat>,
+    /// The turns follow these, and these follow the pose. So every movement starts and ends softly.
+    towards: Vec<Quat>,
+    turning: f32,
+    /// How quickly they follow.
+    quick: f32,
     world: Vec<Mat4>,
     links: Vec<Link>,
     /// The link of each node, if it is part of the hair.
@@ -303,6 +369,9 @@ impl Body {
         names.sort_by(|a, b| a.0.cmp(&b.0));
         let mut body = Body {
             turns: vec![Quat::IDENTITY; model.nodes.len()],
+            towards: vec![Quat::IDENTITY; model.nodes.len()],
+            turning: 0.0,
+            quick: 8.0,
             world: vec![Mat4::IDENTITY; model.nodes.len()],
             links,
             link_of,
@@ -340,10 +409,11 @@ impl Body {
         let ease = |rate: f32| 1.0 - (-rate * dt).exp();
         // Her window does the moving. The hair only needs to feel a little of it, or it flies like in a storm.
         self.place -= act.speed * dt * WIND; // the right of the screen is -X
-        self.walking += ((act.speed.abs() / 0.5).min(1.0) - self.walking) * ease(8.0);
+        self.walking += ((act.speed.abs() / 0.5).min(1.0) - self.walking) * ease(6.0);
         self.step = (self.step + act.speed.abs() * dt / STRIDE * TAU) % TAU;
         let facing = if act.speed.abs() > 0.1 { act.speed.signum() * 82f32.to_radians() } else { 0.0 };
-        self.facing += (facing - self.facing) * ease(7.0);
+        self.turning += (facing - self.turning) * ease(9.0);
+        self.facing += (self.turning - self.facing) * ease(9.0);
         let bounce = match act.dance {
             Some(0 | 2) if self.walking < 0.4 => (act.time * PI * 1.6).sin().abs() * 0.05,
             _ => 0.0,
@@ -377,14 +447,23 @@ impl Body {
         if let Some(place) = act.point.filter(|_| self.walking < 0.4) {
             self.reach(&mut goal, self.pointing, place, None);
         }
+        if let Some((gesture, part)) = act.gesture.filter(|_| self.walking < 0.4 && act.point.is_none() && act.pet.is_none()) {
+            self.gesture(&mut goal, gesture, part);
+        }
         self.blush += (act.blush - self.blush) * ease(2.0);
-        for (now, goal) in self.turns.iter_mut().zip(goal) {
-            *now = now.slerp(goal, ease(12.0));
+        // Dances are quick, and stairs must keep up with her feet.
+        let quick = if act.dance.is_some() { 26.0 } else if act.stairs.is_some() { 14.0 } else { 8.0 };
+        self.quick += (quick - self.quick) * ease(3.0);
+        let rate = ease(self.quick);
+        for ((now, towards), goal) in self.turns.iter_mut().zip(&mut self.towards).zip(goal) {
+            *now = now.slerp(*towards, rate);
+            *towards = towards.slerp(goal, rate);
         }
         // Legs must follow the steps exactly, or her feet would slide.
         for leg in LEGS.iter().flatten() {
             if let Some(&node) = self.model.bones.get(*leg) {
                 self.turns[node] = self.turns[node].slerp(goal_of(&goals, leg), self.walking);
+                self.towards[node] = self.towards[node].slerp(goal_of(&goals, leg), self.walking);
             }
         }
         // Keep her lower foot on the ground, whatever her legs do.
@@ -400,10 +479,7 @@ impl Body {
     /// Bends an arm so that the hand points at a place, or strokes it if there is a time.
     fn reach(&self, goal: &mut [Quat], side: usize, (x, y): (f32, f32), stroking: Option<f32>) {
         let bone = |name: &str| self.model.bones.get(name).copied();
-        let (Some(upper), Some(lower), Some(hand)) = (bone(ARMS[side][1]), bone(ARMS[side][2]), bone(ARMS[side][3])) else { return };
-        let Some(shoulder) = self.model.nodes[upper].parent else { return };
-        let (long, short) = (self.model.nodes[lower].position.length(), self.model.nodes[hand].position.length());
-        let start = self.world[upper].w_axis.truncate();
+        let Some(hand) = bone(ARMS[side][3]) else { return };
         // Slow strokes from side to side, over the top
         let stroke = stroking.map_or(0.0, |time| (time * 4.2).sin());
         let target = match stroking {
@@ -415,21 +491,80 @@ impl Body {
                 Vec3::new(self.place - x * fits, CHEST + (y - CHEST) * fits, -0.3)
             }
         };
-        let mut way = target - start;
+        let elbow = Vec3::new(if side == 0 { -0.5 } else { 0.5 }, -1.0, 0.1); // hangs down and out
+        self.bend(goal, side, target, elbow);
+        goal[hand] = if stroking.is_some() { turn(0.0, 0.0, 12.0 - stroke * 10.0) } else { Quat::IDENTITY };
+    }
+
+    /// Bends an arm so that the wrist gets to a place in the world, with the elbow towards `out`.
+    fn bend(&self, goal: &mut [Quat], side: usize, target: Vec3, out: Vec3) {
+        let bone = |name: &str| self.model.bones.get(name).copied();
+        let (Some(upper), Some(lower), Some(hand)) = (bone(ARMS[side][1]), bone(ARMS[side][2]), bone(ARMS[side][3])) else { return };
+        let Some(shoulder) = self.model.nodes[upper].parent else { return };
+        let (long, short) = (self.model.nodes[lower].position.length(), self.model.nodes[hand].position.length());
+        let mut way = target - self.world[upper].w_axis.truncate();
         way = way.clamp_length(0.12, (long + short) * 0.97);
         let distance = way.length();
         let ahead = way / distance;
         let along = ((long * long + distance * distance - short * short) / (2.0 * long * distance)).clamp(-1.0, 1.0);
-        // The elbow hangs down and out.
         let rest = if side == 0 { Vec3::NEG_X } else { Vec3::X }; // how the arm lies in the model
-        let out = Vec3::new(rest.x * 0.5, -1.0, 0.1);
         let aside = (out - ahead * out.dot(ahead)).try_normalize().unwrap_or(rest);
         let elbow = (ahead * along + aside * (1.0 - along * along).sqrt()) * long;
         let aim = |to: Vec3| Quat::from_rotation_arc(rest, to.normalize_or(rest));
         let (first, second) = (aim(elbow), aim(way - elbow));
         goal[upper] = self.world[shoulder].to_scale_rotation_translation().1.inverse() * first;
         goal[lower] = first.inverse() * second;
-        goal[hand] = if stroking.is_some() { turn(0.0, 0.0, 12.0 - stroke * 10.0) } else { Quat::IDENTITY };
+    }
+
+    fn gesture(&self, goal: &mut [Quat], gesture: Gesture, part: f32) {
+        let Some(&head) = self.model.bones.get("head") else { return };
+        let at = self.world[head].w_axis.truncate();
+        let mut hands = Turns::new();
+        let nod;
+        let (left, right) = (Vec3::new(-0.6, -1.0, 0.0), Vec3::new(0.6, -1.0, 0.0));
+        let mut places = Vec::new();
+        match gesture {
+            Gesture::Hair => {
+                // From her temple down along the hair
+                let down = (part * 1.3 - 0.25).clamp(0.0, 1.0);
+                arm(&mut hands, 1, Quat::IDENTITY, Quat::IDENTITY, turn(0.0, 0.0, 10.0), Hand::Relaxed);
+                places.push((1, at + Vec3::new(0.15 + down * 0.04, 0.09 - down * 0.24, -0.09), Vec3::new(1.0, -0.5, 0.0)));
+                nod = turn(0.0, 0.0, -9.0);
+            }
+            Gesture::Stretch => {
+                for (side, x) in [(0, -1.0), (1, 1.0)] {
+                    arm(&mut hands, side, Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY, Hand::Relaxed);
+                    places.push((side, at + Vec3::new(x * 0.1, 0.06, 0.06), Vec3::new(x, 0.35, 0.0)));
+                }
+                nod = turn(5.0, 0.0, (part * TAU).sin() * 7.0);
+            }
+            Gesture::Think => {
+                arm(&mut hands, 0, Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY, Hand::Point);
+                places.push((0, at + Vec3::new(-0.1, -0.17, -0.12), left));
+                nod = turn(0.0, 0.0, 8.0);
+            }
+            Gesture::Wave => {
+                let wave = (part * TAU * 3.0).sin();
+                arm(&mut hands, 0, Quat::IDENTITY, Quat::IDENTITY, turn(0.0, 0.0, wave * 14.0), Hand::Open);
+                places.push((0, at + Vec3::new(-0.25 + wave * 0.035, -0.04, -0.14), left));
+                nod = turn(0.0, 0.0, 7.0);
+            }
+            Gesture::Kiss => {
+                arm(&mut hands, 1, Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY, Hand::Open);
+                let place = if part < 0.45 { Vec3::new(0.1, -0.15, -0.12) } else { Vec3::new(0.2, -0.12, -0.36) };
+                places.push((1, at + place, right));
+                nod = turn(0.0, 0.0, if part < 0.45 { 0.0 } else { -9.0 });
+            }
+        }
+        for (bone, q) in hands {
+            if let Some(&node) = self.model.bones.get(bone) {
+                goal[node] = q;
+            }
+        }
+        for (side, place, elbow) in places {
+            self.bend(goal, side, place, elbow);
+        }
+        goal[head] *= nod;
     }
 
     /// For the renderer: where the cheeks are, and how red.
@@ -557,7 +692,7 @@ mod tests {
     use crate::gpu::Gpu;
     use tiny_skia::*;
 
-    const ACT: Act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Lips { open: 0.0, wide: 0.0 }, talking: false, pet: None, point: None, eyes_only: false, blush: 0.0, look: (0.0, 0.15), speed: 0.0, time: 0.0 };
+    const ACT: Act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Lips { open: 0.0, wide: 0.0 }, talking: false, pet: None, point: None, eyes_only: false, blush: 0.0, look: (0.0, 0.15), speed: 0.0, stairs: None, gesture: None, time: 0.0 };
 
     fn her() -> Body {
         Body::new(crate::vrm::load(include_bytes!("../model/companion.vrm")).unwrap()).unwrap()
@@ -599,6 +734,9 @@ mod tests {
         sheet("pet", [(0.35, 1.5), (0.4, 1.1), (0.35, 0.6), (0.1, 1.2), (0.9, 0.2)].into_iter().map(|p| (Act { mood: Mood::Proud, pet: Some(p), blush: 1.0, look: (0.3, 0.2), ..ACT }, 2.0)).collect());
         let exercise = |point, look, eyes_closed| Act { point: Some(point), eyes_only: true, look, eyes_closed, ..ACT };
         sheet("exercise", vec![(exercise((1.2, 1.0), (0.6, 0.1), 0.0), 2.0), (exercise((-1.2, 1.0), (-0.6, 0.1), 0.0), 2.0), (exercise((-0.3, 1.9), (-0.2, -0.4), 0.0), 2.0), (exercise((0.03, 1.42), (0.0, 0.1), 0.0), 2.0), (Act { point: Some((0.8, 1.7)), look: (0.5, -0.15), ..ACT }, 2.0)]);
+        sheet("stairs", (0..6).map(|i| (Act { stairs: Some(0.05 + i as f32 * 0.09), ..ACT }, 1.0)).collect());
+        sheet("gestures", [(Gesture::Hair, 0.2), (Gesture::Hair, 0.8), (Gesture::Stretch, 0.3), (Gesture::Think, 0.5), (Gesture::Wave, 0.4), (Gesture::Kiss, 0.3), (Gesture::Kiss, 0.7)].into_iter().map(|g| (Act { gesture: Some(g), mood: Mood::Proud, ..ACT }, 1.5)).collect());
+        sheet("standing", [0.5, 4.0, 8.0, 11.0].into_iter().map(|time| (Act { time, ..ACT }, 1.2)).collect());
         sheet("dances", (0..DANCES.len()).map(|d| (Act { mood: Mood::Delighted, dance: Some(d), ..ACT }, 1.45)).collect());
     }
 
@@ -674,6 +812,43 @@ mod tests {
             let ms = |s: f64| s * 1000.0 / frames as f64;
             println!("{name}: skeleton and face {:.2} ms, sending the face {:.2} ms, drawing {:.2} ms", ms(update), ms(face), ms(draw));
         }
+    }
+
+    /// Between two pictures nothing may jump, or she looks like a puppet.
+    #[test]
+    fn moves_softly() {
+        let mut body = her();
+        run(&mut body, ACT, 2.0);
+        let parts = ["leftHand", "rightHand", "head"].map(|b| body.model.bones[b]);
+        let spots = |b: &Body| parts.map(|n| b.world[n].w_axis.truncate() - Vec3::X * b.place);
+        let mut before = spots(&body);
+        let mut speeds = [0.0f32; 3];
+        let calm = |time| Act { time, ..ACT };
+        let mut acts: Vec<Act> = Vec::new();
+        for g in Gesture::IDLE.into_iter().chain([Gesture::Kiss]) {
+            let n = (g.seconds() / 0.03) as usize;
+            acts.extend((0..n).map(|i| Act { gesture: Some((g, i as f32 / n as f32)), ..ACT }));
+            acts.extend([ACT; 30]);
+        }
+        acts.extend((0..56).map(|i| Act { stairs: Some(i as f32 / 56.0), ..ACT }));
+        acts.extend([Act { speed: 0.85, ..ACT }; 60]);
+        acts.extend([ACT; 40]);
+        for (i, act) in acts.iter().enumerate() {
+            body.update(&Act { time: calm(2.0 + i as f32 * 0.03).time, ..*act }, 0.03);
+            let now = spots(&body);
+            for p in 0..3 {
+                let speed = (now[p] - before[p]).length() / 0.03;
+                assert!(speed < 3.2 && (speed - speeds[p]).abs() < 1.6, "part {p} jumps in picture {i}: {} to {speed} m/s", speeds[p]);
+                speeds[p] = speed;
+            }
+            before = now;
+        }
+    }
+
+    #[test]
+    fn climbs_steadily() {
+        assert_eq!((climbed(0.0), climbed(1.0)), (0.0, 1.0));
+        assert!((0..1000).all(|i| climbed(i as f32 / 1000.0) <= climbed((i + 1) as f32 / 1000.0)));
     }
 
     #[test]

@@ -33,21 +33,14 @@ pub enum Grade {
 #[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
 pub enum Part {
     Opening,
-    Remark,
+    /// She reads this row.
+    Row(usize),
     Verdict,
     Closing,
 }
 
 // Of two versions she takes turns, day by day.
 const OPENING: [&str; 2] = ["Eight o'clock, darling. Come here, I wrote you something.", "There's my boy. Come closer. I wrote you a little letter."];
-const CLEAN: &str = "Not one distraction. You can behave, when I watch you.";
-const CAUGHT: &str = "And who were you looking at all day? Eyes on me, darling.";
-const EYES_GOOD: &str = "You did your eye exercises so nicely. Clever boy.";
-const EYES_BAD: &str = "You skipped my eye breaks. I need those pretty eyes, you know.";
-const CAME_BACK: &str = "You slipped, and you got right back up. I love that in you.";
-const EVENING_OFF: [&str; 2] = ["Now the evening is yours. Go on, before I change my mind.", "Now come here and cuddle. That wasn't a question, my love."];
-const TOMORROW: [&str; 2] = ["I'm not angry. Come here, you can make it up to me tomorrow.", "Rest now, my love. I'll be here tomorrow. I'm not letting go."];
-
 /// Everything she can say in a report, and in which mood.
 #[cfg(test)]
 pub fn lines() -> Vec<(&'static str, crate::mood::Tone)> {
@@ -55,11 +48,16 @@ pub fn lines() -> Vec<(&'static str, crate::mood::Tone)> {
     let mut all = Vec::new();
     for (grade, tone) in [(Grade::Star, Tone::Happy), (Grade::A, Tone::Proud), (Grade::B, Tone::Happy), (Grade::C, Tone::Calm), (Grade::D, Tone::Calm), (Grade::Nothing, Tone::Calm)] {
         all.extend(grade.verdict().map(|l| (l, tone)));
+        all.push((grade.wish(), if grade >= Grade::A { Tone::Proud } else { Tone::Calm }));
     }
     all.extend(OPENING.map(|l| (l, Tone::Happy)));
-    all.extend(EVENING_OFF.map(|l| (l, Tone::Happy)));
-    all.extend(TOMORROW.map(|l| (l, Tone::Calm)));
-    all.extend([(CLEAN, Tone::Proud), (CAUGHT, Tone::Calm), (EYES_GOOD, Tone::Proud), (EYES_BAD, Tone::Calm), (CAME_BACK, Tone::Proud)]);
+    // Every note that some day can get
+    for worked in [0, 600, 4_000, 12_000, 20_000] {
+        for (caught, breaks, skipped) in [(0, 0, 0), (2, 0, 1), (9, 2, 1), (0, 1, 3)] {
+            let rows = Day { worked, caught, breaks, skipped, sprints: 1, ..Day::default() }.rows();
+            all.extend(rows.into_iter().map(|(_, note, good)| (note, if good { Tone::Happy } else { Tone::Calm })));
+        }
+    }
     all
 }
 
@@ -101,12 +99,12 @@ impl Grade {
     /// How her letter ends.
     pub fn wish(self) -> &'static str {
         match self {
-            Grade::Star => "Now come here. I'll play with your hair and you'll let me. You've earned it.",
-            Grade::A => "Come and put your head on my shoulder. No, you don't get to say no.",
-            Grade::B => "I'm keeping you. Come here, and tell me about your day while I hold you.",
-            Grade::C => "I should be cross with you. Come here anyway. Nobody else gets to have you.",
-            Grade::D => "Bad days don't scare me, you're mine on those too. Come here. Now.",
-            Grade::Nothing => "Next time tell me when you're resting. I want to hold your hand meanwhile.",
+            Grade::Star => "Now come here. I'll play with your hair, and you'll let me.",
+            Grade::A => "Put your head on my shoulder. No, you don't get to say no.",
+            Grade::B => "I'm keeping you. Come here and tell me about your day.",
+            Grade::C => "I should be cross with you. Come here anyway. You're mine.",
+            Grade::D => "Bad days don't scare me. You're mine on those too. Come here.",
+            Grade::Nothing => "Next time, rest with me. I want to hold your hand meanwhile.",
         }
     }
 }
@@ -139,29 +137,15 @@ impl Day {
         if self.grade() == Grade::Nothing { 0.0 } else { self.score() }
     }
 
-    /// What she says, sentence by sentence: at most two remarks, because nobody likes long speeches.
+    pub fn verdict(&self) -> &'static str {
+        self.grade().verdict()[self.date as usize % 2]
+    }
+
+    /// She reads her letter to you: exactly what it says, line by line.
     pub fn speech(&self) -> Vec<(Part, &'static str)> {
-        let (grade, version) = (self.grade(), self.date as usize % 2);
-        let mut say = vec![(Part::Opening, OPENING[version])];
-        if grade > Grade::Nothing {
-            let mut remarks = Vec::new();
-            if self.caught >= 5 {
-                remarks.push(CAUGHT);
-            } else if self.caught == 0 && self.worked >= 3600 {
-                remarks.push(CLEAN);
-            }
-            if self.sprints > 0 {
-                remarks.push(CAME_BACK);
-            }
-            if self.skipped > self.breaks {
-                remarks.push(EYES_BAD);
-            } else if self.perfect >= 2 && self.perfect * 2 >= self.breaks {
-                remarks.push(EYES_GOOD);
-            }
-            say.extend(remarks.into_iter().take(2).map(|r| (Part::Remark, r)));
-        }
-        say.push((Part::Verdict, grade.verdict()[version]));
-        say.push((Part::Closing, if grade >= Grade::B { EVENING_OFF } else { TOMORROW }[version]));
+        let mut say = vec![(Part::Opening, OPENING[self.date as usize % 2])];
+        say.extend(self.rows().into_iter().enumerate().map(|(i, (_, note, _))| (Part::Row(i), note)));
+        say.extend([(Part::Verdict, self.verdict()), (Part::Closing, self.grade().wish())]);
         say
     }
 
@@ -188,7 +172,7 @@ impl Day {
                 _ => (format!("I caught you {}", times(self.caught)), "If you want my attention, just ask.", false),
             },
             match (self.breaks, self.breaks + self.skipped) {
-                (_, 0) => ("No eye breaks today".to_string(), "Then look at me instead. Longer.", true),
+                (_, 0) => ("No eye breaks today".to_string(), "Then look at me instead. Longer. Good.", true),
                 (0, _) => ("You skipped all my eye breaks".to_string(), "Those pretty eyes are mine. Be nice to them.", false),
                 (done, all) => (format!("You rested your eyes {}", times(done)), if done * 2 >= all { "Good. Those pretty eyes are mine." } else { "Not enough. Those pretty eyes are mine." }, done * 2 >= all),
             },
@@ -253,9 +237,7 @@ mod tests {
             for n in 0..256u32 {
                 let d = day(worked, n & 7, (n >> 3) & 3, ((n >> 3) & 3).min(n >> 5 & 1), (n >> 5) & 3, n >> 7);
                 let say = d.speech();
-                let has = |line| say.iter().any(|(_, l)| *l == line);
-                assert!((3..=5).contains(&say.len()) && say.is_sorted_by(|a, b| a.0 <= b.0) && say[0].0 == Part::Opening && say[say.len() - 2].0 == Part::Verdict, "{say:?}");
-                assert!(!(has(CLEAN) && d.caught > 0) && !(has(EYES_GOOD) && has(EYES_BAD)));
+                assert!((6..=7).contains(&say.len()) && say.is_sorted_by(|a, b| a.0 <= b.0) && say[0].0 == Part::Opening && say[say.len() - 2].0 == Part::Verdict, "{say:?}");
                 assert!(say.iter().all(|(_, l)| lines().iter().any(|(known, _)| known == l)), "every line must be recorded");
                 assert_eq!(Day::read(&d.write()), Some(d));
             }

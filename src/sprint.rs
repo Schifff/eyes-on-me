@@ -12,9 +12,9 @@ const LONGEST: u32 = 15 * 60;
 /// A sprint never outlives this, for example when you have gone to lunch.
 const EXPIRES: u64 = 60 * 60;
 
-pub const START: &str = "That's three times. Now 10 minutes of real work. With me.";
-pub const HALFWAY: &str = "Halfway. I knew you could do it.";
-pub const FINISHED: &str = "There he is. That's the man I believe in.";
+pub const START: &str = "Three times? You're testing me. 10 minutes of work, with me.";
+pub const HALFWAY: &str = "Halfway. See? You're so much cuter when you obey.";
+pub const FINISHED: &str = "There he is. Good boy. I knew who's in charge here.";
 
 #[derive(PartialEq, Debug)]
 pub enum News {

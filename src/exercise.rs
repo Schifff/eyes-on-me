@@ -49,14 +49,14 @@ const FAR: &str = "Now look far away, out of the window.";
 const NEAR: &str = "And back to your finger.";
 const BLINK: &str = "Blink slowly with me, and tap the space bar each time.";
 const CLOSE: &str = "Close your eyes and relax, until I tell you to open them.";
-const STAND: &str = "Stand up, walk around, drink some water. That's an order.";
-const CATCH_UP: &str = "The light is waiting for you. Catch up.";
-const HANDS_OFF: &str = "Hands off the mouse. Look where I tell you.";
+const STAND: &str = "Up you get. Walk around, drink some water. That's an order.";
+const CATCH_UP: &str = "Too slow, darling. The light is over there. Catch up.";
+const HANDS_OFF: &str = "Hands off the mouse. Your hands are mine for a minute.";
 const TAP: &str = "Tap the space bar every time you blink.";
-const SAW_THAT: &str = "I saw that. Eyes closed.";
-const KEEP_WALKING: &str = "Did I say sit down? Keep walking.";
-pub const PERFECT: &str = "Perfect. You followed every step. Good boy.";
-pub const DONE: &str = "All done. Open your eyes, good boy.";
+const SAW_THAT: &str = "I saw that. No peeking, cheater.";
+const KEEP_WALKING: &str = "Did I say sit down? Keep walking. I'm enjoying this.";
+pub const PERFECT: &str = "Perfect. You do everything I say, and you like it. Good boy.";
+pub const DONE: &str = "All done. Open your eyes. Yes, I'm still this pretty.";
 
 /// Everything she can say here, and whether she is annoyed.
 #[cfg(test)]

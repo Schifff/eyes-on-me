@@ -27,7 +27,7 @@ mod vrm;
 
 use apps::{Apps, Clue, Verdict};
 use brain::Lessons;
-use body::{Act, Body, DANCES};
+use body::{Act, Body, Gesture, DANCES};
 use breaks::{Breaks, Due};
 use exercise::{Kind, Moment, Next, Session, Show, You};
 use day::{Day, Grade, Part};
@@ -56,6 +56,15 @@ use windows_sys::{
 
 /// How often she moves. Everything that takes time uses the clock, because timers run late.
 const TICK_MS: u32 = 30;
+/// While she walks or takes the stairs, twice as many pictures make it smooth.
+const MOVING_TICK_MS: u32 = 15;
+/// How long she takes for the stairs out of her corner. Angry, she is quicker.
+const STAIRS_MS: f32 = 2_000.0;
+const ANGRY_STAIRS_MS: f32 = 1_200.0;
+/// About this long she stands still between two small gestures.
+const GESTURE_PAUSE_MS: u64 = 25_000;
+/// Your mouse on her face makes her talk at most this often.
+const TEASE_PAUSE_MS: u64 = 90_000;
 /// Time between two pictures while nothing happens.
 const CALM_FRAME_MS: u64 = 85;
 const BUBBLE_MS: u64 = 6_000;
@@ -69,8 +78,8 @@ const PET_REACH: f32 = 0.36;
 /// How long she waits before trying the graphics card again, after it failed.
 const GPU_RETRY_MS: u64 = 3_000;
 /// Walking speed in metres per second.
-const WALK: f32 = 1.1;
-const ANGRY_WALK: f32 = 1.6;
+const WALK: f32 = 0.8;
+const ANGRY_WALK: f32 = 1.3;
 static HER: &[u8] = include_bytes!("../model/companion.vrm");
 /// Pause between scoldings while a banned page stays open.
 const NAG_MS: u64 = 12_000;
@@ -244,6 +253,9 @@ struct App {
     silent: bool,
     /// 0 when you see her to the waist, 1 at her full height.
     rise: f32,
+    tick_ms: u32,
+    gesture: Option<(Gesture, u64)>,
+    next_gesture: u64,
     /// How far she has walked from the right corner, in pixels.
     walked: f32,
     /// Pixels per second, to the left.
@@ -268,6 +280,7 @@ struct App {
     pet_until: u64,
     /// Since when your mouse has been resting on her face.
     touched: Option<u64>,
+    next_tease: u64,
     hidden_until: u64,
     in_call: bool,
     /// You asked to see her during this call anyway.
@@ -377,6 +390,9 @@ fn run() {
             silent: false,
             companion,
             rise: 0.0,
+            tick_ms: TICK_MS,
+            gesture: None,
+            next_gesture: now + GESTURE_PAUSE_MS,
             walked: 0.0,
             speed: 0.0,
             look: (0.0, 0.0),
@@ -395,6 +411,7 @@ fn run() {
             joy_until: 0,
             pet_until: 0,
             touched: None,
+            next_tease: 0,
             hidden_until: 0,
             in_call: false,
             show_in_call: false,
@@ -916,7 +933,18 @@ impl App {
             self.mouse = (mouse.x, mouse.y);
             self.lively_until = self.now + 1_500;
         }
-        let acts = exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry || self.speech.is_some() || self.rise > 0.0 || self.walked > 0.0;
+        if self.gesture.is_some_and(|(g, since)| (self.now - since) as f32 >= g.seconds() * 1000.0) {
+            self.gesture = None;
+        }
+        if exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry || self.speech.is_some() || self.speed != 0.0 {
+            self.next_gesture = self.next_gesture.max(self.now + 5_000);
+        } else if self.now >= self.next_gesture {
+            // Not always the same one, and not after the same pause.
+            let any = (self.now / 1_000) as usize;
+            self.gesture = Some((Gesture::IDLE[any % Gesture::IDLE.len()], self.now));
+            self.next_gesture = self.now + GESTURE_PAUSE_MS + any as u64 % 20 * 1_000;
+        }
+        let acts = self.gesture.is_some() || exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry || self.speech.is_some() || self.rise > 0.0 || self.walked > 0.0;
         if !acts && self.now >= self.lively_until && self.now - self.last_tick < CALM_FRAME_MS {
             return;
         }
@@ -943,13 +971,14 @@ impl App {
         // Small movements of your mouse are not worth a walk.
         let near = if self.speed == 0.0 && goal > 0.0 { 60.0 * self.scale } else { 2.0 };
         let stands = goal > 0.0 || self.walked > 0.0 || mood == Mood::Angry || exercise.is_some() || reporting || joyful || petting;
-        let rise = if stands { 1.0 } else { 0.0 };
-        self.rise = if (rise - self.rise).abs() < 0.003 { rise } else { self.rise + (rise - self.rise) * (1.0 - (-4.0 * dt).exp()) };
+        // Down the stairs she goes when she is back in her corner.
+        let climb = dt * 1000.0 / if mood == Mood::Angry { ANGRY_STAIRS_MS } else { STAIRS_MS };
+        self.rise = if stands { (self.rise + climb).min(1.0) } else { (self.rise - climb).max(0.0) };
         // She only walks once her feet are on the ground, and slows down before she arrives.
         let pixels_per_metre = self.scale / draw::METRES;
         let top_speed = if mood == Mood::Angry { ANGRY_WALK } else { WALK } * pixels_per_metre;
-        let wanted = if away.abs() <= near || self.rise < 0.9 { 0.0 } else { (away * 3.0).clamp(-top_speed, top_speed) };
-        self.speed += (wanted - self.speed) * (1.0 - (-8.0 * dt).exp());
+        let wanted = if away.abs() <= near || self.rise < 1.0 { 0.0 } else { (away * 2.5).clamp(-top_speed, top_speed) };
+        self.speed += (wanted - self.speed) * (1.0 - (-5.0 * dt).exp());
         let step = self.speed * dt;
         if away.abs() <= near || (step.abs() >= away.abs() && step * away > 0.0) {
             self.speed = 0.0;
@@ -961,7 +990,7 @@ impl App {
         }
         self.walked = self.walked.clamp(0.0, room);
 
-        let height = draw::HEIGHT + (draw::FULL_HEIGHT - draw::HEIGHT) * self.rise;
+        let height = draw::HEIGHT + (draw::FULL_HEIGHT - draw::HEIGHT) * body::climbed(self.rise);
         let size = (width as u32, (height * self.scale) as u32);
         let pos = (area.right - width - self.walked as i32, area.bottom - size.1 as i32);
         // How far the mouse is from her eyes, as an angle
@@ -983,11 +1012,15 @@ impl App {
                 target = (eye_x + 1.2 * pixels_per_metre, eye_y - 0.3 * pixels_per_metre);
                 point = place(target.0, target.1);
             }
-            // She shows you what she is talking about.
+            // She reads her letter, shows you the line, and looks at you for the rest.
             _ => {
-                if let Some(Report { part: part @ (Part::Remark | Part::Verdict), shown: Some(_), .. }) = self.report {
-                    let (letter, scale) = letter_place(&area);
-                    point = place(letter.right as f32 - 40.0 * scale, letter.top as f32 + if part == Part::Remark { 200.0 } else { 380.0 } * scale);
+                if let Some(Report { part: part @ (Part::Row(_) | Part::Verdict), shown: Some(_), letter, .. }) = &self.report {
+                    let (paper, scale) = letter_place(&area);
+                    let y = paper.top as f32 + scale * if let Part::Row(i) = part { letter.row_top(*i) + 24.0 } else { letter::HEART.1 };
+                    point = place(paper.right as f32 - 40.0 * scale, y);
+                    if matches!(part, Part::Row(_)) {
+                        target = (paper.right as f32 - 200.0 * scale, y);
+                    }
                 }
             }
         }
@@ -1000,6 +1033,11 @@ impl App {
         let on_face = (mouse.x as f32 - eye_x).abs() < 45.0 * self.scale && (mouse.y as f32 - eye_y).abs() < 50.0 * self.scale;
         self.touched = if on_face { self.touched.or(Some(self.now)) } else { None };
         let shy = self.touched.is_some_and(|since| self.now - since > 600) && mood != Mood::Angry;
+        // She has something to say about that, but not every time.
+        if shy && self.now >= self.next_tease && self.speech.is_none() && self.now >= self.quiet_at && self.report.is_none() && exercise.is_none() {
+            self.next_tease = self.now + TEASE_PAUSE_MS;
+            self.say(mood::TOUCHED[(self.now / 1_000) as usize % mood::TOUCHED.len()]);
+        }
         let blush = match mood {
             Mood::Delighted => 1.0,
             _ if petting || shy => 0.85,
@@ -1012,8 +1050,14 @@ impl App {
         }
         let closed = match exercise {
             Some(Show::Eyes { shut }) => shut,
-            _ => self.now % 4_300 < 130,
+            // Not like a clock, and sometimes twice
+            _ => [0, 3_100, 7_900, 8_200, 12_400].contains(&(self.now % 15_000 / 100 * 100)),
         };
+        let tick_ms = if self.speed != 0.0 || (self.rise > 0.0 && self.rise < 1.0) { MOVING_TICK_MS } else { TICK_MS };
+        if tick_ms != self.tick_ms {
+            self.tick_ms = tick_ms;
+            SetTimer(hwnd, 1, tick_ms, None);
+        }
         let act = Act {
             mood,
             dance: joyful.then_some(self.companion.dance),
@@ -1026,6 +1070,8 @@ impl App {
             blush,
             look: self.look,
             speed: -self.speed / pixels_per_metre,
+            stairs: (self.rise > 0.0 && self.rise < 1.0).then_some(self.rise),
+            gesture: self.gesture.map(|(g, since)| (g, (self.now - since) as f32 / 1000.0 / g.seconds())),
             time: (self.now % 3_600_000) as f32 / 1000.0,
         };
         self.body.update(&act, dt);
@@ -1177,7 +1223,7 @@ impl App {
         }
         // After the first sentence you get time to look at the letter, and she does not go on without it.
         let opened = report.speech.as_slice().first().is_some_and(|(part, _)| *part != Part::Opening);
-        if opened && report.shown.is_none_or(|since| self.now - since < 2_500) {
+        if opened && report.shown.is_none_or(|since| self.now - since < 900) {
             return;
         }
         report.next = self.now + 700; // a short breath between sentences
@@ -1189,7 +1235,10 @@ impl App {
                 }
                 self.say(line);
             }
-            None => report.ends = Some(self.now + 9_000), // time to read the letter
+            None => {
+                report.ends = Some(self.now + 9_000); // time to read the letter
+                self.gesture = Some((Gesture::Kiss, self.now));
+            }
         }
     }
 
@@ -1209,8 +1258,8 @@ impl App {
         if report.shown.is_none() && (self.rise < 0.95 || self.speed != 0.0 || self.walked == 0.0) {
             return; // she brings it when she has arrived
         }
-        let shown = *report.shown.get_or_insert(self.now);
-        let step = Step::at(report.letter.row_count(), self.now - shown, report.verdict.map(|v| self.now - v), report.part == Part::Closing);
+        report.shown.get_or_insert(self.now);
+        let step = Step::at(report.letter.row_count(), report.part, report.verdict.map_or(0, |v| self.now - v));
         let (place, scale) = letter_place(area);
         let same = |a: &RECT, b: &RECT| (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom);
         if report.painted.as_ref().is_some_and(|(s, p)| *s == step && same(p, &place)) {
@@ -1809,9 +1858,9 @@ mod tests {
         let mut sheet = Pixmap::new(w * 4, h).unwrap();
         let mut all_fit = true;
         for (i, (worked, caught)) in [(24_000, 0), (13_000, 3), (4_500, 9), (0, 0), (18_000, 1), (7_300, 12), (86_400, 10_000)].into_iter().enumerate() {
-            let day = Day { date: 20260930, worked, caught, breaks: 5, perfect: 4, skipped: caught, sprints: caught / 3, reported: false };
+            let day = Day { date: 20260929 + i as u32 % 2, worked, caught, breaks: 5, perfect: 4, skipped: caught, sprints: caught / 3, reported: false };
             let letter = Letter::new(&day);
-            let step = Step::at(letter.row_count(), 0, Some(99_999), true);
+            let step = Step::at(letter.row_count(), Part::Closing, 99_250);
             let mut map = Pixmap::new(w, h).unwrap();
             letter.paint(&mut map, scale, step);
             let mut written = map.clone();
