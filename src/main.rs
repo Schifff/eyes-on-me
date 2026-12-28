@@ -1176,9 +1176,8 @@ impl App {
                 if let Some(Report { part: Part::Row(i), since, shown: Some(_), letter, .. }) = &self.report {
                     let (paper, scale) = letter_place(&area);
                     let y = paper.top as f32 + scale * (letter.row_top(*i) + 16.0);
-                    if self.now - since < 1_300 {
-                        point = place(paper.right as f32 - 40.0 * scale, y);
-                    }
+                    // Her hand goes down the letter with the lines.
+                    point = place(paper.right as f32 - 40.0 * scale, y);
                     if self.now - since < 900 {
                         target = (paper.right as f32 - 200.0 * scale, y);
                     }

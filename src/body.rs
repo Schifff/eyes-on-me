@@ -47,7 +47,7 @@ pub struct Act {
     /// 0 open, 1 closed.
     pub eyes_closed: f32,
     pub lips: Lips,
-    /// She is saying something, so her hands may move along.
+    /// She is saying something, so her head moves a little.
     pub talking: bool,
     /// Her hand strokes this place: metres to the right of her on the screen, and above the floor.
     pub pet: Option<(f32, f32)>,
@@ -219,7 +219,7 @@ fn pose(act: &Act, step: f32, walking: f32) -> Turns {
         return out;
     }
     let breathe = (act.time * 1.6).sin();
-    out.extend([("spine", turn(0.8 * breathe, slow * 1.5, -hip * 1.3)), ("chest", turn(0.8 * breathe, step.sin() * -7.0 * walking, 0.0)), ("hips", turn(0.0, step.sin() * 5.0 * walking, hip)), ("head", turn(0.0, 0.0, hip * 0.5 + slow * 1.2))]);
+    out.extend([("spine", turn(0.8 * breathe, slow * 1.5, -hip * 1.3)), ("chest", turn(0.8 * breathe, step.sin() * -7.0 * walking, 0.0)), ("hips", turn(0.0, step.sin() * 5.0 * walking, hip)), ("head", turn(if act.talking { (act.time * 2.3).sin() * 1.6 } else { 0.0 }, 0.0, hip * 0.5 + slow * 1.2))]);
     if walking > 0.3 && act.mood != Mood::Angry {
         for side in 0..2 {
             arm_down(&mut out, side, (step + side as f32 * PI + PI).sin() * 22.0 * walking);
@@ -235,11 +235,6 @@ fn pose(act: &Act, step: f32, walking: f32) -> Turns {
         Mood::Suspicious => {
             hand_on_hip(&mut out, 1);
             arm(&mut out, 0, turn(0.0, -30.0, 66.0), turn(0.0, -128.0, wag(3.0, 4.0)), turn(0.0, 0.0, 0.0), Hand::Point);
-        }
-        // Speaking kindly, one open hand moves with her words.
-        Mood::Proud | Mood::Happy | Mood::Disappointed if act.talking => {
-            hand_on_hip(&mut out, 1);
-            arm(&mut out, 0, turn(0.0, -22.0 + wag(2.3, 6.0), 58.0 + wag(1.7, 5.0)), turn(0.0, -78.0 + wag(3.1, 16.0), wag(2.1, 8.0)), turn(0.0, 0.0, wag(3.1, 12.0)), Hand::Relaxed);
         }
         Mood::Proud => {
             hand_on_hip(&mut out, 0);
@@ -816,6 +811,22 @@ mod tests {
                 speeds[p] = speed;
             }
             before = now;
+        }
+    }
+
+    #[test]
+    fn hands_rest_while_she_talks() {
+        let mut body = her();
+        for mood in [Mood::Proud, Mood::Happy, Mood::Disappointed] {
+            let act = Act { mood, talking: true, lips: Lips { open: 0.6, wide: 0.4 }, ..ACT };
+            run(&mut body, act, 2.0);
+            let spots = |b: &Body| ["leftHand", "rightHand"].map(|h| b.world[b.model.bones[h]].w_axis.truncate());
+            let start = spots(&body);
+            for i in 0..200 {
+                body.update(&Act { time: 2.0 + i as f32 * 0.03, ..act }, 0.03);
+                let moved = spots(&body).iter().zip(&start).map(|(a, b)| (*a - *b).length()).fold(0.0, f32::max);
+                assert!(moved < 0.09, "{mood:?}: a hand moved {moved} m");
+            }
         }
     }
 
