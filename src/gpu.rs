@@ -1,7 +1,7 @@
 //! Draws the model with the graphics card into an ordinary picture. Without a usable card, for
 //! example in a virtual machine, Windows' own software renderer does the same job.
 
-use crate::vrm::{Material, Mesh, Model, Vertex};
+use crate::vrm::{Kind, Material, Mesh, Model, Vertex};
 use glam::{Mat4, Vec3, Vec4};
 use std::{ffi::c_void, mem::size_of};
 use tiny_skia::Pixmap;
@@ -12,7 +12,7 @@ use windows::{
 
 const SHADERS: &str = r#"
 cbuffer Frame : register(b0) { float4x4 camera; float4 light; float4 cheek; float4x4 sun; };
-cbuffer Look : register(b1) { float4 color; float4 shade; float4 outline; float cutoff; float shift; float toony; float width; float blushes; float kind; float2 unused; float4 shine; };
+cbuffer Look : register(b1) { float4 color; float4 shade; float4 outline; float cutoff; float shift; float toony; float width; float blushes; float kind; float2 unused; float4 shine; float4 part; };
 cbuffer Bones : register(b2) { float4x4 bones[256]; };
 Texture2D lit_map : register(t0);
 Texture2D shade_map : register(t1);
@@ -31,7 +31,7 @@ Point place(Input v, float grow) {
     p.normal = normalize(mul((float3x3)m, v.normal));
     p.world = mul(m, float4(v.position, 1)).xyz + p.normal * grow;
     p.position = mul(camera, float4(p.world, 1));
-    p.uv = v.uv;
+    p.uv = v.uv * part.xy + part.zw; // only the filled part of the picture is kept
     p.rest = v.position;
     return p;
 }
@@ -75,7 +75,9 @@ float4 solid(float4 t, float4 tint, out uint samples) {
 }
 // The normal with the relief of the picture. How the picture lies on her is seen from the pixels beside this one.
 float3 with_relief(float3 n, float3 world, float2 uv) {
-    float3 bump = relief_map.Sample(smooth_sampler, uv).xyz * 2 - 1;
+    // The third number follows from the other two, so it is not stored.
+    float2 flat = relief_map.Sample(smooth_sampler, uv).xy * 2 - 1;
+    float3 bump = float3(flat, sqrt(saturate(1 - dot(flat, flat))));
     float3 dx = ddx(world), dy = ddy(world);
     float2 ux = ddx(uv), uy = ddy(uv);
     float3 a = cross(dy, n), b = cross(n, dx);
@@ -186,6 +188,14 @@ Shown outline_pixel(Point p) {
 const SAMPLES: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC { Count: 8, Quality: 0 };
 /// Points along one side of the picture that the light sees.
 const SHADOW_SIZE: u32 = 2048;
+/// So many pictures later the canvas may become smaller again.
+const SHRINK_AFTER: u32 = 900;
+
+/// In steps, so that breathing does not change the size.
+fn room_for(needed: u32) -> u32 {
+    (needed + 24).next_multiple_of(64)
+}
+
 /// So many pictures after a change the driver is asked to give memory back.
 const TIDY_AFTER: u32 = 20;
 /// The size of the bone list in the shader.
@@ -212,12 +222,15 @@ struct Look {
     kind: f32,
     unused: [f32; 2],
     shine: Vec4,
+    part: Vec4,
 }
 
 struct Paint {
     look: ID3D11Buffer,
     textures: [Option<ID3D11ShaderResourceView>; 4],
     blended: bool,
+    /// Only the filled part of its picture is there. Around it is nothing.
+    cut: bool,
     /// Its picture has no holes.
     solid: bool,
     two_sided: bool,
@@ -230,7 +243,7 @@ struct Shape {
     bones: ID3D11Buffer,
 }
 
-/// Everything that depends on the picture size.
+/// Everything that depends on how much room she needs. It is only as large as that, not as large as the picture.
 struct Canvas {
     width: u32,
     height: u32,
@@ -240,9 +253,14 @@ struct Canvas {
     plain: ID3D11Texture2D,
     /// One is filled by the card while the other one is read.
     readable: [ID3D11Texture2D; 2],
-    /// Which one is filled next, and the size of the picture in the other one.
+    /// Which one is filled next, and what is in the other one: the size of the picture, and where in it she is.
     turn: usize,
-    waiting: Option<(u32, u32)>,
+    waiting: Option<((u32, u32), Area)>,
+    /// For pictures of this size
+    of: (u32, u32),
+    /// The most room she needed lately, and for how many pictures that has been counted.
+    needed: (u32, u32),
+    counted: u32,
 }
 
 pub struct Gpu {
@@ -252,7 +270,8 @@ pub struct Gpu {
     body: (ID3D11VertexShader, [ID3D11PixelShader; 2]),
     outline: (ID3D11VertexShader, [ID3D11PixelShader; 2]),
     layout: ID3D11InputLayout,
-    sampler: ID3D11SamplerState,
+    /// For whole pictures, and for those that are cut.
+    samplers: [ID3D11SamplerState; 2],
     shadow: (ID3D11VertexShader, [ID3D11PixelShader; 2]),
     /// Finds out what is in front, so that nothing hidden is painted.
     depth_only: (ID3D11VertexShader, [ID3D11PixelShader; 2]),
@@ -269,6 +288,9 @@ pub struct Gpu {
     frame: ID3D11Buffer,
     paints: Vec<Paint>,
     shapes: Vec<Shape>,
+    /// These points tell how much room she needs, together with the number of bones of each mesh.
+    outposts: Vec<Vec<Vertex>>,
+    joints: Vec<usize>,
     /// Mesh and part, in drawing order.
     order: Vec<(usize, usize)>,
     canvas: Option<Canvas>,
@@ -279,6 +301,8 @@ pub struct Gpu {
     /// Time stamps between the steps of a picture, for `where_the_time_goes`.
     #[cfg(test)]
     stamps: Vec<ID3D11Query>,
+    #[cfg(test)]
+    all_of_it: bool,
 }
 
 /// Takes the object that a Direct3D call has just created.
@@ -309,15 +333,18 @@ fn buffer<T>(device: &ID3D11Device, data: &[T], kind: D3D11_BIND_FLAG) -> Result
 
 /// Everything is handed over at once, with the smaller versions for when she is far away. So the driver needs no
 /// second copy to work on.
-fn texture(device: &ID3D11Device, map: &Pixmap) -> Result<ID3D11ShaderResourceView> {
+fn texture(device: &ID3D11Device, map: &Pixmap, relief: bool) -> Result<ID3D11ShaderResourceView> {
     let smaller: Vec<Pixmap> = std::iter::successors(crate::vrm::half(map), crate::vrm::half).collect();
-    let levels: Vec<_> = std::iter::once(map).chain(&smaller).map(|m| D3D11_SUBRESOURCE_DATA { pSysMem: m.data().as_ptr() as *const c_void, SysMemPitch: m.width() * 4, SysMemSlicePitch: 0 }).collect();
+    let size = if relief { 2 } else { 4 };
+    let flat: Vec<Vec<u8>> = if relief { std::iter::once(map).chain(&smaller).map(|m| m.data().chunks_exact(4).flat_map(|p| [p[0], p[1]]).collect()).collect() } else { Vec::new() };
+    let data = |(i, m): (usize, &Pixmap)| D3D11_SUBRESOURCE_DATA { pSysMem: flat.get(i).map_or(m.data().as_ptr(), |f| f.as_ptr()) as *const c_void, SysMemPitch: m.width() * size, SysMemSlicePitch: 0 };
+    let levels: Vec<_> = std::iter::once(map).chain(&smaller).enumerate().map(data).collect();
     let desc = D3D11_TEXTURE2D_DESC {
         Width: map.width(),
         Height: map.height(),
         MipLevels: levels.len() as u32,
         ArraySize: 1,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Format: if relief { DXGI_FORMAT_R8G8_UNORM } else { DXGI_FORMAT_R8G8B8A8_UNORM },
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_IMMUTABLE,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
@@ -331,7 +358,73 @@ fn texture(device: &ID3D11Device, map: &Pixmap) -> Result<ID3D11ShaderResourceVi
     made(view)
 }
 
+/// Some pictures are almost empty: her clothes fill a few corners of a large sheet. Gives the filled part and where it
+/// is, in steps that keep the smaller versions the same. None if there is nothing to gain.
+fn filled_part(map: &Pixmap) -> Option<(Pixmap, Vec4)> {
+    const STEP: usize = 64;
+    let (w, h) = (map.width() as usize, map.height() as usize);
+    let (mut x, mut y) = ((w, 0), (h, 0));
+    for (at, _) in map.data().chunks_exact(4).enumerate().filter(|(_, p)| p[3] != 0) {
+        x = (x.0.min(at % w), x.1.max(at % w + 1));
+        y = (y.0.min(at / w), y.1.max(at / w + 1));
+    }
+    // Some empty space around it stays, for the smaller versions.
+    let widen = |a: (usize, usize), all: usize| (a.0.saturating_sub(16) / STEP * STEP, (a.1 + 16).next_multiple_of(STEP).min(all));
+    let ((left, right), (top, bottom)) = (widen(x, w), widen(y, h));
+    if x.0 >= x.1 || w % STEP + h % STEP != 0 || (right - left) * (bottom - top) * 5 > w * h * 4 {
+        return None;
+    }
+    let mut part = Pixmap::new((right - left) as u32, (bottom - top) as u32)?;
+    for (to, from) in part.data_mut().chunks_exact_mut((right - left) * 4).zip(map.data().chunks_exact(w * 4).skip(top)) {
+        to.copy_from_slice(&from[left * 4..right * 4]);
+    }
+    let (pw, ph) = ((right - left) as f32, (bottom - top) as f32);
+    Some((part, Vec4::new(w as f32 / pw, h as f32 / ph, -(left as f32) / pw, -(top as f32) / ph)))
+}
+
+/// A few points of a mesh that stand for all of them: from every small cube one. The others are not further away than
+/// `CUBE` in any direction.
+fn outposts(mesh: &Mesh) -> Vec<Vertex> {
+    let mut seen = std::collections::HashSet::new();
+    mesh.vertices.iter().filter(|v| seen.insert((v.position / CUBE).floor().as_ivec3())).copied().collect()
+}
+
+/// In metres
+const CUBE: f32 = 0.02;
+
+/// A part of the picture: left, top, width and height.
+type Area = (u32, u32, u32, u32);
+
 impl Gpu {
+    /// The part of the picture that she can fill in this pose.
+    fn room(&self, camera: Mat4, bones: &[[Mat4; MAX_BONES]], (w, h): (u32, u32), full_height: f32) -> Area {
+        // Beside each of these points there are others, and her outline.
+        let (more_x, more_y) = (1.5 * CUBE * camera.x_axis.x.abs(), 1.5 * CUBE * camera.y_axis.y.abs());
+        let (mut low, mut high) = (glam::Vec2::MAX, glam::Vec2::MIN);
+        for ((points, bones), mesh) in self.outposts.iter().zip(bones).zip(&self.joints) {
+            let to_screen: Vec<Mat4> = bones[..*mesh].iter().map(|b| camera * *b).collect();
+            for v in points {
+                let position = v.position.extend(1.0);
+                let at: Vec4 = v.joints.iter().zip(v.weights).map(|(&j, w)| to_screen[j as usize] * position * w).sum();
+                if at.w < 0.01 {
+                    return (0, 0, w, h); // behind the camera, so better all of it
+                }
+                let to_picture = |x: f32, y: f32| glam::Vec2::new((x / at.w * 0.5 + 0.5) * w as f32, (0.5 - y / at.w * 0.5) * full_height);
+                low = low.min(to_picture(at.x - more_x, at.y + more_y));
+                high = high.max(to_picture(at.x + more_x, at.y - more_y));
+            }
+        }
+        if !low.is_finite() || !high.is_finite() {
+            return (0, 0, w, h);
+        }
+        let side = |low: f32, high: f32, all: u32| {
+            let from = (low.max(0.0) as u32).min(all - 1);
+            (from, (high.max(0.0).ceil() as u32).clamp(from + 1, all) - from)
+        };
+        let ((left, width), (top, height)) = (side(low.x, high.x, w), side(low.y, high.y, h));
+        (left, top, width, height)
+    }
+
     pub fn new(model: &Model, file: &[u8]) -> Result<Gpu> {
         Self::with_driver(model, file, D3D_DRIVER_TYPE_HARDWARE).or_else(|_| Self::with_driver(model, file, D3D_DRIVER_TYPE_WARP))
     }
@@ -381,9 +474,11 @@ impl Gpu {
                 Some(&mut layout),
             )?;
 
-            let mut sampler = None;
-            let wrap = D3D11_TEXTURE_ADDRESS_WRAP;
-            device.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_ANISOTROPIC, AddressU: wrap, AddressV: wrap, AddressW: wrap, MaxAnisotropy: 16, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut sampler))?;
+            let sampler = |around| {
+                let mut out = None;
+                device.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_ANISOTROPIC, AddressU: around, AddressV: around, AddressW: around, MaxAnisotropy: 16, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut out))?;
+                made(out)
+            };
 
             let mut shadow_sampler = None;
             // Outside of what the light sees nothing lies in the shadow.
@@ -416,16 +511,30 @@ impl Gpu {
             };
 
             let pictures = made(crate::vrm::textures(file, model))?;
-            let textures = pictures.iter().map(|t| t.as_ref().map(|t| texture(&device, t)).transpose()).collect::<Result<Vec<_>>>()?;
+            let is_relief = |i: usize| model.materials.iter().any(|m| m.relief == Some(i));
+            // With a relief or a shine it needs the whole sheet, because those have the same places.
+            let may_cut = |i: usize| model.materials.iter().all(|m| m.texture != Some(i) || !matches!(m.kind, Kind::Skin | Kind::Hair)) && !is_relief(i) && !model.materials.iter().any(|m| m.shine == Some(i));
+            // Some of her hair goes over the edge of its sheet and begins again on the other side.
+            let in_sheet = |i: usize| model.meshes.iter().all(|mesh| mesh.parts.iter().filter(|p| model.materials[p.material].texture == Some(i)).all(|p| {
+                mesh.indices[p.start as usize..(p.start + p.count) as usize].iter().map(|&v| mesh.vertices[v as usize].uv).all(|uv| uv.min_element() >= 0.0 && uv.max_element() <= 1.0)
+            }));
+            let parts: Vec<_> = pictures.iter().enumerate().map(|(i, t)| t.as_ref().filter(|_| may_cut(i) && in_sheet(i)).and_then(filled_part)).collect();
+            #[cfg(test)]
+            parts.iter().enumerate().for_each(|(i, p)| if let Some((p, _)) = p { println!("  picture {i} is cut to {}x{}", p.width(), p.height()) });
+            let textures = pictures.iter().zip(&parts).enumerate().map(|(i, (t, part))| {
+                let map = part.as_ref().map(|p| &p.0).or(t.as_ref());
+                map.map(|t| texture(&device, t, is_relief(i))).transpose()
+            }).collect::<Result<Vec<_>>>()?;
             // Materials without a picture are plain white.
             let mut white = Pixmap::new(1, 1).expect("one pixel");
             white.fill(tiny_skia::Color::WHITE);
-            let white = texture(&device, &white)?;
+            let white = texture(&device, &white, false)?;
             let solid = |m: &Material| !m.blended && m.color.w >= 1.0 && m.texture.and_then(|t| pictures[t].as_ref()).is_none_or(|p| p.data().iter().skip(3).step_by(4).all(|&a| a == 255));
             let paint = |m: &Material| -> Result<Paint> {
-                let look = Look { color: m.color, shade: m.shade, outline: m.outline_color, cutoff: m.cutoff, shift: m.shade_shift, toony: m.shade_toony, width: m.outline, blushes: m.face as u8 as f32, kind: m.kind as u8 as f32, unused: [0.0; 2], shine: m.shine_color };
+                let part = m.texture.and_then(|t| parts[t].as_ref()).map(|p| p.1);
+                let look = Look { color: m.color, shade: m.shade, outline: m.outline_color, cutoff: m.cutoff, shift: m.shade_shift, toony: m.shade_toony, width: m.outline, blushes: m.face as u8 as f32, kind: m.kind as u8 as f32, unused: [0.0; 2], shine: m.shine_color, part: part.unwrap_or(Vec4::new(1.0, 1.0, 0.0, 0.0)) };
                 let pick = |t: Option<usize>| Some(t.and_then(|t| textures[t].as_ref()).unwrap_or(&white).clone());
-                Ok(Paint { look: buffer(&device, &[look], D3D11_BIND_CONSTANT_BUFFER)?, textures: [pick(m.texture), pick(m.shade_texture), pick(m.relief), pick(m.shine)], blended: m.blended, solid: solid(m), two_sided: m.two_sided, outlined: m.outline > 0.0 && !m.blended })
+                Ok(Paint { look: buffer(&device, &[look], D3D11_BIND_CONSTANT_BUFFER)?, textures: [pick(m.texture), pick(m.shade_texture), pick(m.relief), pick(m.shine)], blended: m.blended, cut: part.is_some(), solid: solid(m), two_sided: m.two_sided, outlined: m.outline > 0.0 && !m.blended })
             };
             let shape = |m: &Mesh| -> Result<Shape> {
                 Ok(Shape {
@@ -445,7 +554,7 @@ impl Gpu {
                 body,
                 outline,
                 layout: made(layout)?,
-                sampler: made(sampler)?,
+                samplers: [sampler(D3D11_TEXTURE_ADDRESS_WRAP)?, sampler(D3D11_TEXTURE_ADDRESS_BORDER)?],
                 shadow,
                 depth_only,
                 shadow_sampler: made(shadow_sampler)?,
@@ -458,12 +567,16 @@ impl Gpu {
                 frame: buffer(&device, &[FrameData { camera: Mat4::IDENTITY, light: Vec4::ZERO, cheek: Vec4::ZERO, sun: Mat4::IDENTITY }], D3D11_BIND_CONSTANT_BUFFER)?,
                 paints: model.materials.iter().map(paint).collect::<Result<_>>()?,
                 shapes: model.meshes.iter().map(shape).collect::<Result<_>>()?,
+                outposts: model.meshes.iter().map(outposts).collect(),
+                joints: model.meshes.iter().map(|m| m.joints.len()).collect(),
                 order,
                 canvas: None,
                 drawn: 0,
                 ahead: false,
                 #[cfg(test)]
                 stamps: Vec::new(),
+                #[cfg(test)]
+                all_of_it: false,
                 device,
                 context,
             })
@@ -482,11 +595,23 @@ impl Gpu {
         }
     }
 
-    fn canvas(&mut self, width: u32, height: u32) -> Result<()> {
-        if self.canvas.as_ref().is_some_and(|c| (c.width, c.height) == (width, height)) {
-            return Ok(());
+    fn canvas(&mut self, of: (u32, u32), needed: (u32, u32)) -> Result<()> {
+        if let Some(c) = self.canvas.as_mut().filter(|c| c.of == of) {
+            c.needed = (c.needed.0.max(needed.0), c.needed.1.max(needed.1));
+            c.counted += 1;
+            let fits = c.width >= needed.0 && c.height >= needed.1;
+            // After a wide movement it stays large for a while, but not for hours.
+            let too_large = c.counted >= SHRINK_AFTER && (c.width * c.height) as f32 > 1.3 * (room_for(c.needed.0) * room_for(c.needed.1)) as f32;
+            if c.counted >= SHRINK_AFTER {
+                (c.counted, c.needed) = (0, needed);
+            }
+            if fits && !too_large {
+                return Ok(());
+            }
         }
-        self.canvas = None;
+        // Growing, it keeps the size it has in the other direction.
+        let before = self.canvas.take().filter(|c| c.of == of && (c.width < needed.0 || c.height < needed.1)).map_or((0, 0), |c| (c.width, c.height));
+        let (width, height) = (room_for(needed.0).max(before.0), room_for(needed.1).max(before.1));
         self.drawn = 0;
         let texture = |format, samples, bind: i32, usage, cpu: i32| {
             let desc = D3D11_TEXTURE2D_DESC { Width: width, Height: height, MipLevels: 1, ArraySize: 1, Format: format, SampleDesc: samples, Usage: usage, BindFlags: bind as u32, CPUAccessFlags: cpu as u32, MiscFlags: 0 };
@@ -511,6 +636,9 @@ impl Gpu {
             readable: [texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0)?, texture(DXGI_FORMAT_R8G8B8A8_UNORM, one, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0)?],
             turn: 0,
             waiting: None,
+            of,
+            needed,
+            counted: 0,
             smooth,
         });
         Ok(())
@@ -524,12 +652,20 @@ impl Gpu {
     /// Draws her into `map`. `full_height` is the height of the whole view: a shorter map shows its top.
     /// True if the picture is the one from the time before.
     pub fn draw(&mut self, model: &Model, camera: Mat4, light: Vec3, cheek: Vec4, bones: &[[Mat4; MAX_BONES]], map: &mut Pixmap, full_height: f32) -> Result<bool> {
-        self.canvas(map.width(), map.height())?;
+        let size = (map.width(), map.height());
+        let room = self.room(camera, bones, size, full_height);
+        #[cfg(test)]
+        let room = if self.all_of_it { (0, 0, size.0, size.1) } else { room };
+        self.canvas(size, (room.2, room.3))?;
         self.drawn = self.drawn.saturating_add(1);
         if self.drawn == TIDY_AFTER {
             self.tidy(); // now the card is done with everything from before
         }
         let Some(mut canvas) = self.canvas.take() else { return Ok(false) };
+        // Where the canvas lies in the picture: around her. It may reach over the edges. The card works in blocks of points,
+        // and only in steps of whole blocks every point stays exactly the same.
+        let place = |from: u32, needed: u32, canvas: u32| from.saturating_sub((canvas - needed) / 2) / 8 * 8;
+        let area: Area = (place(room.0, room.2, canvas.width), place(room.1, room.3, canvas.height), canvas.width, canvas.height);
         let c = &self.context;
         unsafe {
             let light = light.normalize();
@@ -548,7 +684,7 @@ impl Gpu {
             c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: SHADOW_SIZE as f32, Height: SHADOW_SIZE as f32, MaxDepth: 1.0, ..Default::default() }]));
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.IASetInputLayout(&self.layout);
-            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone()), Some(self.shadow_sampler.clone())]));
+            c.PSSetSamplers(1, Some(&[Some(self.shadow_sampler.clone())]));
             c.OMSetDepthStencilState(&self.solid_depth, 0);
             c.VSSetShader(&self.shadow.0, None);
             c.RSSetState(&self.sides[1]);
@@ -566,6 +702,7 @@ impl Gpu {
                 } else {
                     c.PSSetShader(&self.shadow.1[0], None);
                     c.PSSetShaderResources(0, Some(&paint.textures));
+                    c.PSSetSamplers(0, Some(&[Some(self.samplers[paint.cut as usize].clone())]));
                 }
                 c.DrawIndexed(part.count, part.start, 0);
             }
@@ -574,7 +711,7 @@ impl Gpu {
             c.ClearDepthStencilView(&canvas.depth, D3D11_CLEAR_DEPTH.0 as u32, 1.0, 0);
             c.OMSetRenderTargets(Some(&[Some(canvas.target.clone())]), &canvas.depth);
             c.OMSetBlendState(&self.blend, None, u32::MAX);
-            c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: canvas.width as f32, Height: full_height, MinDepth: 0.0, MaxDepth: 1.0 }]));
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: -(area.0 as f32), TopLeftY: -(area.1 as f32), Width: size.0 as f32, Height: full_height, MinDepth: 0.0, MaxDepth: 1.0 }]));
             c.PSSetShaderResources(4, Some(&[Some(self.shadow_map.1.clone())]));
             self.stamp(2);
             c.OMSetDepthStencilState(&self.solid_depth, 0);
@@ -595,6 +732,7 @@ impl Gpu {
                 } else {
                     c.PSSetConstantBuffers(0, Some(&constants));
                     c.PSSetShaderResources(0, Some(&paint.textures));
+                    c.PSSetSamplers(0, Some(&[Some(self.samplers[paint.cut as usize].clone())]));
                     c.PSSetShader(&self.depth_only.1[0], None);
                 }
                 c.RSSetState(&self.sides[paint.two_sided as usize]);
@@ -609,6 +747,7 @@ impl Gpu {
                 c.VSSetConstantBuffers(0, Some(&constants));
                 c.PSSetConstantBuffers(0, Some(&constants));
                 c.PSSetShaderResources(0, Some(&paint.textures));
+                c.PSSetSamplers(0, Some(&[Some(self.samplers[paint.cut as usize].clone())]));
                 c.OMSetDepthStencilState(if paint.blended { &self.blended_depth } else { &self.front_depth }, 0);
                 let pass = |shaders: &(ID3D11VertexShader, [ID3D11PixelShader; 2]), side: usize, early: bool| {
                     c.VSSetShader(&shaders.0, None);
@@ -624,23 +763,30 @@ impl Gpu {
             }
             self.stamp(3);
             c.ResolveSubresource(&canvas.plain, 0, &canvas.smooth, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
-            let seen = D3D11_BOX { left: 0, top: 0, front: 0, right: map.width(), bottom: map.height(), back: 1 };
-            c.CopySubresourceRegion(&canvas.readable[canvas.turn], 0, 0, 0, 0, &canvas.plain, 0, Some(&seen));
+            c.CopyResource(&canvas.readable[canvas.turn], &canvas.plain);
             self.stamp(4);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            let size = (map.width(), map.height());
-            let late = self.ahead && canvas.waiting == Some(size);
+            let before = canvas.waiting.filter(|w| self.ahead && w.0 == size);
+            let late = before.is_some();
             let from = &canvas.readable[if late { 1 - canvas.turn } else { canvas.turn }];
             canvas.turn = 1 - canvas.turn;
-            canvas.waiting = Some(size);
+            canvas.waiting = Some((size, area));
             if late {
                 c.Flush(); // the card begins now, not when somebody asks for the picture
             }
             c.Map(from, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let row = canvas.width as usize * 4;
-            for (y, to) in map.data_mut().chunks_exact_mut(row).enumerate() {
-                let pixels = (mapped.pData as *const u8).add(y * mapped.RowPitch as usize);
-                std::ptr::copy_nonoverlapping(pixels, to.as_mut_ptr(), row);
+            let (left, top, width, height) = before.map_or(area, |b| b.1);
+            let (left, right) = (left as usize * 4, (left + width).min(size.0) as usize * 4);
+            for (y, to) in map.data_mut().chunks_exact_mut(size.0 as usize * 4).enumerate() {
+                match (y as u32).checked_sub(top).filter(|y| *y < height) {
+                    Some(y) => {
+                        let pixels = (mapped.pData as *const u8).add(y as usize * mapped.RowPitch as usize);
+                        std::ptr::copy_nonoverlapping(pixels, to[left..right].as_mut_ptr(), right - left);
+                        to[..left].fill(0);
+                        to[right..].fill(0);
+                    }
+                    None => to.fill(0),
+                }
             }
             c.Unmap(from, 0);
             self.canvas = Some(canvas);
@@ -772,6 +918,7 @@ mod tests {
                 }
             }
             let middle: Vec<f64> = times.iter_mut().map(|t| { t.sort_by(f64::total_cmp); t[t.len() / 2] }).collect();
+            println!("  canvas {:?}", gpu.canvas.as_ref().map(|c| (c.width, c.height)));
             println!("{height}: shadows {:.2} | clear {:.2} | her {:.2} | resolve and copy {:.2} | all {:.2} ms", middle[0], middle[1], middle[2], middle[3], middle.iter().sum::<f64>());
         }
         for (i, m) in body.model.materials.iter().enumerate() {
@@ -781,11 +928,49 @@ mod tests {
         println!("  points {:?}", body.model.meshes.iter().map(|m| m.vertices.len()).collect::<Vec<_>>());
     }
 
+    /// Whatever she does, nothing of her may be cut off, and the picture must be the same as with a canvas for all of it.
+    #[test]
+    fn the_canvas_always_has_room_for_her() {
+        use crate::body::{Act, Gesture};
+        let file = include_bytes!("../model/companion.vrm");
+        let mut body = crate::body::Body::new(crate::vrm::load(file).unwrap()).unwrap();
+        let mut gpu = Gpu::new(&body.model, file).unwrap();
+        let (w, h) = (373, 764);
+        let (mut small, mut large) = (Pixmap::new(w, h).unwrap(), Pixmap::new(w, h).unwrap());
+        let moods = [crate::mood::Mood::Angry, crate::mood::Mood::Delighted, crate::mood::Mood::Happy];
+        let (mut widest, mut most) = (0, 0);
+        for (i, gesture) in [Gesture::Kiss, Gesture::Wag, Gesture::Hush].into_iter().chain(Gesture::IDLE).enumerate() {
+            for part in 0..12 {
+                let time = (i * 12 + part) as f32 * 0.1;
+                let act = Act { time, mood: moods[i % 3], gesture: Some((gesture, part as f32 / 12.0)), speed: if i % 4 == 0 { 1.2 } else { 0.0 }, dance: (i % 3 == 1).then_some(i % 5), ..crate::body::tests::ACT };
+                (0..3).for_each(|_| body.update(&act, 0.033));
+                for (mesh, points) in body.new_faces() {
+                    gpu.reshape(mesh, points);
+                }
+                let camera = crate::draw::camera(w as f32, h as f32, body.place);
+                gpu.canvas = None;
+                gpu.draw(&body.model, camera, crate::draw::LIGHT, body.cheek(), &body.bones, &mut small, h as f32).unwrap();
+                let used = gpu.canvas.as_ref().map_or(0, |c| c.width);
+                widest = widest.max(used);
+                gpu.canvas = None;
+                gpu.all_of_it = true;
+                gpu.draw(&body.model, camera, crate::draw::LIGHT, body.cheek(), &body.bones, &mut large, h as f32).unwrap();
+                gpu.all_of_it = false;
+                // Rounding may change a few points a little. A hand that is cut off would be hundreds.
+                let other = small.data().chunks_exact(4).zip(large.data().chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 16)).count();
+                most = most.max(other);
+                assert!(other < 25, "{gesture:?} at {part} of 12, canvas {used} wide: {other} points differ");
+            }
+        }
+        println!("widest canvas {widest} of {w}, at most {most} points differ");
+    }
+
     #[test]
     fn works_one_picture_ahead() {
         let file = include_bytes!("../model/companion.vrm");
         let model = crate::vrm::load(file).unwrap();
         let mut gpu = Gpu::new(&model, file).unwrap();
+        gpu.all_of_it = true; // the camera jumps here, and she would need another canvas
         let bones = vec![[Mat4::IDENTITY; MAX_BONES]; model.meshes.len()];
         let draw = |gpu: &mut Gpu, x: f32, height: u32| {
             let camera = Mat4::perspective_rh(0.45, 0.6, 0.1, 20.0) * Mat4::look_at_rh(Vec3::new(x, 0.85, -4.0), Vec3::new(x, 0.85, 0.0), Vec3::Y);

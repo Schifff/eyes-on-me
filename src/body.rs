@@ -715,12 +715,12 @@ impl Body {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::gpu::Gpu;
     use tiny_skia::*;
 
-    const ACT: Act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Lips { open: 0.0, wide: 0.0 }, talking: false, pet: None, point: None, thumb: false, eyes_only: false, blush: 0.0, look: (0.0, 0.15), speed: 0.0, gesture: None, time: 0.0 };
+    pub const ACT: Act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Lips { open: 0.0, wide: 0.0 }, talking: false, pet: None, point: None, thumb: false, eyes_only: false, blush: 0.0, look: (0.0, 0.15), speed: 0.0, gesture: None, time: 0.0 };
 
     fn her() -> Body {
         Body::new(crate::vrm::load(include_bytes!("../model/companion.vrm")).unwrap()).unwrap()
