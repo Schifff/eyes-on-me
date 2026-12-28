@@ -41,6 +41,7 @@ use rules::Rules;
 use sprint::{Coach, Feed, News, Offences};
 use video::{Page, Question, Scout};
 use voice::Speech;
+use std::sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc};
 use std::time::Instant;
 use std::{cell::RefCell, fs, io, path::PathBuf, mem::{size_of, zeroed}, ptr::{null, null_mut}};
 use tiny_skia::Pixmap;
@@ -166,6 +167,36 @@ struct Asked {
     last: u64,
 }
 
+/// Paints the heart on the letter 30 times a second, until this is dropped.
+struct Beating(Arc<AtomicBool>);
+
+impl Drop for Beating {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+impl Beating {
+    fn start(letter: Arc<Letter>, window: HWND, place: RECT, scale: f32) -> Beating {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopped, window) = (stop.clone(), window as isize);
+        std::thread::spawn(move || {
+            let began = Instant::now();
+            let [left, top, right, bottom] = letter::MOVING;
+            let Some(mut map) = Pixmap::new(((right - left) * scale) as u32, ((bottom - top) * scale) as u32) else { return };
+            let pos = (place.left + (left * scale) as i32, place.top + (top * scale) as i32);
+            while !stopped.load(Relaxed) {
+                let step = Step::at(letter.row_count(), Part::Verdict, began.elapsed().as_millis() as u64);
+                map.fill(tiny_skia::Color::TRANSPARENT);
+                letter.paint_moving(&mut map, scale, step);
+                unsafe { show(window as HWND, &map, pos, scale, &letter.moving_labels(step)) };
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        });
+        Beating(stop)
+    }
+}
+
 /// Her evening report, while she gives it.
 struct Report {
     grade: Grade,
@@ -175,7 +206,9 @@ struct Report {
     next: u64,
     /// Set after the last sentence.
     ends: Option<u64>,
-    letter: Letter,
+    letter: Arc<Letter>,
+    /// Paints the beating heart, because two big pictures in one moment would make her jerk.
+    beating: Option<Beating>,
     /// The empty paper, and who is painting it: that takes too long to do it between two pictures.
     paper: Option<Pixmap>,
     painter: Option<std::thread::JoinHandle<Option<Pixmap>>>,
@@ -1293,7 +1326,7 @@ impl App {
         let grade = self.day.grade();
         journal::note(&format!("report: {} ({:.0} points): {:?}", grade.letter(), self.day.score(), self.day.rows().into_iter().map(|r| r.0).collect::<Vec<_>>()));
         (self.joy_until, self.pet_until) = (0, 0);
-        self.report = Some(Report { grade, speech: self.day.speech().into_iter(), part: Part::Opening, next: self.now, ends: None, letter: Letter::new(&self.day), paper: None, painter: None, since: self.now, shown: None, verdict: None, painted: None });
+        self.report = Some(Report { grade, speech: self.day.speech().into_iter(), part: Part::Opening, next: self.now, ends: None, letter: Arc::new(Letter::new(&self.day)), beating: None, paper: None, painter: None, since: self.now, shown: None, verdict: None, painted: None });
     }
 
     /// Sentence by sentence, then she praises you or sends you off.
@@ -1380,14 +1413,14 @@ impl App {
             let Some(mut map) = report.paper.clone() else { return };
             report.letter.paint(&mut map, scale, step);
             show(self.card, &map, (place.left, place.top), scale, &report.letter.labels(step));
+            if report.painted.is_some_and(|(_, p)| !same(&p, &place)) {
+                report.beating = None; // the screen has changed, so the heart belongs somewhere else
+            }
             report.painted = Some((step, place));
             front(self.card);
         }
-        if step.filled > 0.0 {
-            let [left, top, right, bottom] = letter::MOVING;
-            let Some(mut map) = Pixmap::new(((right - left) * scale) as u32, ((bottom - top) * scale) as u32) else { return };
-            report.letter.paint_moving(&mut map, scale, step);
-            show(self.heart, &map, (place.left + (left * scale) as i32, place.top + (top * scale) as i32), scale, &report.letter.moving_labels(step));
+        if step.filled > 0.0 && report.beating.is_none() {
+            report.beating = Some(Beating::start(report.letter.clone(), self.heart, place, scale));
             front(self.heart);
         }
     }
@@ -2022,7 +2055,9 @@ mod tests {
             println!("{name}: {:.1} ms, worst {:.1}", ms[7], ms[14]);
         };
         let mut body = Body::new(vrm::load(HER).unwrap()).unwrap();
+        let began = Instant::now();
         let mut gpu = Gpu::new(&body.model, HER).unwrap();
+        println!("getting ready: {} ms", began.elapsed().as_millis());
         let mut map = Pixmap::new(745, 1528).unwrap();
         let act = Act { mood: Mood::Happy, dance: None, eyes_closed: 0.0, lips: Default::default(), talking: false, pet: None, point: None, eyes_only: false, blush: 0.0, look: (0.0, 0.0), speed: 0.5, gesture: None, time: 0.0 };
         time("body", &mut || body.update(&act, 0.016));

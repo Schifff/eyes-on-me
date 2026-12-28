@@ -12,19 +12,22 @@ use windows::{
 
 const SHADERS: &str = r#"
 cbuffer Frame : register(b0) { float4x4 camera; float4 light; float4 cheek; };
-cbuffer Look : register(b1) { float4 color; float4 shade; float4 outline; float cutoff; float shift; float toony; float width; float blushes; };
+cbuffer Look : register(b1) { float4 color; float4 shade; float4 outline; float cutoff; float shift; float toony; float width; float blushes; float hair; float2 unused; float4 shine; };
 cbuffer Bones : register(b2) { float4x4 bones[256]; };
 Texture2D lit_map : register(t0);
 Texture2D shade_map : register(t1);
+Texture2D relief_map : register(t2);
+Texture2D shine_map : register(t3);
 SamplerState smooth_sampler : register(s0);
 struct Input { float3 position : POSITION; float3 normal : NORMAL; float2 uv : TEXCOORD; uint4 joints : JOINTS; float4 weights : WEIGHTS; };
-struct Point { float4 position : SV_POSITION; centroid float3 normal : NORMAL; centroid float2 uv : TEXCOORD0; centroid float3 rest : TEXCOORD1; };
+struct Point { float4 position : SV_POSITION; centroid float3 normal : NORMAL; centroid float2 uv : TEXCOORD0; centroid float3 rest : TEXCOORD1; centroid float3 world : TEXCOORD2; };
 
 Point place(Input v, float grow) {
     float4x4 m = bones[v.joints.x] * v.weights.x + bones[v.joints.y] * v.weights.y + bones[v.joints.z] * v.weights.z + bones[v.joints.w] * v.weights.w;
     Point p;
     p.normal = normalize(mul((float3x3)m, v.normal));
-    p.position = mul(camera, float4(mul(m, float4(v.position, 1)).xyz + p.normal * grow, 1));
+    p.world = mul(m, float4(v.position, 1)).xyz + p.normal * grow;
+    p.position = mul(camera, float4(p.world, 1));
     p.uv = v.uv;
     p.rest = v.position;
     return p;
@@ -32,35 +35,67 @@ Point place(Input v, float grow) {
 Point body_vertex(Input v) { return place(v, 0); }
 Point outline_vertex(Input v) { return place(v, width); }
 
-// Textures hold colours already multiplied by alpha.
-float4 solid(float4 t, float4 tint) {
+struct Shown { float4 color : SV_Target; uint samples : SV_Coverage; };
+
+// Textures hold colours already multiplied by alpha. Where a picture is cut out, for example at the tips of her hair,
+// only a part of the samples is painted. That makes soft edges.
+float4 solid(float4 t, float4 tint, out uint samples) {
     t *= float4(tint.rgb * tint.a, tint.a);
+    samples = 0xffffffff;
     if (cutoff > 0) {
-        clip(t.a - cutoff);
-        t = float4(t.rgb / t.a, 1);
+        float covered = saturate((t.a - cutoff) / max(fwidth(t.a), 0.0001) + 0.5);
+        clip(covered - 0.02);
+        samples = (1u << (uint)ceil(covered * GetRenderTargetSampleCount())) - 1;
+        t = float4(t.rgb / max(t.a, 0.001), 1);
     }
     return t;
 }
-float4 body_pixel(Point p, bool front : SV_IsFrontFace) : SV_Target {
-    float4 bright = solid(lit_map.Sample(smooth_sampler, p.uv), color);
+// The normal with the relief of the picture. How the picture lies on her is seen from the pixels beside this one.
+float3 with_relief(float3 n, float3 world, float2 uv) {
+    float3 bump = relief_map.Sample(smooth_sampler, uv).xyz * 2 - 1;
+    float3 dx = ddx(world), dy = ddy(world);
+    float2 ux = ddx(uv), uy = ddy(uv);
+    float3 a = cross(dy, n), b = cross(n, dx);
+    float3 t = a * ux.x + b * uy.x, u = a * ux.y + b * uy.y;
+    float size = rsqrt(max(max(dot(t, t), dot(u, u)), 1e-20));
+    return normalize(t * size * bump.x - u * size * bump.y + n * max(bump.z, 0.2));
+}
+Shown body_pixel(Point p, bool front : SV_IsFrontFace) {
+    Shown o;
+    float4 bright = solid(lit_map.Sample(smooth_sampler, p.uv), color, o.samples);
     float4 dark = shade_map.Sample(smooth_sampler, p.uv);
     dark = dark / max(dark.a, 0.001) * float4(shade.rgb, 1) * bright.a;
-    float facing = dot(normalize(p.normal) * (front ? 1 : -1), light.xyz);
+    float3 n = normalize(p.normal) * (front ? 1 : -1);
+    float facing = dot(n, light.xyz);
     float amount = saturate((facing - shift) / max(lerp(1, shift, toony) - shift, 0.001));
     float3 seen = lerp(dark.rgb, bright.rgb, amount);
+    if (hair > 0) {
+        float3 strand = with_relief(n, p.world, p.uv);
+        seen *= clamp(1 + 0.9 * (dot(strand, light.xyz) - facing), 0.72, 1.2);
+        seen *= lerp(0.8, 1.04, smoothstep(-0.35, 0.65, facing));
+        float3 ring = shine_map.Sample(smooth_sampler, p.uv).rgb * shine.rgb;
+        seen += ring * bright.a * saturate(0.25 + 0.75 * -strand.z) * 0.5;
+    }
+    // A soft edge of light, so that dark clothes do not vanish on a dark screen
+    float edge = pow(1 - saturate(-n.z), 4) * saturate(0.4 + 0.6 * facing);
+    seen += (hair > 0 ? float3(0.3, 0.17, 0.12) : float3(0.13, 0.11, 0.14)) * edge * bright.a * (1 - blushes);
     // Blush: a soft pink spot on both cheeks. cheek is x, y, unused, strength.
     float2 from_cheek = (float2(abs(p.rest.x), p.rest.y) - cheek.xy) / float2(0.023, 0.012);
     float pink = blushes * cheek.w * 0.5 * exp(-dot(from_cheek, from_cheek)) * step(p.rest.z, 0);
     seen = lerp(seen, float3(1.0, 0.45, 0.46) * bright.a, pink);
-    return float4(seen, bright.a);
+    o.color = float4(min(seen, bright.a), bright.a);
+    return o;
 }
-float4 outline_pixel(Point p) : SV_Target {
-    float4 t = solid(lit_map.Sample(smooth_sampler, p.uv), color);
-    return float4(outline.rgb * t.a, t.a);
+Shown outline_pixel(Point p) {
+    Shown o;
+    float4 t = solid(lit_map.Sample(smooth_sampler, p.uv), color, o.samples);
+    o.color = float4(outline.rgb * t.a, t.a);
+    return o;
 }
 "#;
 
-const SAMPLES: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC { Count: 4, Quality: 0 };
+/// Points per pixel. Every card of this generation can do it.
+const SAMPLES: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC { Count: 8, Quality: 0 };
 /// The size of the bone list in the shader.
 pub const MAX_BONES: usize = 256;
 
@@ -81,12 +116,14 @@ struct Look {
     toony: f32,
     width: f32,
     blushes: f32,
-    unused: [f32; 3],
+    hair: f32,
+    unused: [f32; 2],
+    shine: Vec4,
 }
 
 struct Paint {
     look: ID3D11Buffer,
-    textures: [Option<ID3D11ShaderResourceView>; 2],
+    textures: [Option<ID3D11ShaderResourceView>; 4],
     blended: bool,
     two_sided: bool,
     outlined: bool,
@@ -215,7 +252,7 @@ impl Gpu {
 
             let mut sampler = None;
             let wrap = D3D11_TEXTURE_ADDRESS_WRAP;
-            device.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_ANISOTROPIC, AddressU: wrap, AddressV: wrap, AddressW: wrap, MaxAnisotropy: 4, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut sampler))?;
+            device.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_ANISOTROPIC, AddressU: wrap, AddressV: wrap, AddressW: wrap, MaxAnisotropy: 16, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut sampler))?;
 
             let mut blend_desc = D3D11_BLEND_DESC::default();
             blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
@@ -249,9 +286,9 @@ impl Gpu {
             white.fill(tiny_skia::Color::WHITE);
             let white = texture(&device, &context, &white)?;
             let paint = |m: &Material| -> Result<Paint> {
-                let look = Look { color: m.color, shade: m.shade, outline: m.outline_color, cutoff: m.cutoff, shift: m.shade_shift, toony: m.shade_toony, width: m.outline, blushes: m.face as u8 as f32, unused: [0.0; 3] };
+                let look = Look { color: m.color, shade: m.shade, outline: m.outline_color, cutoff: m.cutoff, shift: m.shade_shift, toony: m.shade_toony, width: m.outline, blushes: m.face as u8 as f32, hair: m.shine.is_some() as u8 as f32, unused: [0.0; 2], shine: m.shine_color };
                 let pick = |t: Option<usize>| Some(t.and_then(|t| textures[t].as_ref()).unwrap_or(&white).clone());
-                Ok(Paint { look: buffer(&device, &[look], D3D11_BIND_CONSTANT_BUFFER)?, textures: [pick(m.texture), pick(m.shade_texture)], blended: m.blended, two_sided: m.two_sided, outlined: m.outline > 0.0 && !m.blended })
+                Ok(Paint { look: buffer(&device, &[look], D3D11_BIND_CONSTANT_BUFFER)?, textures: [pick(m.texture), pick(m.shade_texture), pick(m.relief), pick(m.shine)], blended: m.blended, two_sided: m.two_sided, outlined: m.outline > 0.0 && !m.blended })
             };
             let shape = |m: &Mesh| -> Result<Shape> {
                 Ok(Shape {

@@ -57,6 +57,11 @@ pub struct Material {
     pub order: i64,
     /// The skin of the face, which can blush.
     pub face: bool,
+    /// Fine relief, like the strands of her hair.
+    pub relief: Option<usize>,
+    /// The ring of light on her hair, and its colour.
+    pub shine: Option<usize>,
+    pub shine_color: Vec4,
 }
 
 pub struct Spring {
@@ -88,7 +93,7 @@ pub struct Model {
 }
 
 /// Bigger textures would only cost memory: she is never drawn that large.
-const MAX_TEXTURE: u32 = 1024;
+const MAX_TEXTURE: u32 = 2048;
 
 struct File<'a> {
     json: Value,
@@ -295,7 +300,7 @@ pub fn load(bytes: &[u8]) -> Option<Model> {
 /// graphics card needs them, so they are not kept with the model.
 pub fn textures(bytes: &[u8], model: &Model) -> Option<Vec<Option<Pixmap>>> {
     let file = File::open(bytes)?;
-    let used = |i: usize| model.materials.iter().any(|m| m.texture == Some(i) || m.shade_texture == Some(i));
+    let used = |i: usize| model.materials.iter().any(|m| [m.texture, m.shade_texture, m.relief, m.shine].contains(&Some(i)));
     let read = |(i, texture): (usize, &Value)| {
         if !used(i) {
             return Some(None);
@@ -360,6 +365,9 @@ fn read_material(m: &Value, textures: usize) -> Material {
     let (f, v, t) = (&m["floatProperties"], &m["vectorProperties"], &m["textureProperties"]);
     let mode = number(&f["_BlendMode"], 0.0) as i32;
     let texture = |name: &str| index(&t[name]).filter(|&i| i < textures);
+    // Only her hair shines. For other things the relief would be loaded for nothing.
+    let shine_color = Vec4::from_array(floats(&v["_EmissionColor"], [0.0; 4]));
+    let shines = shine_color.truncate().length() > 0.0;
     Material {
         color: Vec4::from_array(floats(&v["_Color"], [1.0; 4])),
         shade: Vec4::from_array(floats(&v["_ShadeColor"], [1.0; 4])),
@@ -374,6 +382,9 @@ fn read_material(m: &Value, textures: usize) -> Material {
         outline_color: Vec4::from_array(floats(&v["_OutlineColor"], [0.0, 0.0, 0.0, 1.0])),
         order: m["renderQueue"].as_i64().unwrap_or(2000),
         face: m["name"].as_str().is_some_and(|n| n.contains("Face_00_SKIN")),
+        relief: texture("_BumpMap").filter(|_| shines),
+        shine: texture("_EmissionMap").filter(|_| shines),
+        shine_color,
     }
 }
 
