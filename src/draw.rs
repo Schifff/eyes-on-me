@@ -28,6 +28,9 @@ pub fn height_at(y: f32) -> f32 {
     TOP - y * METRES
 }
 
+/// Nothing of her comes nearer to the camera than this, in metres.
+pub const NEAREST: f32 = 2.7;
+
 /// Looks at her from waist height, so she looks down at you.
 pub fn camera(width: f32, height: f32, place: f32) -> Mat4 {
     const DISTANCE: f32 = 4.0;

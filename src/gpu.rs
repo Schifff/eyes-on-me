@@ -567,7 +567,58 @@ const CUBE: f32 = 0.02;
 /// A part of the picture: left, top, width and height.
 type Area = (u32, u32, u32, u32);
 
+/// What the card has been told last, so that it is not told again. Every call costs the driver time.
+#[derive(Default)]
+struct Told {
+    mesh: std::cell::Cell<Option<usize>>,
+    paint: std::cell::Cell<Option<(usize, usize)>>,
+    textures: std::cell::Cell<Option<usize>>,
+    cut: std::cell::Cell<Option<bool>>,
+    side: std::cell::Cell<Option<usize>>,
+    /// The pixel shader, by its address. 0 is none.
+    shader: std::cell::Cell<Option<usize>>,
+}
+
+/// True if this is something new.
+fn is_news<T: PartialEq + Copy>(told: &std::cell::Cell<Option<T>>, now: T) -> bool {
+    told.replace(Some(now)) != Some(now)
+}
+
 impl Gpu {
+    /// Everything that has to be set before a part is drawn: its points, what its material looks like, and, for a pixel
+    /// shader that looks at them, its textures.
+    unsafe fn set(&self, told: &Told, mesh: usize, material: usize, textured: bool) {
+        let c = &self.context;
+        let (shape, paint) = (&self.shapes[mesh], &self.paints[material]);
+        if is_news(&told.mesh, mesh) {
+            c.IASetVertexBuffers(0, 1, Some(&Some(shape.points.clone())), Some(&(size_of::<Vertex>() as u32)), Some(&0));
+            c.IASetIndexBuffer(&shape.indices, DXGI_FORMAT_R32_UINT, 0);
+        }
+        if is_news(&told.paint, (mesh, material)) {
+            let constants = [Some(self.frame.clone()), Some(paint.look.clone()), Some(shape.bones.clone())];
+            c.VSSetConstantBuffers(0, Some(&constants));
+            c.PSSetConstantBuffers(0, Some(&constants[..2]));
+        }
+        if textured && is_news(&told.textures, material) {
+            c.PSSetShaderResources(0, Some(&paint.textures));
+            if is_news(&told.cut, paint.cut) {
+                c.PSSetSamplers(0, Some(&[Some(self.samplers[paint.cut as usize].clone())]));
+            }
+        }
+    }
+
+    unsafe fn set_shader(&self, told: &Told, shader: Option<&ID3D11PixelShader>) {
+        if is_news(&told.shader, shader.map_or(0, |s| s.as_raw() as usize)) {
+            self.context.PSSetShader(shader, None);
+        }
+    }
+
+    unsafe fn set_side(&self, told: &Told, side: usize) {
+        if is_news(&told.side, side) {
+            self.context.RSSetState(&self.sides[side]);
+        }
+    }
+
     /// Nothing of her has moved by half a point since the last picture, so a new one would look the same.
     pub fn is_still(&mut self, camera: Mat4, bones: &[[Mat4; MAX_BONES]], size: (u32, u32), full_height: f32) -> bool {
         let still = self.moved(camera, bones, size, full_height) < 0.5;
@@ -590,7 +641,11 @@ impl Gpu {
     /// The part of the picture that she can fill in this pose.
     fn room(&mut self, camera: Mat4, bones: &[[Mat4; MAX_BONES]], (w, h): (u32, u32), full_height: f32) -> Area {
         // Beside each of these points there are others, and her outline.
-        let (more_x, more_y) = (1.5 * CUBE * camera.x_axis.x.abs(), 1.5 * CUBE * camera.y_axis.y.abs());
+        // In points of the picture, for the part of her that is nearest
+        let nearest = crate::draw::NEAREST;
+        let more = 1.5 * CUBE / nearest * glam::Vec2::new(camera.x_axis.x.abs() * w as f32, camera.y_axis.y.abs() * full_height) * 0.5;
+        let half = glam::Vec2::new(w as f32, -full_height) * 0.5;
+        let middle = glam::Vec2::new(w as f32, full_height) * 0.5;
         let (mut low, mut high) = (glam::Vec2::MAX, glam::Vec2::MIN);
         self.posts.clear();
         for ((points, bones), mesh) in self.outposts.iter().zip(bones).zip(&self.joints) {
@@ -601,12 +656,13 @@ impl Gpu {
                     return (0, 0, w, h); // behind the camera, so better all of it
                 }
                 debug_assert!(at.z > 0.0 && at.z < at.w, "she reaches out of the depth: {}", at.z / at.w);
-                let to_picture = |x: f32, y: f32| glam::Vec2::new((x / at.w * 0.5 + 0.5) * w as f32, (0.5 - y / at.w * 0.5) * full_height);
-                self.posts.push(to_picture(at.x, at.y));
-                low = low.min(to_picture(at.x - more_x, at.y + more_y));
-                high = high.max(to_picture(at.x + more_x, at.y - more_y));
+                let place = glam::Vec2::new(at.x, at.y) / at.w * half + middle;
+                self.posts.push(place);
+                low = low.min(place);
+                high = high.max(place);
             }
         }
+        (low, high) = (low - more, high + more);
         if !low.is_finite() || !high.is_finite() {
             return (0, 0, w, h);
         }
@@ -1052,22 +1108,15 @@ impl Gpu {
             c.OMSetDepthStencilState(&self.solid_depth, 0);
             c.VSSetShader(&self.shadow.0, None);
             c.RSSetState(&self.sides[1]);
+            let told = Told::default();
             for &(m, p) in &self.order {
-                let (shape, part) = (&self.shapes[m], &model.meshes[m].parts[p]);
+                let part = &model.meshes[m].parts[p];
                 let paint = &self.paints[part.material];
                 if paint.blended {
                     continue;
                 }
-                c.IASetVertexBuffers(0, 1, Some(&Some(shape.points.clone())), Some(&(size_of::<Vertex>() as u32)), Some(&0));
-                c.IASetIndexBuffer(&shape.indices, DXGI_FORMAT_R32_UINT, 0);
-                c.VSSetConstantBuffers(0, Some(&[Some(self.frame.clone()), Some(paint.look.clone()), Some(shape.bones.clone())]));
-                if paint.solid {
-                    c.PSSetShader(None, None); // only its depth matters
-                } else {
-                    c.PSSetShader(&self.shadow.1[0], None);
-                    c.PSSetShaderResources(0, Some(&paint.textures));
-                    c.PSSetSamplers(0, Some(&[Some(self.samplers[paint.cut as usize].clone())]));
-                }
+                self.set(&told, m, part.material, !paint.solid);
+                self.set_shader(&told, (!paint.solid).then_some(&self.shadow.1[0])); // without holes only its depth matters
                 c.DrawIndexed(part.count, part.start, 0);
             }
             self.stamp(1);
@@ -1078,51 +1127,39 @@ impl Gpu {
             c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: -(area.0 as f32), TopLeftY: -(area.1 as f32), Width: size.0 as f32, Height: full_height, MinDepth: 0.0, MaxDepth: 1.0 }]));
             c.PSSetShaderResources(4, Some(&[Some(self.shadow_map.1.clone())]));
             self.stamp(2);
-            c.OMSetDepthStencilState(&self.solid_depth, 0);
+            told.side.set(None);
             // The same vertex shader as below, or the depth would not be exactly the same.
             c.VSSetShader(&self.body.0, None);
             for &(m, p) in &self.order {
-                let (shape, part) = (&self.shapes[m], &model.meshes[m].parts[p]);
+                let part = &model.meshes[m].parts[p];
                 let paint = &self.paints[part.material];
                 if paint.blended {
                     continue;
                 }
-                c.IASetVertexBuffers(0, 1, Some(&Some(shape.points.clone())), Some(&(size_of::<Vertex>() as u32)), Some(&0));
-                c.IASetIndexBuffer(&shape.indices, DXGI_FORMAT_R32_UINT, 0);
-                let constants = [Some(self.frame.clone()), Some(paint.look.clone()), Some(shape.bones.clone())];
-                c.VSSetConstantBuffers(0, Some(&constants));
-                if paint.solid {
-                    c.PSSetShader(None, None);
-                } else {
-                    c.PSSetConstantBuffers(0, Some(&constants));
-                    c.PSSetShaderResources(0, Some(&paint.textures));
-                    c.PSSetSamplers(0, Some(&[Some(self.samplers[paint.cut as usize].clone())]));
-                    c.PSSetShader(&self.depth_only.1[0], None);
-                }
-                c.RSSetState(&self.sides[paint.two_sided as usize]);
+                self.set(&told, m, part.material, !paint.solid);
+                self.set_shader(&told, (!paint.solid).then_some(&self.depth_only.1[0]));
+                self.set_side(&told, paint.two_sided as usize);
                 c.DrawIndexed(part.count, part.start, 0);
             }
-            for &(m, p) in &self.order {
-                let (shape, part) = (&self.shapes[m], &model.meshes[m].parts[p]);
-                let paint = &self.paints[part.material];
-                c.IASetVertexBuffers(0, 1, Some(&Some(shape.points.clone())), Some(&(size_of::<Vertex>() as u32)), Some(&0));
-                c.IASetIndexBuffer(&shape.indices, DXGI_FORMAT_R32_UINT, 0);
-                let constants = [Some(self.frame.clone()), Some(paint.look.clone()), Some(shape.bones.clone())];
-                c.VSSetConstantBuffers(0, Some(&constants));
-                c.PSSetConstantBuffers(0, Some(&constants));
-                c.PSSetShaderResources(0, Some(&paint.textures));
-                c.PSSetSamplers(0, Some(&[Some(self.samplers[paint.cut as usize].clone())]));
-                c.OMSetDepthStencilState(if paint.blended { &self.blended_depth } else { &self.front_depth }, 0);
-                let pass = |shaders: &(ID3D11VertexShader, [ID3D11PixelShader; 2]), side: usize, early: bool| {
-                    c.VSSetShader(&shaders.0, None);
-                    c.PSSetShader(&shaders.1[early as usize], None);
-                    c.RSSetState(&self.sides[side]);
-                    c.DrawIndexed(part.count, part.start, 0);
+            // Now everything that is in front, then the outlines, and what lets something shine through at the end.
+            for (blended, outlines) in [(false, false), (false, true), (true, false)] {
+                let (shaders, depth) = match (blended, outlines) {
+                    (true, _) => (&self.body, &self.blended_depth),
+                    (_, true) => (&self.outline, &self.solid_depth),
+                    _ => (&self.body, &self.front_depth),
                 };
-                pass(&self.body, paint.two_sided as usize, true);
-                if paint.outlined {
-                    c.OMSetDepthStencilState(&self.solid_depth, 0);
-                    pass(&self.outline, 2, paint.solid);
+                c.VSSetShader(&shaders.0, None);
+                c.OMSetDepthStencilState(depth, 0);
+                for &(m, p) in &self.order {
+                    let part = &model.meshes[m].parts[p];
+                    let paint = &self.paints[part.material];
+                    if paint.blended != blended || outlines && !paint.outlined {
+                        continue;
+                    }
+                    self.set(&told, m, part.material, true);
+                    self.set_shader(&told, Some(&shaders.1[(!outlines || paint.solid) as usize]));
+                    self.set_side(&told, if outlines { 2 } else { paint.two_sided as usize });
+                    c.DrawIndexed(part.count, part.start, 0);
                 }
             }
             self.stamp(3);
@@ -1218,6 +1255,46 @@ mod tests {
             (0..PICTURES).for_each(|_| { draw(&mut gpu); });
             println!("{name}: {:.2} ms, of that CPU {:.2} ms", began.elapsed().as_secs_f64() * 1000.0 / PICTURES as f64, (cpu() - before) / PICTURES as f64);
             map.save_png(format!("target/cost-{height}.png")).unwrap();
+        }
+    }
+
+    /// Cycles for a picture as she is really shown: moving, on a stage. Each number is the middle of many.
+    /// Run with: cargo test cycles_on_stage -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn cycles_on_stage() {
+        use windows_sys::{core::w, Win32::{System::{Threading::GetCurrentThread, WindowsProgramming::QueryThreadCycleTime}, UI::WindowsAndMessaging::*}};
+        let cycles = || unsafe { let mut t = 0; QueryThreadCycleTime(GetCurrentThread(), &mut t); t };
+        crate::body::forget_tiny_numbers(); // as in the real program
+        let file = include_bytes!("../model/companion.vrm");
+        let mut body = crate::body::Body::new(crate::vrm::load(file).unwrap()).unwrap();
+        let mut gpu = Gpu::new(&body.model, file, 1528.0).unwrap();
+        unsafe {
+            let none = std::ptr::null_mut();
+            let window = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!(""), WS_POPUP, -3000, 0, 745, 1528, none, none, none, std::ptr::null());
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+            gpu.appear_in(window).unwrap();
+            for (name, height, pause) in [("corner", 857, 50), ("full height", 1528, 15)] {
+                let mut parts = vec![Vec::new(); 3];
+                for i in 0..240 {
+                    let act = crate::body::Act { time: i as f32 * 0.016, ..crate::body::tests::ACT };
+                    let start = cycles();
+                    body.update(&act, 0.016);
+                    let moved = cycles();
+                    let camera = crate::draw::camera(745.0, 1528.0, body.place);
+                    gpu.is_still(camera, &body.bones, (745, height), 1528.0);
+                    let looked = cycles();
+                    gpu.perform(&body.model, camera, crate::draw::LIGHT, body.cheek(), &body.bones, (745, height), 1528.0, (0, 0), None).unwrap();
+                    let shown = cycles();
+                    if i > 60 {
+                        [moved - start, looked - moved, shown - looked].iter().zip(&mut parts).for_each(|(c, p)| p.push(*c));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(pause));
+                }
+                let middle: Vec<f64> = parts.iter_mut().map(|p| { p.sort_unstable(); p[p.len() / 2] as f64 / 1e6 }).collect();
+                println!("STAGE {name}: body {:.3}, where she is {:.3}, picture {:.3}, all {:.2} million cycles", middle[0], middle[1], middle[2], middle.iter().sum::<f64>());
+            }
+            DestroyWindow(window);
         }
     }
 
