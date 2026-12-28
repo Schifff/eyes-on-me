@@ -45,13 +45,25 @@ Point shadow_vertex(Input v) {
 }
 void shadow_pixel(Point p) { clip(lit_map.Sample(smooth_sampler, p.uv).a - 0.5); }
 
+// Where a picture has no holes the card may skip everything that is hidden, before it is painted.
+#ifdef SOLID
+struct Shown { float4 color : SV_Target; };
+#define EARLY [earlydepthstencil]
+#define SAMPLES_OF(o) unused_samples
+#else
 struct Shown { float4 color : SV_Target; uint samples : SV_Coverage; };
+#define EARLY
+#define SAMPLES_OF(o) o.samples
+#endif
 
 // Textures hold colours already multiplied by alpha. Where a picture is cut out, for example at the tips of her hair,
 // only a part of the samples is painted. That makes soft edges.
 float4 solid(float4 t, float4 tint, out uint samples) {
     t *= float4(tint.rgb * tint.a, tint.a);
     samples = 0xffffffff;
+#ifdef SOLID
+    return t;
+#endif
     if (cutoff > 0) {
         float covered = saturate((t.a - cutoff) / max(fwidth(t.a), 0.0001) + 0.5);
         clip(covered - 0.02);
@@ -91,9 +103,10 @@ float gloss(float3 n, float power) {
     float3 between = normalize(light.xyz + float3(0, 0, -1));
     return pow(saturate(dot(n, between)), power);
 }
-Shown body_pixel(Point p, bool front : SV_IsFrontFace) {
+EARLY Shown body_pixel(Point p, bool front : SV_IsFrontFace) {
     Shown o;
-    float4 bright = solid(lit_map.Sample(smooth_sampler, p.uv), color, o.samples);
+    uint unused_samples;
+    float4 bright = solid(lit_map.Sample(smooth_sampler, p.uv), color, SAMPLES_OF(o));
     float4 dark = shade_map.Sample(smooth_sampler, p.uv);
     dark = dark / max(dark.a, 0.001) * float4(shade.rgb, 1) * bright.a;
     float3 n = normalize(p.normal) * (front ? 1 : -1);
@@ -153,9 +166,10 @@ Shown body_pixel(Point p, bool front : SV_IsFrontFace) {
     o.color = float4(min(seen, bright.a), bright.a);
     return o;
 }
-Shown outline_pixel(Point p) {
+EARLY Shown outline_pixel(Point p) {
     Shown o;
-    float4 t = solid(lit_map.Sample(smooth_sampler, p.uv), color, o.samples);
+    uint unused_samples;
+    float4 t = solid(lit_map.Sample(smooth_sampler, p.uv), color, SAMPLES_OF(o));
     o.color = float4(outline.rgb * t.a, t.a);
     return o;
 }
@@ -197,6 +211,8 @@ struct Paint {
     look: ID3D11Buffer,
     textures: [Option<ID3D11ShaderResourceView>; 4],
     blended: bool,
+    /// Its picture has no holes.
+    solid: bool,
     two_sided: bool,
     outlined: bool,
 }
@@ -225,11 +241,12 @@ struct Canvas {
 pub struct Gpu {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    body: (ID3D11VertexShader, ID3D11PixelShader),
-    outline: (ID3D11VertexShader, ID3D11PixelShader),
+    /// Each with a pixel shader for pictures with holes, and a quicker one for those without.
+    body: (ID3D11VertexShader, [ID3D11PixelShader; 2]),
+    outline: (ID3D11VertexShader, [ID3D11PixelShader; 2]),
     layout: ID3D11InputLayout,
     sampler: ID3D11SamplerState,
-    shadow: (ID3D11VertexShader, ID3D11PixelShader),
+    shadow: (ID3D11VertexShader, [ID3D11PixelShader; 2]),
     shadow_sampler: ID3D11SamplerState,
     /// What the light sees: to write and to read.
     shadow_map: (ID3D11DepthStencilView, ID3D11ShaderResourceView),
@@ -248,6 +265,9 @@ pub struct Gpu {
     drawn: u32,
     /// Do not wait for the card: `draw` gives the picture from the time before.
     pub ahead: bool,
+    /// Time stamps between the steps of a picture, for `where_the_time_goes`.
+    #[cfg(test)]
+    stamps: Vec<ID3D11Query>,
 }
 
 /// Takes the object that a Direct3D call has just created.
@@ -255,10 +275,11 @@ fn made<T>(slot: Option<T>) -> Result<T> {
     slot.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
 }
 
-fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+fn compile(entry: PCSTR, target: PCSTR, solid: bool) -> Result<ID3DBlob> {
+    let words = [D3D_SHADER_MACRO { Name: s!("SOLID"), Definition: s!("1") }, D3D_SHADER_MACRO::default()];
     let (mut code, mut errors) = (None, None);
     unsafe {
-        D3DCompile(SHADERS.as_ptr() as *const c_void, SHADERS.len(), None, None, None, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mut code, Some(&mut errors))?;
+        D3DCompile(SHADERS.as_ptr() as *const c_void, SHADERS.len(), None, solid.then_some(words.as_ptr()), None, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mut code, Some(&mut errors))?;
     }
     made(code)
 }
@@ -311,11 +332,13 @@ impl Gpu {
             let (device, context) = (made(device)?, made(context)?);
 
             let shaders = |vertex: PCSTR, pixel: PCSTR| -> Result<_> {
-                let (vertex, pixel) = (compile(vertex, s!("vs_5_0"))?, compile(pixel, s!("ps_5_0"))?);
-                let (mut v, mut p) = (None, None);
+                let solid = compile(pixel, s!("ps_5_0"), true)?;
+                let (vertex, pixel) = (compile(vertex, s!("vs_5_0"), false)?, compile(pixel, s!("ps_5_0"), false)?);
+                let (mut v, mut p, mut q) = (None, None, None);
+                device.CreatePixelShader(bytes(&solid), None, Some(&mut q))?;
                 device.CreateVertexShader(bytes(&vertex), None, Some(&mut v))?;
                 device.CreatePixelShader(bytes(&pixel), None, Some(&mut p))?;
-                Ok(((made(v)?, made(p)?), vertex))
+                Ok(((made(v)?, [made(p)?, made(q)?]), vertex))
             };
             let (body, code) = shaders(s!("body_vertex"), s!("body_pixel"))?;
             let (outline, _) = shaders(s!("outline_vertex"), s!("outline_pixel"))?;
@@ -386,10 +409,11 @@ impl Gpu {
             let mut white = Pixmap::new(1, 1).expect("one pixel");
             white.fill(tiny_skia::Color::WHITE);
             let white = texture(&device, &white)?;
+            let solid = |m: &Material| !m.blended && m.color.w >= 1.0 && m.texture.and_then(|t| pictures[t].as_ref()).is_none_or(|p| p.data().iter().skip(3).step_by(4).all(|&a| a == 255));
             let paint = |m: &Material| -> Result<Paint> {
                 let look = Look { color: m.color, shade: m.shade, outline: m.outline_color, cutoff: m.cutoff, shift: m.shade_shift, toony: m.shade_toony, width: m.outline, blushes: m.face as u8 as f32, kind: m.kind as u8 as f32, unused: [0.0; 2], shine: m.shine_color };
                 let pick = |t: Option<usize>| Some(t.and_then(|t| textures[t].as_ref()).unwrap_or(&white).clone());
-                Ok(Paint { look: buffer(&device, &[look], D3D11_BIND_CONSTANT_BUFFER)?, textures: [pick(m.texture), pick(m.shade_texture), pick(m.relief), pick(m.shine)], blended: m.blended, two_sided: m.two_sided, outlined: m.outline > 0.0 && !m.blended })
+                Ok(Paint { look: buffer(&device, &[look], D3D11_BIND_CONSTANT_BUFFER)?, textures: [pick(m.texture), pick(m.shade_texture), pick(m.relief), pick(m.shine)], blended: m.blended, solid: solid(m), two_sided: m.two_sided, outlined: m.outline > 0.0 && !m.blended })
             };
             let shape = |m: &Mesh| -> Result<Shape> {
                 Ok(Shape {
@@ -399,7 +423,11 @@ impl Gpu {
                 })
             };
             let mut order: Vec<_> = model.meshes.iter().enumerate().flat_map(|(m, mesh)| (0..mesh.parts.len()).map(move |p| (m, p))).collect();
-            order.sort_by_key(|&(m, p)| model.materials[model.meshes[m].parts[p].material].order);
+            // What has no holes comes first, because it hides the rest cheaply.
+            order.sort_by_key(|&(m, p)| {
+                let material = &model.materials[model.meshes[m].parts[p].material];
+                (material.blended, !solid(material), material.order)
+            });
 
             Ok(Gpu {
                 body,
@@ -420,6 +448,8 @@ impl Gpu {
                 canvas: None,
                 drawn: 0,
                 ahead: false,
+                #[cfg(test)]
+                stamps: Vec::new(),
                 device,
                 context,
             })
@@ -485,7 +515,7 @@ impl Gpu {
         if self.drawn == TIDY_AFTER {
             self.tidy(); // now the card is done with everything from before
         }
-        let Some(canvas) = &mut self.canvas else { return Ok(false) };
+        let Some(mut canvas) = self.canvas.take() else { return Ok(false) };
         let c = &self.context;
         unsafe {
             let light = light.normalize();
@@ -496,6 +526,7 @@ impl Gpu {
             for (shape, bones) in self.shapes.iter().zip(bones) {
                 c.UpdateSubresource(&shape.bones, 0, None, bones.as_ptr() as *const c_void, 0, 0);
             }
+            self.stamp(0);
             // First what the light sees
             c.PSSetShaderResources(4, Some(&[None]));
             c.ClearDepthStencilView(&self.shadow_map.0, D3D11_CLEAR_DEPTH.0 as u32, 1.0, 0);
@@ -506,7 +537,6 @@ impl Gpu {
             c.PSSetSamplers(0, Some(&[Some(self.sampler.clone()), Some(self.shadow_sampler.clone())]));
             c.OMSetDepthStencilState(&self.solid_depth, 0);
             c.VSSetShader(&self.shadow.0, None);
-            c.PSSetShader(&self.shadow.1, None);
             c.RSSetState(&self.sides[1]);
             for &(m, p) in &self.order {
                 let (shape, part) = (&self.shapes[m], &model.meshes[m].parts[p]);
@@ -517,15 +547,22 @@ impl Gpu {
                 c.IASetVertexBuffers(0, 1, Some(&Some(shape.points.clone())), Some(&(size_of::<Vertex>() as u32)), Some(&0));
                 c.IASetIndexBuffer(&shape.indices, DXGI_FORMAT_R32_UINT, 0);
                 c.VSSetConstantBuffers(0, Some(&[Some(self.frame.clone()), Some(paint.look.clone()), Some(shape.bones.clone())]));
-                c.PSSetShaderResources(0, Some(&paint.textures));
+                if paint.solid {
+                    c.PSSetShader(None, None); // only its depth matters
+                } else {
+                    c.PSSetShader(&self.shadow.1[0], None);
+                    c.PSSetShaderResources(0, Some(&paint.textures));
+                }
                 c.DrawIndexed(part.count, part.start, 0);
             }
+            self.stamp(1);
             c.ClearRenderTargetView(&canvas.target, &[0.0; 4]);
             c.ClearDepthStencilView(&canvas.depth, D3D11_CLEAR_DEPTH.0 as u32, 1.0, 0);
             c.OMSetRenderTargets(Some(&[Some(canvas.target.clone())]), &canvas.depth);
             c.OMSetBlendState(&self.blend, None, u32::MAX);
             c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: canvas.width as f32, Height: full_height, MinDepth: 0.0, MaxDepth: 1.0 }]));
             c.PSSetShaderResources(4, Some(&[Some(self.shadow_map.1.clone())]));
+            self.stamp(2);
             for &(m, p) in &self.order {
                 let (shape, part) = (&self.shapes[m], &model.meshes[m].parts[p]);
                 let paint = &self.paints[part.material];
@@ -536,9 +573,9 @@ impl Gpu {
                 c.PSSetConstantBuffers(0, Some(&constants));
                 c.PSSetShaderResources(0, Some(&paint.textures));
                 c.OMSetDepthStencilState(if paint.blended { &self.blended_depth } else { &self.solid_depth }, 0);
-                let pass = |shaders: &(ID3D11VertexShader, ID3D11PixelShader), side: usize| {
+                let pass = |shaders: &(ID3D11VertexShader, [ID3D11PixelShader; 2]), side: usize| {
                     c.VSSetShader(&shaders.0, None);
-                    c.PSSetShader(&shaders.1, None);
+                    c.PSSetShader(&shaders.1[paint.solid as usize], None);
                     c.RSSetState(&self.sides[side]);
                     c.DrawIndexed(part.count, part.start, 0);
                 };
@@ -547,9 +584,11 @@ impl Gpu {
                     pass(&self.outline, 2);
                 }
             }
+            self.stamp(3);
             c.ResolveSubresource(&canvas.plain, 0, &canvas.smooth, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
             let seen = D3D11_BOX { left: 0, top: 0, front: 0, right: map.width(), bottom: map.height(), back: 1 };
             c.CopySubresourceRegion(&canvas.readable[canvas.turn], 0, 0, 0, 0, &canvas.plain, 0, Some(&seen));
+            self.stamp(4);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             let size = (map.width(), map.height());
             let late = self.ahead && canvas.waiting == Some(size);
@@ -566,9 +605,20 @@ impl Gpu {
                 std::ptr::copy_nonoverlapping(pixels, to.as_mut_ptr(), row);
             }
             c.Unmap(from, 0);
+            self.canvas = Some(canvas);
             self.device.GetDeviceRemovedReason().map(|_| late)
         }
     }
+
+    #[cfg(test)]
+    fn stamp(&self, at: usize) {
+        if let Some(stamp) = self.stamps.get(at) {
+            unsafe { self.context.End(stamp) };
+        }
+    }
+
+    #[cfg(not(test))]
+    fn stamp(&self, _: usize) {}
 
     #[cfg(test)]
     pub fn is_software(&self) -> bool {
@@ -650,6 +700,47 @@ mod tests {
             println!("{name}: {:.2} ms, of that CPU {:.2} ms", began.elapsed().as_secs_f64() * 1000.0 / PICTURES as f64, (cpu() - before) / PICTURES as f64);
             map.save_png(format!("target/cost-{height}.png")).unwrap();
         }
+    }
+
+    /// What the card does in a picture, step by step. Run with: cargo test where_the_time_goes -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn where_the_time_goes() {
+        let file = include_bytes!("../model/companion.vrm");
+        let mut body = crate::body::Body::new(crate::vrm::load(file).unwrap()).unwrap();
+        (0..60).for_each(|_| body.rest_for_test());
+        let mut gpu = Gpu::new(&body.model, file).unwrap();
+        let query = |kind| {
+            let mut out = None;
+            unsafe { gpu.device.CreateQuery(&D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 }, Some(&mut out)).unwrap() };
+            out.unwrap()
+        };
+        let clock = query(D3D11_QUERY_TIMESTAMP_DISJOINT);
+        gpu.stamps = (0..5).map(|_| query(D3D11_QUERY_TIMESTAMP)).collect();
+        for height in [857, 1528] {
+            let mut map = Pixmap::new(745, height).unwrap();
+            let mut times = vec![Vec::new(); 4];
+            for i in 0..300 {
+                unsafe { gpu.context.Begin(&clock) };
+                gpu.draw(&body.model, crate::draw::camera(745.0, 1528.0, body.place), crate::draw::LIGHT, body.cheek(), &body.bones, &mut map, 1528.0).unwrap();
+                unsafe {
+                    gpu.context.End(&clock);
+                    let mut speed = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+                    while gpu.context.GetData(&clock, Some(&mut speed as *mut _ as _), size_of_val(&speed) as u32, 0).is_err() || speed.Frequency == 0 {}
+                    let stamps: Vec<u64> = gpu.stamps.iter().map(|s| { let mut t = 0u64; while t == 0 { let _ = gpu.context.GetData(s, Some(&mut t as *mut _ as _), 8, 0); } t }).collect();
+                    if i > 50 && !speed.Disjoint.as_bool() {
+                        times.iter_mut().zip(stamps.windows(2)).for_each(|(t, w)| t.push((w[1] - w[0]) as f64 * 1000.0 / speed.Frequency as f64));
+                    }
+                }
+            }
+            let middle: Vec<f64> = times.iter_mut().map(|t| { t.sort_by(f64::total_cmp); t[t.len() / 2] }).collect();
+            println!("{height}: shadows {:.2} | clear {:.2} | her {:.2} | resolve and copy {:.2} | all {:.2} ms", middle[0], middle[1], middle[2], middle[3], middle.iter().sum::<f64>());
+        }
+        for (i, m) in body.model.materials.iter().enumerate() {
+            let triangles: u32 = body.model.meshes.iter().flat_map(|m| &m.parts).filter(|p| p.material == i).map(|p| p.count / 3).sum();
+            println!("  material {i}: kind {}, order {}, cutoff {}, blended {}, two sides {}, outline {}, {triangles} triangles", m.kind as u8, m.order, m.cutoff, m.blended, m.two_sided, m.outline);
+        }
+        println!("  points {:?}", body.model.meshes.iter().map(|m| m.vertices.len()).collect::<Vec<_>>());
     }
 
     #[test]
