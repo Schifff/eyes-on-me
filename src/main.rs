@@ -39,11 +39,11 @@ use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
 use night::{Event, Night};
 use rules::Rules;
 use sprint::{Coach, Feed, News, Offences};
-use video::{Seen, Page, Question, Scout};
+use video::{Page, Question, Scout, Seen};
 use voice::Speech;
-use std::sync::{atomic::{AtomicBool, Ordering::Relaxed}, mpsc, Arc};
+use std::sync::{atomic::{AtomicBool, Ordering::Relaxed}, mpsc, Arc, Mutex};
 use std::time::Instant;
-use std::{cell::RefCell, fs, io, path::PathBuf, mem::{size_of, zeroed}, ptr::{null, null_mut}};
+use std::{cell::RefCell, collections::{HashMap, HashSet}, fs, io, path::PathBuf, mem::{size_of, zeroed}, ptr::{null, null_mut}};
 use tiny_skia::Pixmap;
 use windows_sys::{
     core::w,
@@ -52,7 +52,7 @@ use windows_sys::{
         Graphics::{Dwm::DwmFlush, Gdi::*},
         Security::*,
         System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION}, Power::{GetSystemPowerStatus, IsPwrHibernateAllowed, SetSuspendState, SYSTEM_POWER_STATUS}, Shutdown::{InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED}, SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64}, Threading::*},
-        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{Accessibility::{SetWinEventHook, HWINEVENTHOOK}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
 
@@ -104,6 +104,10 @@ const LEARNING: f32 = 0.6;
 const LONGEST_VIDEO: u32 = 45 * 60;
 /// How often she looks for something banned in front.
 const GUARD_MS: u64 = 200;
+/// And how often in the other windows that you can see. Mostly Windows tells her earlier.
+const GUARD_ALL_MS: u64 = 1_000;
+/// One window is not told to close a tab more often than this.
+const CLOSE_AGAIN_MS: u64 = 400;
 /// Pause after closing something, so that a slow browser is not told twice and loses another tab.
 const CLOSE_PAUSE_MS: u64 = 1_500;
 /// How long she stays angry after she had to close something.
@@ -115,6 +119,8 @@ const BREAK_COINS: u32 = 5;
 const DARKNESS: u64 = 251;
 
 const TRAY_MESSAGE: u32 = WM_APP + 1;
+/// A window has changed, or the scout has found something out. She looks at once.
+const LOOK_MESSAGE: u32 = WM_APP + 2;
 const MENU_QUIT: usize = 1;
 const MENU_HIDE: usize = 2;
 const MENU_SHOW: usize = 3;
@@ -152,7 +158,6 @@ impl Front {
 
 /// The page she is finding out about.
 struct Asked {
-    window: isize,
     title: String,
     site: bool,
     first: u64,
@@ -192,6 +197,52 @@ impl Screen {
             *map = late.0;
         }
     }
+}
+
+/// Windows that have appeared, come to the front or changed their title since she looked last.
+static CHANGED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+/// Windows calls this for every change of a window, also while she is busy. So it only takes a note.
+unsafe extern "system" fn on_change(_: HWINEVENTHOOK, event: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if object != OBJID_WINDOW || child != 0 || window.is_null() || GetAncestor(window, GA_ROOT) != window {
+        return;
+    }
+    // Many programs change their titles all the time. Only pages matter.
+    if event == EVENT_OBJECT_NAMECHANGE && !is_browser_window(window) {
+        return;
+    }
+    let Ok(mut changed) = CHANGED.lock() else { return };
+    if !changed.contains(&(window as isize)) {
+        changed.push(window as isize);
+    }
+    if changed.len() == 1 {
+        PostThreadMessageW(GetCurrentThreadId(), LOOK_MESSAGE, 0, 0);
+    }
+}
+
+/// Firefox, or a browser that is made like Chrome. Other programs are made like Chrome as well.
+unsafe fn is_browser_window(window: HWND) -> bool {
+    let mut name = [0u16; 32];
+    let len = GetClassNameW(window, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
+    ["MozillaWindowClass", "Chrome_WidgetWin_1"].contains(&String::from_utf16_lossy(&name[..len]).as_str())
+}
+
+/// It is somewhere on the screen, though maybe behind others.
+unsafe fn is_open(window: HWND) -> bool {
+    IsWindowVisible(window) != 0 && IsIconic(window) == 0
+}
+
+/// All open browser windows.
+unsafe fn browser_windows() -> Vec<HWND> {
+    unsafe extern "system" fn each(window: HWND, list: LPARAM) -> i32 {
+        if is_open(window) && is_browser_window(window) {
+            (*(list as *mut Vec<HWND>)).push(window);
+        }
+        1
+    }
+    let mut list: Vec<HWND> = Vec::new();
+    EnumWindows(Some(each), &mut list as *mut _ as LPARAM);
+    list
 }
 
 /// The PC is locked, so nobody sees her.
@@ -305,10 +356,14 @@ struct App {
     /// Short breaks so far, so that they take turns.
     breaks_taken: usize,
     next_guard: u64,
+    next_guard_all: u64,
+    /// When a window was told to close its tab, and whether that only works with the keyboard there.
+    closing: HashMap<isize, u64>,
+    by_keyboard: HashSet<isize>,
     scout: Scout,
     /// The page in front, as she last saw it.
-    seen: Option<Seen>,
-    asked: Option<Asked>,
+    seen: HashMap<isize, Seen>,
+    asked: HashMap<isize, Asked>,
     offences: Offences,
     apps: Apps,
     rules: Rules,
@@ -470,9 +525,17 @@ fn run() {
             // Which exercises come first can be chosen for a test.
             breaks_taken: if cfg!(debug_assertions) { std::env::var("TEST_TURN").ok().and_then(|n| n.parse().ok()).unwrap_or(0) } else { 0 },
             next_guard: 0,
-            scout: Scout::start(),
-            seen: None,
-            asked: None,
+            next_guard_all: 0,
+            closing: HashMap::new(),
+            by_keyboard: HashSet::new(),
+            scout: Scout::start({
+                let thread = GetCurrentThreadId();
+                move || {
+                    PostThreadMessageW(thread, LOOK_MESSAGE, 0, 0);
+                }
+            }),
+            seen: HashMap::new(),
+            asked: HashMap::new(),
             offences: Offences::default(),
             apps: Apps::default(),
             lessons: rules.lessons(),
@@ -540,6 +603,9 @@ fn run() {
         tray(hwnd, NIM_ADD);
         WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE] {
+            SetWinEventHook(event, event, null_mut(), Some(on_change), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        }
         SetTimer(hwnd, 1, TICK_MS, None);
 
         let mut msg = zeroed();
@@ -549,7 +615,7 @@ fn run() {
                     if msg.message == WM_QUIT {
                         break 'running;
                     }
-                    DispatchMessageW(&msg);
+                    dispatch(&msg);
                 }
                 // Wait for the screen. If it is off, there is nothing to wait for.
                 let asked = Instant::now();
@@ -562,13 +628,26 @@ fn run() {
                     }
                 });
             } else if GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                DispatchMessageW(&msg);
+                dispatch(&msg);
             } else {
                 break;
             }
         }
         // Let go of the graphics card while its helper threads still run, or the program never ends.
         APP.set(None);
+    }
+}
+
+/// Hands a message to its window, or lets her look at what has changed.
+unsafe fn dispatch(msg: &MSG) {
+    if msg.hwnd.is_null() && msg.message == LOOK_MESSAGE {
+        APP.with_borrow_mut(|app| {
+            if let Some(app) = app {
+                app.look_around();
+            }
+        });
+    } else {
+        DispatchMessageW(msg);
     }
 }
 
@@ -919,7 +998,10 @@ fn is_web_app(hwnd: HWND) -> bool {
 
 /// The window you are using. The path is empty if Windows does not tell.
 unsafe fn front() -> Front {
-    let window = GetForegroundWindow();
+    describe(GetForegroundWindow())
+}
+
+unsafe fn describe(window: HWND) -> Front {
     let mut buf = [0u16; 1024];
     let len = GetWindowTextW(window, buf.as_mut_ptr(), buf.len() as i32);
     let title = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
@@ -1026,9 +1108,7 @@ impl App {
             self.next_second = self.now + 1000;
             self.watch_the_clock();
         }
-        while let Ok(answer) = self.scout.answers.try_recv() {
-            self.seen = Some(Seen::hear(self.seen.take(), answer, self.now));
-        }
+        self.hear();
         if LOCKED.load(Relaxed) {
             self.wait_until_unlocked();
             return;
@@ -1055,7 +1135,7 @@ impl App {
             // Hidden by hand she still keeps the rules, but silently. In a call she touches nothing.
             if !self.in_call && self.now >= self.next_guard {
                 self.next_guard = self.now + GUARD_MS;
-                self.guard();
+                self.guard_all();
             }
             return;
         }
@@ -1068,7 +1148,7 @@ impl App {
         }
         if self.rest.is_none() && self.now >= self.next_guard {
             self.next_guard = self.now + GUARD_MS;
-            self.guard();
+            self.guard_all();
         }
         if self.rest.is_some() {
             self.next_watch = self.now + 1000;
@@ -1620,39 +1700,93 @@ impl App {
         }
     }
 
+    /// Takes in what the scout has found out.
+    fn hear(&mut self) {
+        while let Ok(reply) = self.scout.replies.try_recv() {
+            match reply {
+                video::Reply::Page(answer) => {
+                    let window = answer.window;
+                    let before = self.seen.remove(&window);
+                    self.seen.insert(window, Seen::hear(before, answer, self.now));
+                }
+                video::Reply::NotClosed(window) => {
+                    self.by_keyboard.insert(window);
+                    self.closing.remove(&window);
+                }
+            }
+        }
+        // Forget windows that are gone.
+        if self.seen.len() > 40 {
+            self.seen.retain(|&w, _| unsafe { IsWindow(w as HWND) } != 0);
+            self.asked.retain(|&w, _| unsafe { IsWindow(w as HWND) } != 0);
+            self.closing.retain(|&w, _| unsafe { IsWindow(w as HWND) } != 0);
+            self.by_keyboard.retain(|&w| unsafe { IsWindow(w as HWND) } != 0);
+        }
+    }
+
+    /// Something has changed: looks at once instead of waiting for the next round.
+    unsafe fn look_around(&mut self) {
+        self.now = self.clock.1 + self.clock.0.elapsed().as_millis() as u64;
+        self.hear();
+        let changed = CHANGED.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
+        if self.may_guard() {
+            let front = GetForegroundWindow();
+            self.guard(front, true);
+            for window in changed.into_iter().map(|w| w as HWND).filter(|&w| w != front) {
+                self.guard(window, false);
+            }
+        }
+    }
+
+    /// Not in a call, not in a break, and not while the PC is locked.
+    fn may_guard(&self) -> bool {
+        !self.in_call && self.rest.is_none() && !LOCKED.load(Relaxed)
+    }
+
+    /// The regular round, in case Windows did not tell about something.
+    unsafe fn guard_all(&mut self) {
+        let front = GetForegroundWindow();
+        self.guard(front, true);
+        if self.now >= self.next_guard_all {
+            self.next_guard_all = self.now + GUARD_ALL_MS;
+            for window in browser_windows().into_iter().filter(|&w| w != front) {
+                self.guard(window, false);
+            }
+        }
+    }
+
     /// Whether the address was read just now. If not, that happens first.
     fn is_certain(&mut self, front: &Front) -> bool {
         let (window, title) = (front.window as isize, mood::page_title(&front.title));
-        let seen = self.seen.as_ref().filter(|s| s.is_about(window, &title));
+        let seen = self.seen.get(&window).filter(|s| s.is_about(window, &title));
         if seen.is_some_and(|s| s.is_certain(self.now)) {
             return true;
         }
         let nothing_yet = seen.is_none();
         self.ask(window, &title, false, ASK_NEW_MS);
         // Without any answer the title has already been accepted above.
-        nothing_yet && self.asked.as_ref().is_some_and(|a| self.now - a.first > NO_ANSWER_MS)
+        nothing_yet && self.asked.get(&window).is_some_and(|a| self.now - a.first > NO_ANSWER_MS)
     }
 
-    /// Finds out about the page in front, at most every `again` milliseconds.
+    /// Finds out about a page, at most every `again` milliseconds.
     fn ask(&mut self, window: isize, title: &str, site: bool, again: u64) {
-        let same = self.asked.as_ref().filter(|a| a.window == window && a.title == title);
+        let same = self.asked.get(&window).filter(|a| a.title == title);
         if same.is_some_and(|a| (a.site || !site) && self.now - a.last < again) {
             return;
         }
         let first = same.map_or(self.now, |a| a.first);
-        self.asked = Some(Asked { window, title: title.to_string(), site, first, last: self.now });
+        self.asked.insert(window, Asked { title: title.to_string(), site, first, last: self.now });
         self.scout.ask(Question { window, title: title.to_string(), ask_site: site });
     }
 
-    /// What is known about the page in front, if anything.
+    /// What is known about a page, if anything.
     fn look(&mut self, front: &Front, title: &str, site: bool) -> Option<Page> {
         let window = front.window as isize;
-        let seen = self.seen.as_ref().filter(|s| s.is_about(window, title));
-        let fresh = seen.is_some_and(|s| s.is_fresh(self.now) && !(site && matches!(s.page, Page::Site(_, None))));
-        // Reading the address costs nothing, and what a site says about itself is remembered. So always ask soon:
-        // the first address may still be the one of the tab before.
+        let seen = self.seen.get(&window).filter(|s| s.is_about(window, title));
+        let fresh = seen.is_some_and(|s| s.is_fresh(self.now) && !(site && matches!(&s.answer.page, Page::Site(host, None) if !sites::is_decided(host) && mood::known_site(host).is_none())));
+        // Reading costs little, and what a site says about itself is remembered. A new page may still change.
         let again = if seen.is_none_or(|s| s.is_new(self.now)) { ASK_NEW_MS } else { ASK_AGAIN_MS };
-        let page = seen.map(|s| s.page.clone());
+        let page = seen.map(|s| s.answer.page.clone());
         if !fresh {
             self.ask(window, title, site, again);
         }
@@ -1670,7 +1804,7 @@ impl App {
         let title = mood::page_title(&front.title);
         let guess = self.lessons.read(&title);
         let Some(page) = self.look(front, &title, guess.learn < LEARNING) else {
-            let silent = self.asked.as_ref().is_some_and(|a| self.now - a.first > NO_ANSWER_MS);
+            let silent = self.asked.get(&(front.window as isize)).is_some_and(|a| self.now - a.first > NO_ANSWER_MS);
             return if silent || by_title == Activity::Work { by_title } else { Activity::Unknown };
         };
         match &page {
@@ -1686,6 +1820,10 @@ impl App {
                 Some(Activity::YouTube) if mood::video_title(&front.title).is_none() && (self.feed.is_full() || self.coach.progress().is_some()) => Activity::Fun,
                 Some(known) => known,
                 None if sites::is_institution(site) => Activity::Work,
+                None if sites::is_known_fun(site) && self.rules.get(&rules::site(site)).is_none() => {
+                    self.guessed = Some(Guessed { rule: rules::site(site), name: site.clone(), words: title });
+                    Activity::Fun
+                }
                 None => {
                     let rule = rules::site(site);
                     let said = self.rules.get(&rule);
@@ -1743,40 +1881,62 @@ impl App {
         }
     }
 
-    /// Closes something banned as soon as it is in front.
-    unsafe fn guard(&mut self) {
-        let front = front();
+    /// Closes something banned as soon as you can see it. `in_front` means that you are using it.
+    unsafe fn guard(&mut self, window: HWND, in_front: bool) {
+        if window.is_null() || !in_front && !is_open(window) {
+            return;
+        }
+        let front = describe(window);
         let hour = local_time().wHour;
-        let activity = self.judge(&front);
         let browser = front.is_browser();
+        if !in_front && !browser && !mood::must_close(front.exe(), hour) {
+            return; // other programs only matter while you use them
+        }
+        let id = window as isize;
+        let guessed = self.guessed.clone();
+        let activity = self.judge(&front);
+        if !in_front {
+            self.guessed = guessed; // corrections are about what you use
+        }
         // In a sprint everything that is not work is put away. That loses nothing.
-        let puts_away = activity == Activity::Unknown && !browser && self.visible && self.coach.progress().is_some() && !front.is("focus-companion.exe") && !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\");
+        let puts_away = in_front && activity == Activity::Unknown && !browser && self.visible && self.coach.progress().is_some() && !front.is("focus-companion.exe") && !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\");
         if puts_away {
-            self.next_guard = self.now + CLOSE_PAUSE_MS;
             if self.offences.is_new(front.exe(), self.now) {
                 journal::note(&format!("put away during a sprint: {}", front.exe()));
             }
             ShowWindowAsync(front.window, SW_MINIMIZE);
             return;
         }
+        if self.closing.get(&id).is_some_and(|&when| self.now.saturating_sub(when) < CLOSE_AGAIN_MS) {
+            return; // it has just been told
+        }
         let closed = if mood::must_close(front.exe(), hour) {
             close_program(front.exe())
         } else if !mood::forbidden(activity, hour) {
             return;
         } else if browser && !self.is_certain(&front) {
-            return; // the address is being read once more
-        } else if browser && !is_web_app(front.window) {
-            if !close_tab(front.window, &front.title) {
+            return; // the page is being read
+        } else if browser && !in_front && !self.seen.get(&id).is_some_and(|s| s.answer.certain && s.answer.visible) {
+            return; // behind other windows it does not disturb
+        } else if browser && is_web_app(front.window) {
+            PostMessageW(front.window, WM_CLOSE, 0, 0) != 0
+        } else if let Some(address) = self.seen.get(&id).filter(|s| browser && s.answer.certain && !self.by_keyboard.contains(&id)).map(|s| s.answer.address.clone()) {
+            self.scout.close(id, &address);
+            true
+        } else if browser {
+            if !in_front || !close_tab(front.window, &front.title) {
                 return; // not a safe moment, try again in an instant
             }
             true
-        } else if !browser && matches!(self.apps.judge(&front.path, &self.lessons), Verdict::Fun(Clue::WindowsSaysGame | Clue::GameFiles)) {
+        } else if matches!(self.apps.judge(&front.path, &self.lessons), Verdict::Fun(Clue::WindowsSaysGame | Clue::GameFiles)) {
             close_program(front.exe())
         } else {
             // Only words gave it away, so be gentle: the program may still ask you to save.
             PostMessageW(front.window, WM_CLOSE, 0, 0) != 0
         };
-        self.next_guard = self.now + CLOSE_PAUSE_MS;
+        // Ctrl+W hits whatever is there, so a slow browser must not be told twice.
+        let pause = if self.by_keyboard.contains(&id) { CLOSE_PAUSE_MS - CLOSE_AGAIN_MS } else { 0 };
+        self.closing.insert(id, self.now + pause);
         let what = if browser { mood::page_title(&front.title) } else { front.exe().to_string() };
         if !self.offences.is_new(&what, self.now) {
             return;

@@ -26,6 +26,16 @@ pub fn is_serious(host: &str, title: &str) -> bool {
         || ["online exam", "online-klausur", "e-klausur", "quiz attempt", "attempt quiz", "testversuch", "спроба тесту", "онлайн-іспит", "bigbluebutton"].iter().any(|w| title.contains(w))
 }
 
+/// Entertainment that needs no closer look. What you allowed yourself still counts more.
+pub fn is_known_fun(host: &str) -> bool {
+    ["twitch.tv", "netflix.com", "tiktok.com", "disneyplus.com", "primevideo.com", "crunchyroll.com", "roblox.com", "9gag.com", "kick.com", "hulu.com"].iter().any(|s| is(host, s))
+}
+
+/// It is clear what this is without asking the site.
+pub fn is_decided(host: &str) -> bool {
+    is_institution(host) || is_known_shop(host) || is_known_fun(host)
+}
+
 /// Shops that do not answer programs, so they cannot be asked what they are.
 pub fn is_known_shop(host: &str) -> bool {
     let shops = ["amazon", "rozetka", "zalando", "etsy", "aboutyou", "decathlon", "comfy", "foxtrot", "temu", "shein", "ebay", "otto", "ikea", "aliexpress", "notebooksbilliger", "mediamarkt", "saturn", "cropp", "dm", "netto-online"];
@@ -58,6 +68,12 @@ mod tests {
         for (host, title) in [("moodle.ruhr-uni-bochum.de", "Kurs: Kryptographie"), ("zoom.us", "Pricing"), ("example.com", "Exam tips"), ("youtube.com", "How to pass")] {
             assert!(!is_serious(host, title), "{host}");
         }
+    }
+
+    #[test]
+    fn knows_entertainment() {
+        assert!(["twitch.tv", "m.twitch.tv", "vm.tiktok.com", "netflix.com"].into_iter().all(is_known_fun));
+        assert!(!["nottwitch.tv", "netflix.com.example.org", "github.com", "reddit.com", ""].into_iter().any(is_known_fun));
     }
 
     #[test]

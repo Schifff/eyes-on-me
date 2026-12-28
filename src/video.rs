@@ -7,7 +7,7 @@ use std::{collections::HashMap, ptr::{null, null_mut}, sync::{mpsc::{channel, Re
 use windows::Win32::{
     Foundation::HWND,
     System::{Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED}, Variant::VARIANT},
-    UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationValuePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId, UIA_ValuePatternId},
+    UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationValuePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_InvokePatternId, UIA_IsOffscreenPropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_ValuePatternId},
 };
 use windows_sys::{core::w, Win32::Networking::WinHttp::*};
 
@@ -204,6 +204,60 @@ fn download(host: &str, path: &str, limit: usize) -> Option<String> {
     }
 }
 
+/// The page that a browser window shows.
+struct Shown {
+    address: String,
+    /// You can see it. False if other windows cover all of it.
+    visible: bool,
+}
+
+/// The address comes from the page itself. The address bar may already belong to another tab, or you are typing there.
+fn shown_page(tools: &IUIAutomation, window: isize) -> Option<Shown> {
+    unsafe {
+        let root = tools.ElementFromHandle(HWND(window as _)).ok()?;
+        let page = tools.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0)).ok()?;
+        let on_screen = tools.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false)).ok()?;
+        let read = |page: &IUIAutomationElement, visible| {
+            let value: IUIAutomationValuePattern = page.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+            Some(Shown { address: value.CurrentValue().ok()?.to_string(), visible })
+        };
+        if let Ok(shown) = root.FindFirst(TreeScope_Descendants, &tools.CreateAndCondition(&page, &on_screen).ok()?) {
+            return read(&shown, true);
+        }
+        // Covered by other windows. The pages of the other tabs have no size.
+        let all = root.FindAll(TreeScope_Descendants, &page).ok()?;
+        (0..all.Length().ok()?).filter_map(|i| all.GetElement(i).ok()).find(|p| p.CurrentBoundingRectangle().is_ok_and(|r| r.right - r.left > 100 && r.bottom - r.top > 100)).and_then(|p| read(&p, false))
+    }
+}
+
+/// Whether two addresses are the same video or the same site. An address often grows while a page loads.
+pub fn is_same_spot(a: &str, b: &str) -> bool {
+    match (video_id(a), video_id(b)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => place(a) == place(b) && matches!(place(a), Place::Site(_)),
+        _ => false,
+    }
+}
+
+/// Presses the close button of the tab that shows this spot. That needs no keyboard and never hits another tab.
+/// False if there is no such button.
+fn close_shown_tab(tools: &IUIAutomation, window: isize, spot: &str) -> bool {
+    let shows_it = || shown_page(tools, window).is_some_and(|p| is_same_spot(&p.address, spot));
+    let button = || unsafe {
+        let root = tools.ElementFromHandle(HWND(window as _)).ok()?;
+        let class = |name: &str| tools.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from(name)).ok();
+        let selected = tools.CreatePropertyCondition(UIA_SelectionItemIsSelectedPropertyId, &VARIANT::from(true)).ok()?;
+        let tab = root.FindFirst(TreeScope_Descendants, &tools.CreateAndCondition(&class("tabbrowser-tab")?, &selected).ok()?).ok()?;
+        let button = tab.FindFirst(TreeScope_Descendants, &class("tab-close-button close-icon")?).ok()?;
+        button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).ok()
+    };
+    // First the button, then the last look: in between you could have changed to another tab.
+    match button() {
+        Some(button) => !shows_it() || unsafe { button.Invoke().is_ok() },
+        None => !shows_it(),
+    }
+}
+
 /// The address in the address bar of a browser window.
 fn address(tools: &IUIAutomation, window: isize) -> Option<String> {
     unsafe {
@@ -248,6 +302,18 @@ pub struct Answer {
     pub window: isize,
     pub title: String,
     pub page: Page,
+    /// The whole address, to close exactly this one.
+    pub address: String,
+    /// You can see it, even if another window is in front.
+    pub visible: bool,
+    /// It was read from the page itself.
+    pub certain: bool,
+}
+
+pub enum Reply {
+    Page(Answer),
+    /// The tab could not be closed without the keyboard.
+    NotClosed(isize),
 }
 
 impl Page {
@@ -262,12 +328,10 @@ impl Page {
     }
 }
 
-/// What the page in front was found to be. Firefox shows the title of a new tab a moment before its address, so
-/// the first answer may still be about the tab before. It is only certain once it was the same twice.
+/// What a page was found to be. If only the address bar could be read, the first answer may still be about the tab
+/// before, because the title of a new tab comes first. Then it is only certain once it was the same twice.
 pub struct Seen {
-    pub window: isize,
-    pub title: String,
-    pub page: Page,
+    pub answer: Answer,
     /// When this title was heard of first, when this place was, and when it was confirmed last.
     first: u64,
     since: u64,
@@ -285,14 +349,14 @@ const JUST_NOW_MS: u64 = 700;
 
 impl Seen {
     pub fn hear(before: Option<Seen>, answer: Answer, now: u64) -> Seen {
-        let same = before.filter(|b| b.window == answer.window && b.title == answer.title);
+        let same = before.filter(|b| b.is_about(answer.window, &answer.title));
         let first = same.as_ref().map_or(now, |b| b.first);
-        let since = same.filter(|b| b.page.is_same_place(&answer.page)).map_or(now, |b| b.since);
-        Seen { window: answer.window, title: answer.title, page: answer.page, first, since, when: now }
+        let since = same.filter(|b| b.answer.page.is_same_place(&answer.page)).map_or(now, |b| b.since);
+        Seen { answer, first, since, when: now }
     }
 
     pub fn is_about(&self, window: isize, title: &str) -> bool {
-        self.window == window && self.title == title
+        self.answer.window == window && self.answer.title == title
     }
 
     /// Does not have to be read again yet.
@@ -306,7 +370,7 @@ impl Seen {
 
     /// Good enough to close something.
     pub fn is_certain(&self, now: u64) -> bool {
-        now - self.when < JUST_NOW_MS && self.when - self.since >= CONFIRMED_MS
+        now - self.when < JUST_NOW_MS && (self.answer.certain || self.when - self.since >= CONFIRMED_MS)
     }
 }
 
@@ -377,61 +441,169 @@ fn window_title(window: isize) -> String {
     String::from_utf16_lossy(&text[..len.max(0) as usize])
 }
 
-/// Works through questions one by one, in the background.
+enum Order {
+    Look(Question),
+    Close { window: isize, address: String },
+    /// Something that was looked up on the internet has arrived.
+    Video(String, Option<Video>),
+    Site(String, Option<About>),
+}
+
+/// Reads and closes pages in the background, because browsers sometimes answer slowly.
 pub struct Scout {
-    ask: Sender<Question>,
-    pub answers: Receiver<Answer>,
+    orders: Sender<Order>,
+    pub replies: Receiver<Reply>,
+}
+
+/// What was found out before, so that nobody is asked twice. None while it is being looked up.
+struct Known<T> {
+    found: HashMap<String, Option<(Option<T>, Instant)>>,
+}
+
+impl<T: Clone> Known<T> {
+    /// What is known, or None if it is being looked up. Failures are tried again after a minute.
+    fn get(&mut self, name: &str, look_up: impl FnOnce()) -> Option<Option<T>> {
+        const AGAIN: Duration = Duration::from_secs(60);
+        match self.found.get(name) {
+            Some(None) => return None,
+            Some(Some((found, when))) if found.is_some() || when.elapsed() < AGAIN => return Some(found.clone()),
+            _ => {}
+        }
+        self.found.insert(name.to_string(), None);
+        look_up();
+        None
+    }
+}
+
+/// Everything the scout needs for its work.
+struct Work {
+    tools: Option<IUIAutomation>,
+    orders: Sender<Order>,
+    videos: Known<Arc<Video>>,
+    sites: Known<About>,
+    /// Questions that wait for something from the internet.
+    waiting: Vec<Question>,
+}
+
+impl Work {
+    /// None if the answer has to wait.
+    fn look(&mut self, question: Question) -> Option<Answer> {
+        let page = self.tools.as_ref().and_then(|t| shown_page(t, question.window));
+        let certain = page.is_some();
+        let page = page.or_else(|| {
+            let address = self.tools.as_ref().and_then(|t| address(t, question.window))?;
+            Some(Shown { address, visible: true })
+        });
+        let Shown { address, visible } = page.unwrap_or(Shown { address: String::new(), visible: true });
+        // You may have gone to another page meanwhile. Then only an address from the page itself is worth something.
+        let title = mood::page_title(&window_title(question.window));
+        if title != question.title && !certain {
+            return None;
+        }
+        let page = match (place(&address), video_id(&address)) {
+            (Place::Local, _) => Page::Local,
+            (_, Some(id)) => {
+                let (orders, name) = (self.orders.clone(), id.to_string());
+                let known = self.videos.get(id, move || {
+                    std::thread::spawn(move || {
+                        let video = fetch(&name);
+                        orders.send(Order::Video(name, video))
+                    });
+                });
+                match known {
+                    Some(video) => video.map_or(Page::Unknown, Page::Video),
+                    None => {
+                        self.waiting.push(question);
+                        return None;
+                    }
+                }
+            }
+            (Place::Site(host), None) => {
+                let decided = mood::known_site(host).is_some() || crate::sites::is_decided(host);
+                let mut about_it = self.sites.found.get(host).and_then(|s| s.as_ref()).and_then(|s| s.0.clone());
+                if question.ask_site && !decided && about_it.is_none() {
+                    let (orders, name) = (self.orders.clone(), host.to_string());
+                    let known = self.sites.get(host, move || {
+                        std::thread::spawn(move || {
+                            let site = about(&name);
+                            orders.send(Order::Site(name, site))
+                        });
+                    });
+                    match known {
+                        Some(found) => about_it = found,
+                        None => {
+                            self.waiting.push(question);
+                            return None;
+                        }
+                    }
+                }
+                Page::Site(host.to_string(), about_it)
+            }
+            (Place::Nowhere, None) => Page::Unknown,
+        };
+        Some(Answer { window: question.window, title, page, address, visible, certain })
+    }
 }
 
 impl Scout {
-    pub fn start() -> Scout {
-        let (ask, questions) = channel::<Question>();
-        let (reply, answers) = channel();
+    /// `wake` is called after every reply.
+    pub fn start(wake: impl Fn() + Send + 'static) -> Scout {
+        let (orders, todo) = channel::<Order>();
+        let (reply, replies) = channel();
+        let own = orders.clone();
         std::thread::spawn(move || {
             let tools: Option<IUIAutomation> = unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()
             };
-            // What was found out before, so that nobody is asked twice. Failures are tried again after a minute.
-            let mut videos: HashMap<String, (Option<Arc<Video>>, Instant)> = HashMap::new();
-            let mut sites: HashMap<String, (Option<About>, Instant)> = HashMap::new();
-            const AGAIN: Duration = Duration::from_secs(60);
-            while let Ok(mut question) = questions.recv() {
-                // Only the newest page matters.
-                while let Ok(newer) = questions.try_recv() {
-                    question = newer;
-                }
-                let address = tools.as_ref().and_then(|t| address(t, question.window)).unwrap_or_default();
-                // You may have gone to another page meanwhile. Then this address belongs to that one.
-                if mood::page_title(&window_title(question.window)) != mood::page_title(&question.title) {
-                    continue;
-                }
-                let page = match (place(&address), video_id(&address)) {
-                    (Place::Local, _) => Page::Local,
-                    (_, Some(id)) => {
-                        if videos.get(id).is_none_or(|(v, when)| v.is_none() && when.elapsed() > AGAIN) {
-                            videos.insert(id.to_string(), (fetch(id).map(Arc::new), Instant::now()));
+            let mut work = Work { tools, orders: own, videos: Known { found: HashMap::new() }, sites: Known { found: HashMap::new() }, waiting: Vec::new() };
+            while let Ok(first) = todo.recv() {
+                let mut looks: Vec<Question> = Vec::new();
+                for order in std::iter::once(first).chain(todo.try_iter().collect::<Vec<_>>()) {
+                    match order {
+                        // Only the newest question about a window matters.
+                        Order::Look(question) => {
+                            looks.retain(|q| q.window != question.window);
+                            looks.push(question);
                         }
-                        videos[id].0.clone().map_or(Page::Unknown, Page::Video)
-                    }
-                    (Place::Site(host), None) => {
-                        if question.ask_site && mood::known_site(host).is_none() && sites.get(host).is_none_or(|(a, when)| a.is_none() && when.elapsed() > AGAIN) {
-                            sites.insert(host.to_string(), (about(host), Instant::now()));
+                        Order::Close { window, address } => {
+                            if !work.tools.as_ref().is_some_and(|t| close_shown_tab(t, window, &address)) {
+                                let _ = reply.send(Reply::NotClosed(window));
+                                wake();
+                            }
                         }
-                        Page::Site(host.to_string(), sites.get(host).and_then(|s| s.0.clone()))
+                        Order::Video(id, video) => {
+                            work.videos.found.insert(id, Some((video.map(Arc::new), Instant::now())));
+                            looks.append(&mut work.waiting);
+                        }
+                        Order::Site(host, site) => {
+                            work.sites.found.insert(host, Some((site, Instant::now())));
+                            looks.append(&mut work.waiting);
+                        }
                     }
-                    (Place::Nowhere, None) => Page::Unknown,
-                };
-                if reply.send(Answer { window: question.window, title: question.title, page }).is_err() {
-                    return;
                 }
+                for question in looks {
+                    if let Some(answer) = work.look(question) {
+                        if reply.send(Reply::Page(answer)).is_err() {
+                            return;
+                        }
+                        wake();
+                    }
+                }
+                work.waiting.sort_by_key(|q| q.window);
+                work.waiting.dedup_by_key(|q| q.window);
             }
         });
-        Scout { ask, answers }
+        Scout { orders, replies }
     }
 
     pub fn ask(&self, question: Question) {
-        let _ = self.ask.send(question);
+        let _ = self.orders.send(Order::Look(question));
+    }
+
+    /// Closes the tab with this address, if it is still the one you see.
+    pub fn close(&self, window: isize, address: &str) {
+        let _ = self.orders.send(Order::Close { window, address: address.to_string() });
     }
 }
 
@@ -439,12 +611,38 @@ impl Scout {
 mod tests {
     use super::*;
 
+    fn answer(page: Page, certain: bool) -> Answer {
+        Answer { window: 1, title: "Startseite / X".into(), page, address: String::new(), visible: true, certain }
+    }
+
+    #[test]
+    fn closes_only_the_same_spot() {
+        for (a, b) in [("https://x.com/", "https://x.com/home"), ("https://www.instagram.com", "https://instagram.com/reels/abc/"), ("https://www.youtube.com/watch?v=aircAruvnKk", "https://youtu.be/aircAruvnKk?t=4")] {
+            assert!(is_same_spot(a, b), "{a} {b}");
+        }
+        for (a, b) in [("https://x.com", "https://github.com"), ("http://localhost:1/a", "http://localhost:1/a"), ("https://www.youtube.com/watch?v=aircAruvnKk", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"), ("https://www.youtube.com/", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"), ("about:newtab", "about:newtab"), ("", ""), ("https://x.com", "https://x.com.evil.org")] {
+            assert!(!is_same_spot(a, b), "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_looked_up_twice() {
+        let mut known: Known<u32> = Known { found: HashMap::new() };
+        let mut asked = 0;
+        assert!(known.get("a", || asked += 1).is_none() && known.get("a", || asked += 1).is_none());
+        known.found.insert("a".into(), Some((Some(7), Instant::now())));
+        assert_eq!(known.get("a", || asked += 1), Some(Some(7)));
+        // A failure is an answer as well, for a while.
+        known.found.insert("a".into(), Some((None, Instant::now())));
+        assert_eq!((known.get("a", || asked += 1), asked), (Some(None), 1));
+    }
+
     /// Reads every 250 ms. The first answers may be about the tab before.
     fn hear_all(pages: &[Page]) -> Vec<(Seen, u64)> {
         let (mut out, mut now): (Vec<(Seen, u64)>, _) = (Vec::new(), 10_000);
         for page in pages {
-            let copy = out.last().map(|(s, _)| Seen { window: s.window, title: s.title.clone(), page: s.page.clone(), ..*s });
-            out.push((Seen::hear(copy, Answer { window: 1, title: "(4) Startseite / X".into(), page: page.clone() }, now), now));
+            let copy = out.last().map(|(s, _)| Seen { answer: answer(s.answer.page.clone(), false), ..*s });
+            out.push((Seen::hear(copy, answer(page.clone(), false), now), now));
             now += 250;
         }
         out
@@ -458,14 +656,42 @@ mod tests {
         assert_eq!(heard.iter().map(|(s, now)| s.is_certain(*now)).collect::<Vec<_>>(), [false, false, true]);
         assert!(heard.iter().all(|(s, now)| !s.is_fresh(now + 260)), "a new page is read again at once");
         // From X to something harmless: X must never become certain.
-        assert!(!hear_all(&[site("x.com"), Page::Local, Page::Local]).iter().any(|(s, now)| s.is_certain(*now) && matches!(s.page, Page::Site(..))));
+        assert!(!hear_all(&[site("x.com"), Page::Local, Page::Local]).iter().any(|(s, now)| s.is_certain(*now) && matches!(s.answer.page, Page::Site(..))));
+        // What the page says about itself is certain at once.
+        assert!(Seen::hear(None, answer(site("x.com"), true), 5).is_certain(5));
         // Later it is read less often, and an old answer is not enough to close anything.
         let (last, now) = hear_all(&vec![site("x.com"); 12]).pop().unwrap();
         assert!(last.is_fresh(now + 1_900) && !last.is_fresh(now + 2_100) && !last.is_certain(now + 800));
         // Another title or window starts from the beginning.
         let (last, now) = hear_all(&vec![site("x.com"); 5]).pop().unwrap();
-        let other = Seen::hear(Some(last), Answer { window: 1, title: "Mail".into(), page: site("x.com") }, now + 10);
+        let other = Seen::hear(Some(last), Answer { title: "Mail".into(), ..answer(site("x.com"), false) }, now + 10);
         assert!(!other.is_certain(now + 10) && other.is_about(1, "Mail") && !other.is_about(2, "Mail"));
+    }
+
+    /// How long reading takes in the browser windows that are open now. Prints no names or addresses.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn reading_speed() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, IsIconic, IsWindowVisible};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let tools: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).unwrap();
+            let mut window = null_mut();
+            loop {
+                window = FindWindowExW(null_mut(), window, w!("MozillaWindowClass"), null());
+                if window.is_null() {
+                    break;
+                }
+                if IsWindowVisible(window) == 0 {
+                    continue;
+                }
+                let time = |f: &dyn Fn() -> bool| { let mut all: Vec<(f32, bool)> = (0..7).map(|_| { let t = Instant::now(); let ok = f(); (t.elapsed().as_secs_f32() * 1000.0, ok) }).collect(); all.sort_by(|a, b| a.0.total_cmp(&b.0)); format!("{:.0} ms, worst {:.0}, found {}", all[3].0, all[6].0, all.iter().all(|a| a.1)) };
+                let id = window as isize;
+                println!("minimised {}: page {} | address bar {}", IsIconic(window) != 0, time(&|| shown_page(&tools, id).is_some()), time(&|| address(&tools, id).is_some()));
+                let same = shown_page(&tools, id).zip(address(&tools, id)).map(|(p, a)| (matches!(place(&p.address), Place::Site(_)), place(&p.address) == place(&a), p.visible));
+                println!("   a website, both say the same, visible: {same:?}");
+            }
+        }
     }
 
     #[test]
