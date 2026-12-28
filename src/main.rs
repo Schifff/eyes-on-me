@@ -214,6 +214,10 @@ static CHANGED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
 /// Windows calls this for every change of a window, also while she is busy. So it only takes a note.
 unsafe extern "system" fn on_change(_: HWINEVENTHOOK, event: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) {
+    journal::cost("event", || note_change(event, window, object, child));
+}
+
+unsafe fn note_change(event: u32, window: HWND, object: i32, child: i32) {
     if object != OBJID_WINDOW || child != 0 || window.is_null() || GetAncestor(window, GA_ROOT) != window {
         return;
     }
@@ -652,7 +656,7 @@ fn run() {
                 }
                 APP.with_borrow_mut(|app| {
                     if let Some(app) = app.as_mut().filter(|a| a.last_picture.elapsed().as_secs_f32() * 1000.0 >= SMOOTH_MS) {
-                        app.tick(hwnd);
+                        journal::cost("tick", || app.tick(hwnd));
                     }
                 });
             } else if GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -686,7 +690,7 @@ unsafe fn dispatch(msg: &MSG) {
     if msg.hwnd.is_null() && msg.message == LOOK_MESSAGE {
         APP.with_borrow_mut(|app| {
             if let Some(app) = app {
-                app.look_around();
+                journal::cost("look around", || app.look_around());
             }
         });
     } else {
@@ -699,7 +703,7 @@ unsafe extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_TIMER => APP.with_borrow_mut(|app| {
             // While she moves, the main loop does this. A menu stops that loop, but not this timer.
             if let Some(app) = app.as_mut().filter(|a| !a.lively || a.last_picture.elapsed().as_millis() > 40) {
-                app.tick(hwnd);
+                journal::cost("tick", || app.tick(hwnd));
             }
         }),
         TRAY_MESSAGE if matches!(lp as u32, WM_LBUTTONUP | WM_RBUTTONUP) => tray_menu(hwnd),
@@ -1146,11 +1150,11 @@ impl App {
         self.now = self.clock.1 + self.clock.0.elapsed().as_millis() as u64;
         if self.now >= self.next_call_check {
             self.next_call_check = self.now + CALL_CHECK_MS;
-            self.in_call = in_call() || self.is_serious();
+            self.in_call = journal::cost(" microphone", || in_call()) || self.is_serious();
             self.show_in_call &= self.in_call;
             let mut power: SYSTEM_POWER_STATUS = zeroed();
             self.on_battery = GetSystemPowerStatus(&mut power) != 0 && power.ACLineStatus == 0;
-            self.silent = voice::is_silent(); // you may switch the sound off while she talks
+            self.silent = journal::cost(" sound", voice::is_silent); // you may switch the sound off while she talks
         }
         if self.now >= self.next_second {
             self.next_second = self.now + 1000;
@@ -1183,7 +1187,7 @@ impl App {
             // Hidden by hand she still keeps the rules, but silently. In a call she touches nothing.
             if !self.in_call && self.now >= self.next_guard {
                 self.next_guard = self.now + GUARD_MS;
-                self.guard_all();
+                journal::cost(" guard", || self.guard_all());
             }
             return;
         }
@@ -1196,7 +1200,7 @@ impl App {
         }
         if self.rest.is_none() && self.now >= self.next_guard {
             self.next_guard = self.now + GUARD_MS;
-            self.guard_all();
+            journal::cost(" guard", || self.guard_all());
         }
         if self.rest.is_some() {
             self.next_watch = self.now + 1000;
@@ -1206,7 +1210,7 @@ impl App {
             let late = self.now - self.next_watch;
             self.breaks.away((late / 1000) as u32);
             self.next_watch = if late > 5_000 { self.now } else { self.next_watch } + 1000;
-            self.watch();
+            journal::cost(" watch", || self.watch());
         }
 
         let mut mouse: POINT = zeroed();
@@ -1394,7 +1398,7 @@ impl App {
             gesture: self.gesture.map(|(g, since)| (g, (self.now - since) as f32 / 1000.0 / g.seconds())),
             time: self.seconds,
         };
-        self.body.update(&act, dt);
+        journal::cost(" body", || self.body.update(&act, dt));
 
         if (self.map.width(), self.map.height()) != size {
             match Pixmap::new(size.0, size.1) {
@@ -1404,7 +1408,7 @@ impl App {
         }
         // A picture from a moment ago belongs where she was a moment ago.
         let was = std::mem::replace(&mut self.pos, pos);
-        let pos = if self.draw_her() { was } else { pos };
+        let pos = if journal::cost(" draw her", || self.draw_her()) { was } else { pos };
         if self.full {
             draw::floor_shadow(&mut self.map, self.scale);
         }
@@ -1429,7 +1433,7 @@ impl App {
         }
         #[cfg(debug_assertions)]
         let painted = began.elapsed();
-        self.screen.show(&mut self.map, pos, self.scale, bubble.then(|| self.text.clone()));
+        journal::cost(" hand over", || self.screen.show(&mut self.map, pos, self.scale, bubble.then(|| self.text.clone())));
         #[cfg(debug_assertions)]
         if std::env::var_os("TEST_PACE").is_some() {
             let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;

@@ -45,6 +45,36 @@ pub fn trace(what: impl FnOnce() -> String) {
     }
 }
 
+/// With TEST_TRACE, adds up the processor cycles this thread spends in a part of the program. They end up in the trace.
+#[cfg(debug_assertions)]
+pub fn cost<T>(what: &'static str, part: impl FnOnce() -> T) -> T {
+    use std::{cell::RefCell, collections::BTreeMap, time::Instant};
+    use windows_sys::Win32::System::{Threading::GetCurrentThread, WindowsProgramming::QueryThreadCycleTime};
+    thread_local!(static SUM: RefCell<(BTreeMap<&'static str, (u32, u64)>, Option<Instant>)> = const { RefCell::new((BTreeMap::new(), None)) });
+    let cycles = || unsafe { let mut c = 0; QueryThreadCycleTime(GetCurrentThread(), &mut c); c };
+    let before = cycles();
+    let result = part();
+    let used = cycles() - before;
+    let report = SUM.with_borrow_mut(|(sum, since)| {
+        let entry = sum.entry(what).or_default();
+        *entry = (entry.0 + 1, entry.1 + used);
+        if since.get_or_insert_with(Instant::now).elapsed().as_secs() < 10 {
+            return None;
+        }
+        *since = None;
+        Some(std::mem::take(sum))
+    });
+    if let Some(sum) = report {
+        trace(|| format!("COST per second: {}", sum.iter().map(|(k, v)| format!("{k} {:.1}x {:.1} Mcycles", v.0 as f32 / 10.0, v.1 as f64 / 1e7)).collect::<Vec<_>>().join(" | ")));
+    }
+    result
+}
+
+#[cfg(not(debug_assertions))]
+pub fn cost<T>(_: &'static str, part: impl FnOnce() -> T) -> T {
+    part()
+}
+
 #[cfg(not(debug_assertions))]
 pub fn trace(_: impl FnOnce() -> String) {}
 
