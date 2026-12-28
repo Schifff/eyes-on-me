@@ -67,7 +67,7 @@ fn category_evidence(category: &str) -> [f32; 3] {
 pub fn video_id(address: &str) -> Option<&str> {
     let rest = address.trim_start_matches("https://").trim_start_matches("http://");
     let (host, path) = rest.split_once('/')?;
-    let id = match host.trim_start_matches("www.").trim_start_matches("m.") {
+    let id = match host.trim_end_matches('.').trim_start_matches("www.").trim_start_matches("m.") {
         "youtube.com" => match path.split_once('?') {
             Some((page, query)) if page.trim_end_matches('/') == "watch" => query.split('&').find_map(|p| p.strip_prefix("v="))?,
             _ => ["shorts/", "live/", "embed/"].iter().find_map(|p| path.strip_prefix(p))?,
@@ -416,7 +416,21 @@ fn close_hidden_tab(tools: &IUIAutomation, window: isize, name: &str, spot: &str
             break;
         }
     }
-    select(&yours);
+    // Closing a tab, Firefox goes to one beside it, and on a slow PC it does so a moment later. So yours is only back
+    // once it has stayed for a while. If you touch something meanwhile, you decide.
+    let mut stayed = 0;
+    for _ in 0..60 {
+        if is_selected(&yours) {
+            stayed += 1;
+        } else {
+            stayed = 0;
+            select(&yours);
+        }
+        if stayed >= 8 || is_in_use(window) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
     done
 }
 
@@ -588,6 +602,7 @@ pub fn place(address: &str) -> Place<'_> {
         return Place::Local;
     }
     let (host, port) = server.split_once(':').map_or((server, None), |(h, p)| (h, Some(p)));
+    let host = host.strip_suffix('.').unwrap_or(host); // "x.com." is the same site
     let numbers = host.split('.').count() == 4 && host.split('.').all(|n| n.parse::<u8>().is_ok());
     let ending = host.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
     let inside = ["localhost", "local", "test", "lan", "internal", "home", "arpa", "example", "invalid"].contains(&ending.as_str());
@@ -944,6 +959,9 @@ impl Scout {
                 if let Some((window, name, address)) = work.hidden.pop_front() {
                     let done = work.tools.as_ref().map_or(Closing::NotYet, |t| close_hidden_tab(t, window, &name, &address));
                     crate::journal::trace(|| format!("  hidden tab in window {window:x}: {done:?}"));
+                    if done == Closing::NotYet {
+                        work.checked.remove(&window); // it is still there, so look again in the next round
+                    }
                     if done != Closing::Gone {
                         let _ = reply.send(Reply::Hidden(window, name, done == Closing::Done));
                         wake();

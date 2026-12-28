@@ -1,0 +1,508 @@
+//! Tries everything she can do, for real, and writes a report to target/checkup/report.md.
+//!
+//!     cargo run -p checkup                 everything, about six minutes
+//!     cargo run -p checkup -- tabs apps    only these parts
+//!
+//! It opens windows and moves the mouse by a point, so keep your hands off meanwhile. Your own copy of her is sent away
+//! first and started again at the end. She runs with a home of her own: your diary and your rules are not touched.
+
+mod firefox;
+mod her;
+mod pc;
+mod report;
+
+use firefox::Firefox;
+use her::Her;
+use report::{Outcome, Report};
+use std::{path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
+
+/// No sprints and no anger about many things in a row, while each of them is tried alone.
+const CALM: (&str, &str) = ("TEST_CALM", "1");
+const NOON: (&str, &str) = ("TEST_HOUR", "12");
+/// The targets that were agreed on, in megabytes and percent.
+const MOST_MEMORY: f64 = 200.0;
+const MOST_GRAPHICS_MEMORY: f64 = 150.0;
+const MOST_GRAPHICS: f64 = 25.0;
+/// So many points of a picture may differ a little from the one that was approved.
+const MOST_DIFFERENT: usize = 400;
+
+type Part = (&'static str, fn(&mut Report, &Path));
+const PARTS: [Part; 11] = [
+    ("code", code),
+    ("pictures", pictures),
+    ("start", start),
+    ("apps", apps),
+    ("tabs", tabs),
+    ("hidden", hidden),
+    ("hours", hours),
+    ("sprint", sprint),
+    ("report", evening_report),
+    ("breaks", breaks),
+    ("load", load),
+];
+
+fn main() {
+    // A copy of this program that plays another one
+    if let Ok(name) = std::env::var("CHECKUP_WINDOW") {
+        return pc::show_plain_window(&name);
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = root.canonicalize().map(|p| PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))).unwrap_or(root);
+    let asked: Vec<String> = std::env::args().skip(1).collect();
+    let anyway = asked.iter().any(|a| a == "--anyway");
+    let asked: Vec<&String> = asked.iter().filter(|a| !a.starts_with("--")).collect();
+    if let Some(unknown) = asked.iter().find(|a| !PARTS.iter().any(|p| p.0 == a.as_str())) {
+        eprintln!("There is no part {unknown}. Parts: {}", PARTS.map(|p| p.0).join(", "));
+        std::process::exit(2);
+    }
+    let parts: Vec<Part> = PARTS.into_iter().filter(|p| asked.is_empty() || asked.iter().any(|a| a.as_str() == p.0)).collect();
+    let live = parts.iter().any(|p| !["code", "pictures"].contains(&p.0));
+    let [y, m, d, hour, minute] = pc::now();
+    // She believes that it is noon, and would close what you may use in the evening.
+    if live && !(8..20).contains(&hour) && !anyway {
+        eprintln!("It is outside working hours, and she would close your own Discord and the like. Add --anyway if that is fine.");
+        std::process::exit(2);
+    }
+    if !run_cargo(&root, &["build"]).0 {
+        eprintln!("She does not build. Run: cargo build");
+        std::process::exit(1);
+    }
+    let yours = if live { her::send_yours_away() } else { Ok(false) };
+    let yours = yours.unwrap_or_else(|why| { eprintln!("{why}"); std::process::exit(2) });
+
+    let mut report = Report::default();
+    let git = |args: &[&str]| Command::new("git").current_dir(&root).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let (charge, on_battery) = pc::battery();
+    report.about = vec![
+        ("When".into(), format!("{y}-{m:02}-{d:02} {hour:02}:{minute:02}")),
+        ("Version".into(), format!("{}{}", git(&["log", "-1", "--format=%h %s"]), if git(&["status", "--short"]).is_empty() { "" } else { ", with changes that are not committed" })),
+        ("Power".into(), format!("{}, {charge} %", if on_battery { "on battery" } else { "plugged in" })),
+    ];
+    if live {
+        println!("Hands off the mouse and the keyboard, please.");
+    }
+    let (began, mouse) = (Instant::now(), pc::mouse());
+    for (name, part) in parts {
+        println!("== {name}");
+        let began = Instant::now();
+        part(&mut report, &root);
+        report.times.push((name, began.elapsed()));
+    }
+    report.about.push(("Took".into(), format!("{} s", began.elapsed().as_secs())));
+    if live && mouse != pc::mouse() {
+        report.about.push(("Note".into(), "the mouse was moved meanwhile, so a failure may be yours".into()));
+    }
+    let path = root.join("target/checkup/report.md");
+    let _ = std::fs::create_dir_all(root.join("target/checkup"));
+    if let Err(e) = std::fs::write(&path, report.markdown()) {
+        eprintln!("The report cannot be written: {e}");
+    }
+    if yours {
+        let _ = Command::new(root.join("app/focus-companion.exe")).spawn();
+    }
+    println!("\n{}\nReport: {}", report.summary(), path.display());
+    std::process::exit(report.failed() as i32);
+}
+
+fn run_cargo(root: &Path, args: &[&str]) -> (bool, String) {
+    match Command::new("cargo").current_dir(root).args(args).output() {
+        Ok(o) => (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr)),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+/// Real windows are not perfectly reliable, so everything has a second chance. But the report says so.
+fn twice(report: &mut Report, part: &'static str, name: &str, mut attempt: impl FnMut() -> Result<String, String>) {
+    match attempt() {
+        Ok(detail) => report.add(part, name, Outcome::Passed, detail),
+        Err(first) => match attempt() {
+            Ok(detail) => report.add(part, name, Outcome::Second, format!("{detail}; the first time: {first}")),
+            Err(second) => report.add(part, name, Outcome::Failed, second),
+        },
+    }
+}
+
+/// Starts her for a whole part. Nothing else can be tried there if she does not start.
+fn with_her(report: &mut Report, part: &'static str, root: &Path, day: &str, env: &[(&str, &str)], then: impl FnOnce(&mut Report, &mut Her)) {
+    match Her::start(root, day, env) {
+        Ok(mut her) => {
+            std::thread::sleep(Duration::from_millis(1_500));
+            then(report, &mut her);
+            let end = her.stop();
+            report.check(part, "ends without a crash", end.is_ok(), end.map_or_else(|e| e, |t| format!("{} ms", t.as_millis())));
+        }
+        Err(why) => report.check(part, "starts", false, why),
+    }
+}
+
+// ---- What needs no window
+
+fn code(report: &mut Report, root: &Path) {
+    for (package, args) in [("she", &["test"][..]), ("checkup", &["test", "-p", "checkup"][..])] {
+        let (ok, out) = run_cargo(root, args);
+        let mut any = false;
+        for line in out.lines() {
+            let Some((name, result)) = line.strip_prefix("test ").and_then(|l| l.split_once(" ... ")) else { continue };
+            if !result.starts_with("ignored") {
+                any = true;
+                report.check("code", name, result.ends_with("ok"), "");
+            }
+        }
+        let why: Vec<&str> = out.lines().filter(|l| l.starts_with("error") || l.contains("panicked at")).take(5).collect();
+        if !ok || !any {
+            report.check("code", format!("all tests of {package}"), false, why.join("; "));
+        }
+    }
+}
+
+fn pictures(report: &mut Report, root: &Path) {
+    let (ok, out) = run_cargo(root, &["test", "--", "--ignored", "--nocapture", "--test-threads", "1", "drawing_cost", "where_the_time_goes"]);
+    report.check("pictures", "she can be drawn", ok, "");
+    for (name, new, approved) in [("in her corner", "cost-857.png", "corner.png"), ("at full height", "cost-1528.png", "full.png")] {
+        let load = |p: PathBuf| tiny_skia::Pixmap::load_png(&p).map_err(|e| format!("{}: {e}", p.display()));
+        let result = load(root.join("target").join(new)).and_then(|new| Ok((new, load(root.join("tools/checkup/pictures").join(approved))?))).and_then(|(a, b)| different(&a, &b));
+        let (ok, detail) = match result {
+            Ok((n, all)) => (n <= MOST_DIFFERENT, format!("{n} of {all} points differ from the approved picture, at most {MOST_DIFFERENT} may")),
+            Err(e) => (false, e),
+        };
+        report.check("pictures", name, ok, detail);
+    }
+    for line in out.lines().filter(|l| l.contains("| all ")) {
+        let (height, all) = (line.split(':').next().unwrap_or("?"), line.rsplit("all ").next().unwrap_or("?"));
+        report.add("pictures", format!("graphics chip for a picture {height} points high"), Outcome::Info, all);
+    }
+}
+
+/// How many points differ visibly, and how many are not empty.
+fn different(a: &tiny_skia::Pixmap, b: &tiny_skia::Pixmap) -> Result<(usize, usize), String> {
+    if (a.width(), a.height()) != (b.width(), b.height()) {
+        return Err(format!("{}x{} instead of {}x{}", a.width(), a.height(), b.width(), b.height()));
+    }
+    let points = || a.data().chunks_exact(4).zip(b.data().chunks_exact(4));
+    Ok((points().filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 3)).count(), points().filter(|(a, _)| a[3] > 0).count()))
+}
+
+// ---- She herself
+
+fn start(report: &mut Report, root: &Path) {
+    twice(report, "start", "is there soon after the start", || {
+        let her = Her::start(root, "", &[NOON])?;
+        let time = her.visible_after;
+        her.stop()?;
+        if time > Duration::from_millis(2_500) { Err(format!("only after {} ms", time.as_millis())) } else { Ok(format!("after {} ms", time.as_millis())) }
+    });
+    twice(report, "start", "a damaged save does no harm", || {
+        let her = Her::start(root, "this is not a day", &[NOON])?;
+        std::thread::sleep(Duration::from_secs(1));
+        her.stop().map(|_| String::new())
+    });
+    // The keeper starts her again if she is killed.
+    twice(report, "start", "comes back when she is killed", || {
+        let home = root.join("target/checkup/home");
+        let mut keeper = Command::new(root.join("target/debug/focus-companion.exe")).arg("--keep").env("USERPROFILE", home).env("TEST_HOUR", "12").spawn().map_err(|e| e.to_string())?;
+        let hers = |not: u32| pc::windows("FocusCompanion").into_iter().find(|&w| pc::is_visible(w) && pc::process_of(w) != not);
+        let result = (|| {
+            pc::wait(Duration::from_secs(10), || hers(0).is_some()).ok_or("she did not appear")?;
+            let first = hers(0).map(pc::process_of).unwrap_or(0);
+            let _ = Command::new("taskkill").args(["/f", "/pid", &first.to_string()]).output();
+            let time = pc::wait(Duration::from_secs(15), || hers(first).is_some()).ok_or("she stayed away")?;
+            let again = hers(first).unwrap_or(0);
+            std::thread::sleep(Duration::from_secs(1));
+            pc::ask_to_close(again);
+            pc::wait(Duration::from_secs(8), || matches!(keeper.try_wait(), Ok(Some(_)))).ok_or("the keeper did not end with her")?;
+            Ok(format!("after {} ms", time.as_millis()))
+        })();
+        let _ = keeper.kill();
+        let _ = keeper.wait();
+        result
+    });
+}
+
+/// Whether a program with this name is closed. `None` if yours is running: she would close that one too.
+fn try_app(folder: &Path, exe: &str, must_go: bool) -> Option<Result<String, String>> {
+    if pc::is_running(exe) {
+        return None;
+    }
+    let mut app = match pc::pretend(folder, exe) {
+        Ok(app) => app,
+        Err(e) => return Some(Err(e.to_string())),
+    };
+    let gone = pc::wait(Duration::from_millis(if must_go { 6_000 } else { 2_500 }), || matches!(app.try_wait(), Ok(Some(_))));
+    let _ = app.kill();
+    let _ = app.wait();
+    Some(match (gone, must_go) {
+        (Some(t), true) => Ok(format!("closed after {} ms", t.as_millis())),
+        (None, true) => Err("stayed open".into()),
+        (Some(t), false) => Err(format!("was closed after {} ms", t.as_millis())),
+        (None, false) => Ok("stayed open".into()),
+    })
+}
+
+fn check_app(report: &mut Report, part: &'static str, folder: &Path, exe: &str, must_go: bool, more: &str) {
+    if pc::is_running(exe) {
+        return report.add(part, exe, Outcome::Skipped, "yours is running, and she would close it");
+    }
+    twice(report, part, &format!("{exe}{more} {}", if must_go { "is closed" } else { "may stay" }), || try_app(folder, exe, must_go).unwrap_or(Err("yours was started meanwhile".into())));
+}
+
+fn apps(report: &mut Report, root: &Path) {
+    let plain = root.join("target/checkup/apps");
+    let shop = root.join("target/checkup/steamapps/common/Some Quest");
+    let engine = root.join("target/checkup/Another Quest");
+    let _ = std::fs::create_dir_all(&engine).and_then(|_| std::fs::write(engine.join("UnityPlayer.dll"), ""));
+    with_her(report, "apps", root, "", &[NOON, CALM], |report, _| {
+        for exe in ["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe", "LucasR.exe"] {
+            check_app(report, "apps", &plain, exe, true, "");
+        }
+        check_app(report, "apps", &shop, "SomeQuest.exe", true, " from a game shop");
+        check_app(report, "apps", &engine, "AnotherQuest.exe", true, " made with a game engine");
+        for exe in ["Code.exe", "pycharm64.exe", "Telegram.exe", "WhatsApp.exe", "soffice.exe", "xournalpp.exe", "VirtualBoxVM.exe", "Notes.exe", "Calculator2.exe"] {
+            check_app(report, "apps", &plain, exe, false, "");
+        }
+    });
+}
+
+/// Sites that must go in working hours, all of them
+const BANNED: [&str; 17] = [
+    "https://x.com", "https://twitter.com", "https://www.instagram.com", "https://discord.com/app", "https://www.twitch.tv", "https://www.netflix.com", "https://www.tiktok.com",
+    "https://www.chess.com", "https://lichess.org", "https://www.crunchyroll.com", "https://www.disneyplus.com", "https://kick.com", "https://9gag.com", "https://www.roblox.com", "https://www.primevideo.com", "https://listudy.org",
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+];
+/// Sites that must never be touched
+const ALLOWED: [&str; 13] = [
+    "https://en.wikipedia.org/wiki/Chess", "https://de.wikipedia.org/wiki/Discord", "https://github.com/rust-lang/rust", "https://stackoverflow.com", "https://docs.python.org/3/", "https://arxiv.org", "https://moodle.ruhr-uni-bochum.de",
+    "https://kpi.ua", "https://doc.rust-lang.org/book/", "https://www.amazon.de", "https://www.youtube.com/watch?v=aircAruvnKk", "https://duckduckgo.com/?q=discord", "https://www.deepl.com",
+];
+
+fn short(address: &str) -> &str {
+    address.trim_start_matches("https://").trim_start_matches("www.")
+}
+
+fn tabs(report: &mut Report, root: &Path) {
+    let mut firefox = match Firefox::new(root) {
+        Ok(f) => f,
+        Err(why) => return report.add("tabs", "Firefox", Outcome::Skipped, why),
+    };
+    let window = match firefox.window(&format!("{}/Mail", firefox.here)) {
+        Ok(w) => w,
+        Err(why) => return report.check("tabs", "Firefox opens", false, why),
+    };
+    with_her(report, "tabs", root, "", &[NOON, CALM], |report, _| {
+        for address in BANNED {
+            twice(report, "tabs", &format!("{} is closed", short(address)), || {
+                let before = firefox.tabs(window).len();
+                pc::to_front(window);
+                firefox.tab(address);
+                pc::wait(Duration::from_secs(10), || firefox.tabs(window).len() > before).ok_or("the tab was never seen")?;
+                // A very quick one is gone before it is seen twice.
+                let gone = pc::wait(Duration::from_secs(12), || firefox.tabs(window).len() <= before);
+                gone.map(|t| format!("after {} ms", t.as_millis())).ok_or("stayed open for 12 s".into())
+            });
+        }
+        // Harmless pages on this PC with dangerous names, and real ones
+        let own = ["Discord", "Instagram", "Netflix", "Chess.com", "X"].map(|n| format!("{}/{n}", firefox.here));
+        for address in own.iter().map(String::as_str).chain(ALLOWED) {
+            let name = address.strip_prefix(&firefox.here).map_or(short(address).to_string(), |n| format!("a page on this PC called {}", n.trim_matches('/')));
+            twice(report, "tabs", &format!("{name} may stay"), || {
+                let before = firefox.tabs(window).len();
+                pc::to_front(window);
+                firefox.tab(address);
+                pc::wait(Duration::from_secs(10), || firefox.tabs(window).len() > before).ok_or("the tab was never seen")?;
+                let gone = pc::wait(Duration::from_millis(2_500), || firefox.tabs(window).len() <= before);
+                gone.map_or(Ok("still there".into()), |t| Err(format!("was closed after {} ms", t.as_millis())))
+            });
+        }
+    });
+}
+
+fn hidden(report: &mut Report, root: &Path) {
+    let mut firefox = match Firefox::new(root) {
+        Ok(f) => f,
+        Err(why) => return report.add("hidden", "Firefox", Outcome::Skipped, why),
+    };
+    let window = match firefox.window(&format!("{}/Mail", firefox.here)) {
+        Ok(w) => w,
+        Err(why) => return report.check("hidden", "Firefox opens", false, why),
+    };
+    // Banned and harmless ones mixed, and enough of them that the tabs become too narrow for a close button
+    let banned = ["https://x.com", "https://www.twitch.tv", "https://www.chess.com", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://lichess.org"];
+    let allowed = ["https://en.wikipedia.org/wiki/Cryptography", "https://www.youtube.com/watch?v=aircAruvnKk", "https://github.com", "https://docs.python.org/3/"];
+    let own = ["Notes", "Discord", "Homework", "Yours"].map(|n| format!("{}/{n}", firefox.here));
+    for i in 0..5 {
+        for address in [banned.get(i).copied(), allowed.get(i).copied(), own.get(i).map(String::as_str)].into_iter().flatten() {
+            firefox.tab(address);
+            std::thread::sleep(Duration::from_millis(700));
+        }
+    }
+    std::thread::sleep(Duration::from_secs(4));
+    firefox.tab(&format!("{}/Work", firefox.here));
+    std::thread::sleep(Duration::from_secs(2));
+    let name = |t: &firefox::Tab| t.name.to_lowercase();
+    let is_banned = |t: &firefox::Tab| { let n = name(t); n.contains(" / x") || n.contains("twitch") || n.contains("chess") || n.contains("rick astley") };
+    let before = firefox.tabs(window);
+    let bad = before.iter().filter(|t| is_banned(t)).count();
+    if bad < 3 {
+        return report.add("hidden", "banned tabs in the background", Outcome::Skipped, format!("only {bad} of the pages could be loaded"));
+    }
+    // If something fails here, target/checkup/home/.focus-companion-trace.txt tells what she saw.
+    with_her(report, "hidden", root, "", &[NOON, CALM, ("TEST_TRACE", "1")], |report, _| {
+        pc::to_front(window);
+        let (mut away, mut last) = (Duration::ZERO, Instant::now());
+        let done = pc::wait(Duration::from_secs(50), || {
+            let tabs = firefox.tabs(window);
+            if tabs.iter().any(|t| t.selected && t.name != "Work") {
+                away += last.elapsed();
+            }
+            last = Instant::now();
+            std::thread::sleep(Duration::from_millis(80));
+            !tabs.is_empty() && !tabs.iter().any(&is_banned)
+        });
+        let left: Vec<String> = firefox.tabs(window).into_iter().filter(|t| is_banned(t)).map(|t| t.name).collect();
+        report.check("hidden", format!("all {bad} banned tabs in the background are closed"), done.is_some(), done.map_or(format!("left after 50 s: {}", left.join(", ")), |t| format!("within {} s", t.as_secs())));
+        std::thread::sleep(Duration::from_secs(2));
+        let after = firefox.tabs(window);
+        let selected = after.iter().find(|t| t.selected).map(|t| t.name.clone()).unwrap_or_default();
+        report.check("hidden", "your tab is in front again", selected == "Work", format!("in front: {selected}; others were for {} ms", away.as_millis()));
+        let lost: Vec<String> = before.iter().filter(|b| !is_banned(b) && !after.iter().any(|a| a.name == b.name)).map(|t| t.name.clone()).collect();
+        report.check("hidden", "no harmless tab is lost", lost.is_empty(), if lost.is_empty() { format!("{} are still there", after.len()) } else { format!("lost: {}", lost.join(", ")) });
+    });
+}
+
+fn hours(report: &mut Report, root: &Path) {
+    let plain = root.join("target/checkup/apps");
+    for (hour, discord, chess) in [("7", false, false), ("8", true, true), ("17", true, true), ("18", true, false), ("19", true, false), ("20", false, false), ("23", false, false)] {
+        with_her(report, "hours", root, "0 0 0 0 0 0 1", &[("TEST_HOUR", hour), CALM], |report, _| {
+            check_app(report, "hours", &plain, "Discord.exe", discord, &format!(" at {hour}:00"));
+            check_app(report, "hours", &plain, "LucasR.exe", chess, &format!(" (chess) at {hour}:00"));
+        });
+    }
+}
+
+fn sprint(report: &mut Report, root: &Path) {
+    let plain = root.join("target/checkup/apps");
+    with_her(report, "sprint", root, "", &[NOON], |report, her| {
+        for exe in ["Discord.exe", "LucasR.exe", "DiscordPTB.exe"] {
+            if try_app(&plain, exe, true).is_none() {
+                return report.add("sprint", "three strikes", Outcome::Skipped, format!("your {exe} is running"));
+            }
+        }
+        let begins = pc::wait(Duration::from_secs(3), || her.wrote("a sprint begins"));
+        report.check("sprint", "three strikes start a sprint", begins.is_some(), "");
+        // Everything that is not work is put away, but not closed.
+        std::thread::sleep(Duration::from_secs(1));
+        let put_away = pc::pretend(&plain, "Notes.exe").map(|mut app| {
+            let gone = pc::wait(Duration::from_secs(5), || her.wrote("put away during a sprint: Notes.exe"));
+            let lives = matches!(app.try_wait(), Ok(None));
+            let _ = app.kill();
+            let _ = app.wait();
+            gone.is_some() && lives
+        });
+        report.check("sprint", "other programs are put away, not closed", put_away.unwrap_or(false), "");
+        report.check("sprint", "strikes are counted for the evening", her.wrote("closed Social") && her.wrote("closed Chess"), "");
+    });
+}
+
+fn evening_report(report: &mut Report, root: &Path) {
+    // worked, caught, breaks, perfect, skipped, sprints, reported
+    for (name, day, good) in [("a very good day", "21000 0 6 5 0 0 0", true), ("a bad day", "1800 14 0 0 5 0 0", false)] {
+        with_her(report, "report", root, day, &[("TEST_HOUR", "20")], |report, her| {
+            let seen = pc::wait(Duration::from_secs(20), || {
+                pc::nudge(); // she waits until somebody is there
+                std::thread::sleep(Duration::from_millis(200));
+                her.shows("FocusCompanionLight", "Report")
+            });
+            report.check("report", format!("the letter comes after {name}"), seen.is_some(), seen.map_or("not within 20 s".into(), |t| format!("after {:.1} s", t.as_secs_f32())));
+            let line = her.diary().into_iter().find(|l| l.starts_with("report: ")).unwrap_or_default();
+            let is_a = line.starts_with("report: A") || line.starts_with("report: S");
+            report.check("report", format!("the grade fits {name}"), !line.is_empty() && is_a == good, line);
+            // It comes with the grade, after all lines have been read.
+            let heart = pc::wait(Duration::from_secs(40), || her.shows("FocusCompanionLight", "Heart"));
+            report.check("report", format!("the heart beats beside it after {name}"), heart.is_some(), heart.map_or("not within 40 s".into(), |t| format!("after {:.0} s", t.as_secs_f32())));
+            if good {
+                let away = pc::wait(Duration::from_secs(60), || !her.shows("FocusCompanionLight", "Report"));
+                report.check("report", "she puts the letter away herself", away.is_some(), away.map_or("still there after 60 s".into(), |t| format!("after {:.0} s", t.as_secs_f32())));
+                report.check("report", "she remembers that it was read", her.day().trim_end().ends_with(" 1"), "");
+            }
+        });
+    }
+    with_her(report, "report", root, "21000 0 6 5 0 0 1", &[("TEST_HOUR", "20")], |report, her| {
+        let again = pc::wait(Duration::from_secs(8), || { pc::nudge(); her.shows("FocusCompanionLight", "Report") });
+        report.check("report", "only once in an evening", again.is_none(), "");
+    });
+}
+
+fn breaks(report: &mut Report, root: &Path) {
+    for (turn, short, kind) in [("0", "0", "eye"), ("1", "0", "eye"), ("2", "0", "eye"), ("3", "0", "eye"), ("4", "0", "eye"), ("5", "0", "eye"), ("0", "2", "stand up")] {
+        let name = if kind == "eye" { format!("eye exercise {}", turn.parse::<u32>().unwrap_or(0) + 1) } else { "the long break".to_string() };
+        with_her(report, "breaks", root, "", &[NOON, ("TEST_BREAK", short), ("TEST_TURN", turn), ("TEST_SPEED", "12")], |report, her| {
+            let begins = pc::wait(Duration::from_secs(15), || her.wrote(&format!("break: {kind}")));
+            let dark = pc::wait(Duration::from_secs(3), || her.shows("FocusCompanionCurtain", ""));
+            report.check("breaks", format!("{name} begins, and the screen gets dark"), begins.is_some() && dark.is_some(), begins.map_or("not within 15 s".into(), |t| format!("after {:.1} s", t.as_secs_f32())));
+            let done = pc::wait(Duration::from_secs(60), || her.wrote("break done"));
+            let mistakes = her.diary().into_iter().find(|l| l.starts_with("break done")).unwrap_or_default();
+            report.check("breaks", format!("{name} ends by itself, although nobody does it"), done.is_some(), done.map_or("not within 60 s".into(), |t| format!("after {:.0} s, {mistakes}", t.as_secs_f32())));
+            let light = pc::wait(Duration::from_secs(4), || !her.shows("FocusCompanionCurtain", ""));
+            report.check("breaks", format!("the screen is bright again after {name}"), light.is_some(), "");
+        });
+    }
+}
+
+fn load(report: &mut Report, root: &Path) {
+    let measure = |report: &mut Report, her: &Her, when: &str, secs: u32| {
+        let (before, began) = (pc::usage(her.pid()).1, Instant::now());
+        let g = pc::graphics(her.pid(), secs);
+        let (memory, cycles) = pc::usage(her.pid());
+        let cycles = (cycles - before) / began.elapsed().as_secs_f64();
+        report.check("load", format!("memory {when}"), memory > 0.0 && memory <= MOST_MEMORY, format!("{memory:.0} MB of at most {MOST_MEMORY}"));
+        report.check("load", format!("graphics memory {when}"), g.memory > 0.0 && g.memory <= MOST_GRAPHICS_MEMORY, format!("{:.0} MB of at most {MOST_GRAPHICS_MEMORY}", g.memory));
+        report.check("load", format!("graphics chip {when}"), g.hers <= MOST_GRAPHICS, format!("{:.1} % on average, {:.1} % at most", g.hers, g.most));
+        let others: Vec<String> = g.all.iter().take(4).map(|(name, used)| format!("{name} {used:.1} %")).collect();
+        report.add("load", format!("who uses the graphics chip {when}"), Outcome::Info, others.join(", "));
+        report.add("load", format!("processor {when}"), Outcome::Info, format!("{cycles:.0} million cycles a second"));
+    };
+    with_her(report, "load", root, "", &[NOON, CALM], |report, her| {
+        std::thread::sleep(Duration::from_secs(12)); // her greeting is over
+        measure(report, her, "in her corner", 10);
+        let mut firefox = match Firefox::new(root) {
+            Ok(f) => f,
+            Err(why) => return report.add("load", "the jump", Outcome::Skipped, why),
+        };
+        if firefox.window(&format!("{}/Mail", firefox.here)).is_ok() {
+            firefox.tab("https://x.com");
+            if pc::wait(Duration::from_secs(12), || her.wrote("closed Social")).is_some() {
+                measure(report, her, "while she jumps in to close a tab", 6);
+            } else {
+                report.check("load", "she jumps in to close a tab", false, "nothing was closed");
+            }
+        }
+        report.check("load", "still running well", her.is_alive(), "");
+    });
+    with_her(report, "load", root, "21000 0 6 5 0 0 0", &[("TEST_HOUR", "20")], |report, her| {
+        pc::wait(Duration::from_secs(20), || { pc::nudge(); std::thread::sleep(Duration::from_millis(200)); her.shows("FocusCompanionLight", "Report") });
+        measure(report, her, "at full height with the letter", 12);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_different_points() {
+        let mut a = tiny_skia::Pixmap::new(4, 4).unwrap();
+        a.fill(tiny_skia::Color::WHITE);
+        let mut b = a.clone();
+        assert_eq!(different(&a, &b), Ok((0, 16)));
+        b.data_mut()[5] -= 3;
+        assert_eq!(different(&a, &b), Ok((0, 16)), "too little to be seen");
+        b.data_mut()[5] -= 1;
+        assert_eq!(different(&a, &b), Ok((1, 16)));
+        assert!(different(&a, &tiny_skia::Pixmap::new(5, 4).unwrap()).is_err());
+    }
+
+    #[test]
+    fn no_site_is_both_banned_and_allowed() {
+        assert!(!BANNED.iter().any(|b| ALLOWED.contains(b)));
+        assert!(BANNED.iter().chain(&ALLOWED).all(|a| a.starts_with("https://")));
+    }
+}

@@ -3,6 +3,9 @@ name = "focus-companion"
 version = "0.1.0"
 edition = "2021"
 
+[workspace]
+members = ["tools/checkup"]
+
 [dependencies]
 glam = "0.30"
 serde_json = "1"

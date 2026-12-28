@@ -17,6 +17,8 @@ mod media;
 mod memory;
 mod mood;
 mod night;
+#[cfg(test)]
+mod rule_tests;
 mod rules;
 mod sites;
 mod sprint;
