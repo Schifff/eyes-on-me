@@ -1096,7 +1096,8 @@ impl App {
         }
         self.draw_light(&area);
         self.draw_letter(&area);
-        let bubble = (self.now < self.quiet_at || exercise.is_some()) && self.silent;
+        // What she reads out is already written on her letter.
+        let bubble = (self.now < self.quiet_at || exercise.is_some()) && self.silent && self.report.as_ref().is_none_or(|r| r.shown.is_none());
         if bubble {
             draw::bubble(&mut self.map, self.scale);
         }
