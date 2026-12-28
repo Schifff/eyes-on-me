@@ -185,7 +185,11 @@ impl Channel {
                 if samples > 0 {
                     let to = self.out.GetBuffer(samples)?;
                     let (now, later) = sound.split_at(samples as usize * 2);
-                    std::ptr::copy_nonoverlapping(now.as_ptr(), to, now.len());
+                    let loud = crate::settings::get().volume.min(100) as i32;
+                    let to = std::slice::from_raw_parts_mut(to, now.len());
+                    for (to, from) in to.chunks_exact_mut(2).zip(now.chunks_exact(2)) {
+                        to.copy_from_slice(&((i16::from_le_bytes([from[0], from[1]]) as i32 * loud / 100) as i16).to_le_bytes());
+                    }
                     self.out.ReleaseBuffer(samples, 0)?;
                     sound = later;
                 } else if waiting == 0 && sound.len() < 2 {
@@ -215,8 +219,12 @@ fn speakers<T: Interface>() -> windows::core::Result<T> {
     }
 }
 
-/// Whether the sound of Windows is muted or at zero. If Windows does not answer, it is not.
+/// Whether you cannot hear her: the sound of Windows is muted or at zero, or you have made her silent. If Windows does
+/// not answer, you can.
 pub fn is_silent() -> bool {
+    if crate::settings::get().volume == 0 {
+        return true;
+    }
     let level = || unsafe {
         let speakers: IAudioEndpointVolume = speakers()?;
         windows::core::Result::Ok((speakers.GetMute()?.as_bool(), speakers.GetMasterVolumeLevelScalar()?))

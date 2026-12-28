@@ -6,6 +6,6 @@ if ($LASTEXITCODE) { throw 'the tests fail, nothing installed' }
 cmd /c "cargo build --release 2>&1" | Select-String '^(error|warning)|Finished'
 if ($LASTEXITCODE) { throw 'the build fails, nothing installed' }
 New-Item -ItemType Directory -Force app | Out-Null
-try { Copy-Item target\release\focus-companion.exe app\focus-companion.exe -Force -ErrorAction Stop }
+try { Copy-Item target\release\eyes-on-me.exe app\eyes-on-me.exe -Force -ErrorAction Stop }
 catch { throw 'She is running. Quit her from the tray icon, then run this again.' }
-Write-Output "installed: $((Get-Item app\focus-companion.exe).FullName)"
+Write-Output "installed: $((Get-Item app\eyes-on-me.exe).FullName)"

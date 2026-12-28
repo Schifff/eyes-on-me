@@ -55,7 +55,7 @@ impl Report {
 
     pub fn markdown(&self) -> String {
         let clean = |s: &str| s.replace('|', "/").replace(['\r', '\n'], " ");
-        let mut out = format!("# Checkup of Focus Companion\n\n**{}**\n\n", self.summary());
+        let mut out = format!("# Checkup of Eyes on Me\n\n**{}**\n\n", self.summary());
         for (what, value) in &self.about {
             let _ = writeln!(out, "- {what}: {value}");
         }

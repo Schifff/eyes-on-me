@@ -10,6 +10,7 @@ mod day;
 mod draw;
 mod exercise;
 mod gpu;
+mod install;
 mod journal;
 mod letter;
 mod keeper;
@@ -42,7 +43,7 @@ use gpu::Gpu;
 use letter::{Letter, Step};
 use keeper::{Leaving, Reply};
 use memory::{Absence, Drift, Endurance, Presence, Stamina, Temptation, Temptations};
-use mood::{Activity, Companion, Mood, GIFTS, SESSION, TREATS};
+use mood::{Activity, Companion, Mood, GIFTS, TREATS};
 use night::{Event, Night};
 use rules::Rules;
 use settings::Group;
@@ -64,6 +65,8 @@ use windows_sys::{
     },
 };
 
+/// Her picture in the program file, see build.rs
+pub const ICON: *const u16 = 1 as *const u16;
 /// How often she moves. Everything that takes time uses the clock, because timers run late.
 const TICK_MS: u32 = 30;
 /// While she moves, a new picture comes with every picture of the screen, but not more often than this.
@@ -141,6 +144,7 @@ const TRAY_MESSAGE: u32 = WM_APP + 1;
 const LOOK_MESSAGE: u32 = WM_APP + 2;
 /// Opens the settings.
 const SETTINGS_MESSAGE: u32 = WM_APP + 3;
+const PICK_MESSAGE: u32 = WM_APP + 4;
 const MENU_QUIT: usize = 1;
 const MENU_HIDE: usize = 2;
 const MENU_SHOW: usize = 3;
@@ -534,13 +538,36 @@ fn main() {
     // The reason of a crash goes into the diary, because there is no window to show it.
     std::panic::set_hook(Box::new(|info| journal::note(&format!("crashed: {info}"))));
     let asked = |word: &str| std::env::args().any(|a| a == word);
+    if asked("--uninstall") {
+        return install::uninstall();
+    }
+    #[cfg(debug_assertions)]
+    if asked("--uninstall-now") {
+        std::process::exit(!install::uninstall_now() as i32);
+    }
+    let installs = install::is_setup();
+    // The first time she asks how you want her. Test builds only do that when they are told to.
+    if installs || !cfg!(debug_assertions) && !asked(keeper::HER) && !settings::exist() {
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        settings::load();
+        let Some(with_windows) = settings_window::ask(installs) else { return };
+        if installs {
+            if let Err(e) = install::install(with_windows) {
+                journal::note(&format!("the setup failed: {e}"));
+                let text: Vec<u16> = format!("I could not move in: {e}\n\nClose what may be using my folder, and try again.").encode_utf16().chain([0]).collect();
+                unsafe { MessageBoxW(null_mut(), text.as_ptr(), w!("Eyes on Me"), MB_OK | MB_ICONWARNING) };
+            }
+            return;
+        }
+        keeper::start_with_windows(with_windows);
+    }
     // A test build has a keeper only when it is asked for.
     if asked(keeper::HER) || cfg!(debug_assertions) && !asked("--keep") {
         run();
         return;
     }
     unsafe {
-        CreateMutexW(null(), 0, w!("Local\\focus-companion-keeper"));
+        CreateMutexW(null(), 0, w!("Local\\eyes-on-me-keeper"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
         }
@@ -554,24 +581,24 @@ fn main() {
 fn run() {
     unsafe {
         // A test build may run beside the real one.
-        CreateMutexW(null(), 0, if cfg!(debug_assertions) { w!("Local\\focus-companion-test") } else { w!("Local\\focus-companion") });
+        CreateMutexW(null(), 0, if cfg!(debug_assertions) { w!("Local\\eyes-on-me-test") } else { w!("Local\\eyes-on-me") });
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
-        let class = WNDCLASSW { lpfnWndProc: Some(on_message), hInstance: instance, lpszClassName: w!("FocusCompanion"), ..zeroed() };
+        let class = WNDCLASSW { lpfnWndProc: Some(on_message), hInstance: instance, lpszClassName: w!("EyesOnMe"), ..zeroed() };
         RegisterClassW(&class);
-        let curtain_class = WNDCLASSW { lpfnWndProc: Some(on_curtain_message), lpszClassName: w!("FocusCompanionCurtain"), hbrBackground: CreateSolidBrush(0x00301c22), ..class };
+        let curtain_class = WNDCLASSW { lpfnWndProc: Some(on_curtain_message), lpszClassName: w!("EyesOnMeCurtain"), hbrBackground: CreateSolidBrush(0x00301c22), ..class };
         RegisterClassW(&curtain_class);
         let curtain = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, curtain_class.lpszClassName, w!("Eye break"), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), instance, null());
         assert!(!curtain.is_null(), "could not create the break window");
         // The curtain owns her window, so she always stands in front of it. Clicks pass through her, and she never takes the keyboard focus.
         let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let hwnd = CreateWindowExW(style, class.lpszClassName, w!("Focus Companion"), WS_POPUP, 0, 0, 0, 0, curtain, null_mut(), instance, null());
+        let hwnd = CreateWindowExW(style, class.lpszClassName, w!("Eyes on Me"), WS_POPUP, 0, 0, 0, 0, curtain, null_mut(), instance, null());
         assert!(!hwnd.is_null(), "could not create the window");
         // It has a class of its own, so that it never answers messages meant for her.
-        let light_class = WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), lpszClassName: w!("FocusCompanionLight"), ..class };
+        let light_class = WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), lpszClassName: w!("EyesOnMeLight"), ..class };
         RegisterClassW(&light_class);
         let light = CreateWindowExW(style, light_class.lpszClassName, w!("Light"), WS_POPUP, 0, 0, 0, 0, curtain, null_mut(), instance, null());
         assert!(!light.is_null(), "could not create the light");
@@ -583,6 +610,7 @@ fn run() {
         assert!(!orders.is_null(), "could not create the card with her orders");
 
         let scale = fitting_scale(&work_area());
+        let _ = fs::create_dir_all(journal::folder());
         settings::load();
         let companion = load();
         let body = vrm::load(HER).and_then(Body::new).expect("the model is built in and tested");
@@ -600,6 +628,7 @@ fn run() {
         #[cfg(not(debug_assertions))]
         let breaks = Breaks::default();
         let rules = Rules::load(&rules_path());
+        let hello = if !private { mood::NOT_PRIVATE } else if companion.worked == 0 { mood::INTRODUCTION } else { mood::HELLO };
         let app = App {
             curtain,
             breaks,
@@ -693,7 +722,7 @@ fn run() {
             quiet_at: now + BUBBLE_MS,
             said_count: 0,
             spoken_mood: Mood::Happy,
-            text: if private { mood::HELLO } else { mood::NOT_PRIVATE }.to_string(),
+            text: hello.to_string(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             joy_until: 0,
             pet_until: 0,
@@ -705,7 +734,7 @@ fn run() {
             visible: true,
         };
         let mut app = app;
-        app.say(if private { mood::HELLO } else { mood::NOT_PRIVATE });
+        app.say(hello);
         body::forget_tiny_numbers();
         APP.set(Some(app));
         tray(hwnd, NIM_ADD);
@@ -730,8 +759,8 @@ fn run() {
                 if DwmFlush() != 0 || asked.elapsed().as_millis() == 0 {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                APP.with_borrow_mut(|app| {
-                    if let Some(app) = app.as_mut().filter(|a| a.last_picture.elapsed().as_secs_f32() * 1000.0 >= SMOOTH_MS) {
+                with_her(|app| {
+                    if app.last_picture.elapsed().as_secs_f32() * 1000.0 >= SMOOTH_MS {
                         journal::cost("tick", || app.tick(hwnd));
                     }
                 });
@@ -766,14 +795,20 @@ fn for_fun(group: Group, studying: bool) -> Activity {
     if studying { Activity::Work } else { settings::get().group(group, Activity::Fun) }
 }
 
+/// Lets her do something, unless she is in the middle of something else. While a call into Windows waits, for example for
+/// opening a file, Windows may hand over a message in between. That one has to be skipped, or she would crash.
+fn with_her(then: impl FnOnce(&mut App)) {
+    APP.with(|app| {
+        if let Some(app) = app.try_borrow_mut().ok().as_mut().and_then(|a| a.as_mut()) {
+            then(app);
+        }
+    });
+}
+
 /// Hands a message to its window, or lets her look at what has changed.
 unsafe fn dispatch(msg: &MSG) {
     if msg.hwnd.is_null() && msg.message == LOOK_MESSAGE {
-        APP.with_borrow_mut(|app| {
-            if let Some(app) = app {
-                journal::cost("look around", || app.look_around());
-            }
-        });
+        with_her(|app| journal::cost("look around", || app.look_around()));
     } else {
         TranslateMessage(msg); // for what you type into the settings
         DispatchMessageW(msg);
@@ -782,13 +817,15 @@ unsafe fn dispatch(msg: &MSG) {
 
 unsafe extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_TIMER => APP.with_borrow_mut(|app| {
+        WM_TIMER => with_her(|app| {
             // While she moves, the main loop does this. A menu stops that loop, but not this timer.
-            if let Some(app) = app.as_mut().filter(|a| !a.lively || a.last_picture.elapsed().as_millis() > 40) {
+            if !app.lively || app.last_picture.elapsed().as_millis() > 40 {
                 journal::cost("tick", || app.tick(hwnd));
             }
         }),
         SETTINGS_MESSAGE => settings_window::open(),
+        // The checkup presses everything in the menu this way.
+        PICK_MESSAGE if cfg!(debug_assertions) => pick(hwnd, wp),
         TRAY_MESSAGE if matches!(lp as u32, WM_LBUTTONUP | WM_RBUTTONUP) => tray_menu(hwnd),
         // Locked or unlocked. This can arrive while she is busy, so it is only noted here.
         WM_WTSSESSION_CHANGE if [WTS_SESSION_LOCK, WTS_SESSION_UNLOCK].contains(&(wp as u32)) => LOCKED.store(wp as u32 == WTS_SESSION_LOCK, Relaxed),
@@ -850,16 +887,21 @@ unsafe fn write(dc: HDC, text: &str, area: &mut RECT, how: u32) -> i32 {
 }
 
 fn save_path() -> PathBuf {
-    journal::file("")
+    journal::file("save")
 }
 
 /// One line for every day that is over.
 fn history_path() -> PathBuf {
-    journal::file("-history")
+    journal::file("history")
 }
 
 fn stamina_path() -> PathBuf {
-    journal::file("-stamina")
+    journal::file("stamina")
+}
+
+/// How long she makes you think before you may quit.
+fn think_ms() -> u64 {
+    settings::get().think as u64 * 60_000
 }
 
 fn break_plan() -> breaks::Plan {
@@ -868,11 +910,11 @@ fn break_plan() -> breaks::Plan {
 }
 
 fn day_path() -> PathBuf {
-    journal::file("-day")
+    journal::file("day")
 }
 
 fn rules_path() -> PathBuf {
-    journal::file("-rules")
+    journal::file("rules")
 }
 
 fn load() -> Companion {
@@ -896,7 +938,7 @@ fn save() {
             #[cfg(debug_assertions)]
             if !app.pace.is_empty() {
                 let rows: String = app.pace.iter().map(|p| format!("{:.2},{:.2},{:.2},{:.2},{},{:.2}\n", p.0, p.1, p.2, p.3, p.4 as u8, p.5)).collect();
-                let _ = fs::write(journal::file("-pace"), rows);
+                let _ = fs::write(journal::file("pace"), rows);
             }
         }
     });
@@ -934,7 +976,7 @@ unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) {
     icon.uCallbackMessage = TRAY_MESSAGE;
     let own = draw::icon(GetSystemMetrics(SM_CXSMICON).max(16) as u32).map_or(null_mut(), |map| to_icon(&map));
     icon.hIcon = if own.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { own };
-    for (to, from) in icon.szTip.iter_mut().zip("Focus Companion".encode_utf16()) {
+    for (to, from) in icon.szTip.iter_mut().zip("Vexie - Eyes on Me".encode_utf16()) {
         *to = from;
     }
     Shell_NotifyIconW(action, &icon);
@@ -944,7 +986,9 @@ unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) {
 }
 
 unsafe fn tray_menu(hwnd: HWND) {
-    let Some((her, visible, guessed, waiting, may_ask)) = APP.with_borrow(|a| a.as_ref().map(|a| (a.companion.clone(), a.visible, a.guessed.clone(), a.leaving.waiting(a.now), a.night.may_ask()))) else { return };
+    let mut now = None;
+    with_her(|a| now = Some((a.companion.clone(), a.visible, a.guessed.clone(), a.leaving.waiting(a.now, think_ms()), a.night.may_ask())));
+    let Some((her, visible, guessed, waiting, may_ask)) = now else { return };
     let add = |menu, flags, id, text: String| {
         let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
         AppendMenuW(menu, flags, id, wide.as_ptr());
@@ -980,9 +1024,9 @@ unsafe fn tray_menu(hwnd: HWND) {
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     if visible {
-        AppendMenuW(menu, MF_STRING, MENU_HIDE, w!("Hide her for 1 hour"));
+        AppendMenuW(menu, MF_STRING, MENU_HIDE, w!("Hide Vexie for 1 hour"));
     } else {
-        AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Show her now"));
+        AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Show Vexie now"));
     }
     if may_ask {
         AppendMenuW(menu, MF_STRING, MENU_LATER, w!("15 more minutes, please"));
@@ -990,7 +1034,7 @@ unsafe fn tray_menu(hwnd: HWND) {
     AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings..."));
     AppendMenuW(menu, MF_STRING, MENU_REPORT, w!("How was I today?"));
     AppendMenuW(menu, if keeper::starts_with_windows() { MF_CHECKED } else { MF_STRING }, MENU_START, w!("Start with Windows"));
-    AppendMenuW(menu, MF_STRING, MENU_DIARY, w!("Open her diary"));
+    AppendMenuW(menu, MF_STRING, MENU_DIARY, w!("Open Vexie's diary"));
     let quit = match waiting {
         Some(left) if left > 0 => format!("Quit (in {} min, or hold Esc for 10 seconds)", left.div_ceil(60_000)),
         _ => "Quit".to_string(),
@@ -1003,19 +1047,47 @@ unsafe fn tray_menu(hwnd: HWND) {
     // Timers keep running while the menu is open, so APP must not be borrowed here.
     let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, hwnd, null()) as usize;
     DestroyMenu(menu);
-    let leave = picked == MENU_QUIT && APP.with_borrow_mut(|app| app.as_mut().is_none_or(|app| app.wants_to_leave()));
-    if leave {
-        DestroyWindow(hwnd);
-    } else if picked == MENU_SETTINGS {
-        settings_window::open();
-    } else if picked != 0 {
-        APP.with_borrow_mut(|app| {
-            if let Some(app) = app {
-                app.picked(picked);
+    pick(hwnd, picked);
+}
+
+/// Does what was picked in the menu. What opens another window must not happen while she is busy with herself.
+unsafe fn pick(hwnd: HWND, item: usize) {
+    match item {
+        0 => {}
+        MENU_QUIT => {
+            let mut leave = false;
+            with_her(|app| leave = app.wants_to_leave());
+            if leave {
+                DestroyWindow(hwnd);
             }
-        });
-        save();
+        }
+        MENU_SETTINGS => settings_window::open(),
+        MENU_DIARY => {
+            if !journal::path().exists() {
+                journal::note("my diary about you begins here, and it is still empty"); // on the first day there is no file yet
+            }
+            open_file(journal::path());
+        }
+        _ => {
+            with_her(|app| app.picked(item));
+            save();
+        }
     }
+}
+
+/// Opens a file with the program that Windows has for it. That can take seconds, so she does not wait for it.
+fn open_file(path: PathBuf) {
+    named("open", move || {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let path: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+        let done = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            ShellExecuteW(null_mut(), w!("open"), path.as_ptr(), null(), null(), SW_SHOWNORMAL)
+        };
+        if done as usize <= 32 {
+            journal::note(&format!("the diary could not be opened: error {}", done as usize));
+        }
+    });
 }
 
 /// Whether any program is using the microphone or camera, from the list Windows keeps for its
@@ -1237,7 +1309,7 @@ unsafe fn power_off() {
 
 /// Her size, so that all of her fits on the screen.
 fn fitting_scale(area: &RECT) -> f32 {
-    (unsafe { GetDpiForSystem() } as f32 / 96.0 * SIZE).min((area.bottom - area.top) as f32 / draw::FULL_HEIGHT).max(0.3)
+    (unsafe { GetDpiForSystem() } as f32 / 96.0 * SIZE).min((area.bottom - area.top) as f32 / draw::FULL_HEIGHT).max(0.3) * settings::get().size as f32 / 100.0
 }
 
 unsafe fn idle_secs() -> u32 {
@@ -1295,7 +1367,7 @@ impl App {
             }
             return;
         }
-        let holding = self.leaving.waiting(self.now).is_some_and(|left| left > 0) && self.rest.is_none() && GetAsyncKeyState(VK_ESCAPE as i32) < 0;
+        let holding = self.leaving.waiting(self.now, think_ms()).is_some_and(|left| left > 0) && self.rest.is_none() && GetAsyncKeyState(VK_ESCAPE as i32) < 0;
         self.escape_since = if holding { self.escape_since.or(Some(self.now)) } else { None };
         if self.escape_since.is_some_and(|since| self.now - since >= ESCAPE_MS) {
             self.escape_since = None;
@@ -1462,7 +1534,7 @@ impl App {
         self.touched = if on_face { self.touched.or(Some(self.now)) } else { None };
         let shy = self.touched.is_some_and(|since| self.now - since > 600) && mood != Mood::Angry;
         // She has something to say about that, but not every time.
-        if shy && self.now >= self.next_tease && self.speech.is_none() && self.now >= self.quiet_at && self.report.is_none() && exercise.is_none() {
+        if shy && settings::get().talk && self.now >= self.next_tease && self.speech.is_none() && self.now >= self.quiet_at && self.report.is_none() && exercise.is_none() {
             self.next_tease = self.now + TEASE_PAUSE_MS;
             self.gesture = Some((if self.now % 2 == 0 { Gesture::Wag } else { Gesture::Wink }, self.now));
             self.say(mood::TOUCHED[(self.now / 1_000) as usize % mood::TOUCHED.len()]);
@@ -1514,7 +1586,7 @@ impl App {
                 None => return,
             }
         }
-        let bubble = (self.now < self.quiet_at || exercise.is_some()) && self.silent;
+        let bubble = (self.now < self.quiet_at || exercise.is_some()) && (self.silent || settings::get().written);
         // A picture in which nothing has moved by half a point looks the same as the last one.
         let painted_on = (bubble, joyful, self.full, size, pos);
         self.same_place = if self.painted_on == Some(painted_on) { self.same_place + 1 } else { 0 };
@@ -1526,8 +1598,8 @@ impl App {
         }
         self.drawn_at = Instant::now();
         let bar = if self.full { None } else { self.coach.progress().map(|part| (part, true)).or_else(|| {
-            let session = self.companion.worked % SESSION;
-            (session >= 60).then_some((session as f32 / SESSION as f32, false))
+            let session = self.companion.worked % mood::session();
+            (session >= 60).then_some((session as f32 / mood::session() as f32, false))
         }) };
         if journal::cost(" draw her", || self.perform(&area, size, pos)) {
             self.pos = pos;
@@ -1568,11 +1640,11 @@ impl App {
                 draw::hearts(&mut self.map, self.scale, (JOY_MS - (self.joy_until - self.now)) as f32 / 1000.0);
             }
             if !self.full {
-                let session = self.companion.worked % SESSION;
+                let session = self.companion.worked % mood::session();
                 if let Some(part) = self.coach.progress() {
                     draw::progress(&mut self.map, self.scale, part, true);
                 } else if session >= 60 {
-                    draw::progress(&mut self.map, self.scale, session as f32 / SESSION as f32, false);
+                    draw::progress(&mut self.map, self.scale, session as f32 / mood::session() as f32, false);
                 }
             }
             // Beside this screen there may be another one.
@@ -1783,7 +1855,7 @@ impl App {
         let grade = self.day.grade();
         journal::note(&format!("report: {} ({:.0} points): {:?}", grade.letter(), self.day.score(), self.day.rows().into_iter().map(|r| r.0).collect::<Vec<_>>()));
         (self.joy_until, self.pet_until) = (0, 0);
-        self.report = Some(Report { grade, speech: self.day.speech().into_iter(), part: Part::Opening, next: self.now, ends: None, letter: Arc::new(Letter::new(&self.day)), beating: None, paper: None, painter: None, since: self.now, shown: None, verdict: None, painted: None });
+        self.report = Some(Report { grade, speech: self.day.speech().into_iter(), part: Part::Opening, next: self.now, ends: None, letter: Arc::new(Letter::new(&self.day, settings::get().call)), beating: None, paper: None, painter: None, since: self.now, shown: None, verdict: None, painted: None });
     }
 
     /// Sentence by sentence, then she praises you or sends you off.
@@ -1962,6 +2034,7 @@ impl App {
         self.mood = mood;
         // Only anger may interrupt what she is saying. She repeats it while you keep going.
         let finished = self.now >= self.quiet_at;
+        let talk = settings::get().talk;
         let changed = mood != self.spoken_mood && (finished || mood == Mood::Angry);
         let nags = mood == Mood::Angry && self.now >= self.quiet_at + NAG_MS && idle < 60;
         if let Some(praise) = self.companion.finish_session(before, GetTickCount() / 7) {
@@ -1971,12 +2044,12 @@ impl App {
             self.gesture = Some((Gesture::Wink, self.now));
             self.say(praise);
             let _ = write_save(&self.companion);
-        } else if changed || nags || (self.companion.worked != before && self.companion.worked % SESSION == SESSION / 2) {
+        } else if changed || nags || (self.companion.worked != before && self.companion.worked % mood::session() == mood::session() / 2) {
             // Otherwise she stays quiet: chatter while you focus would be one more distraction.
             self.say(mood::line(mood, activity, self.said_count));
             self.said_count += 1;
             self.spoken_mood = mood;
-        } else if let Some(endurance) = endurance.filter(|_| working_hour && finished) {
+        } else if let Some(endurance) = endurance.filter(|_| working_hour && finished && talk) {
             let turn = self.said_count;
             self.said_count += 1;
             self.say(match endurance {
@@ -1984,15 +2057,15 @@ impl App {
                 Endurance::Longer => memory::LONGER[turn % memory::LONGER.len()],
             });
             self.gesture = Some((if endurance == Endurance::Soon { Gesture::Lean } else { Gesture::Wink }, self.now));
-        } else if back && working_hour && finished {
+        } else if back && working_hour && finished && talk {
             self.say(memory::BACK[self.said_count % memory::BACK.len()]);
             self.said_count += 1;
             self.gesture = Some((Gesture::Beckon, self.now));
-        } else if working_hour && idle < 60 && finished && self.weak_hours.contains(&now.wHour) && self.warned != Some(now.wHour) {
+        } else if working_hour && idle < 60 && finished && talk && self.weak_hours.contains(&now.wHour) && self.warned != Some(now.wHour) {
             self.warned = Some(now.wHour);
             self.say(memory::WEAK_HOUR[now.wDay as usize % memory::WEAK_HOUR.len()]);
         }
-        if self.drift.tick(activity, working_hour && idle < memory::AWAY_SECS) && finished {
+        if self.drift.tick(activity, working_hour && idle < memory::AWAY_SECS) && finished && talk {
             journal::note("drifting");
             self.say(memory::DRIFTING[self.said_count % memory::DRIFTING.len()]);
             self.said_count += 1;
@@ -2075,7 +2148,7 @@ impl App {
         }
         let page_appears = self.asked.values().any(|a| self.now - a.first < NEW_PAGE_MS);
         // But not forever, if you open one page after the other.
-        if self.now >= self.next_sweep + if page_appears { 2 * SWEEP_MS } else { 0 } && mood::is_working_hour(this_hour()) {
+        if self.now >= self.next_sweep + if page_appears { 2 * SWEEP_MS } else { 0 } && mood::is_working_hour(this_hour()) && settings::get().hidden {
             self.next_sweep = self.now + SWEEP_MS;
             for window in browser_windows().into_iter().filter(|&w| describe(w).is_browser()) {
                 self.scout.sweep(window as isize);
@@ -2202,7 +2275,7 @@ impl App {
     fn judge(&mut self, front: &Front) -> Activity {
         let activity = mood::classify(front.exe(), &front.title);
         // While her menu is open she is in front herself. That must not replace what you want to correct.
-        if front.is("focus-companion.exe") {
+        if front.is("eyes-on-me.exe") {
             return activity;
         }
         if front.is_browser() {
@@ -2257,7 +2330,7 @@ impl App {
             self.guessed = guessed; // corrections are about what you use
         }
         // In a sprint everything that is not work is put away. That loses nothing.
-        let puts_away = in_front && activity == Activity::Unknown && !browser && self.visible && self.coach.progress().is_some() && !front.is("focus-companion.exe") && !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\");
+        let puts_away = in_front && activity == Activity::Unknown && !browser && self.visible && self.coach.progress().is_some() && !front.is("eyes-on-me.exe") && !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\");
         if puts_away {
             if self.offences.is_new(front.exe(), self.now) {
                 journal::note(&format!("put away during a sprint: {}", front.exe()));
@@ -2319,7 +2392,7 @@ impl App {
             let _ = fs::write(stamina_path(), self.stamina.write());
         }
         let calm = cfg!(debug_assertions) && std::env::var_os("TEST_CALM").is_some(); // no sprints while measuring
-        if self.visible && !calm && self.coach.strike(self.now / 1000) {
+        if self.visible && !calm && self.coach.strike(self.now / 1000, settings::get().strikes as usize) {
             journal::note("a sprint begins");
             self.say(sprint::START);
             self.gesture = Some((Gesture::Lean, self.now));
@@ -2468,7 +2541,6 @@ impl App {
 
     fn picked(&mut self, item: usize) {
         match item {
-            MENU_QUIT => {} // she has already answered
             MENU_LATER => {
                 if self.night.extend() {
                     journal::note("15 more minutes");
@@ -2477,10 +2549,6 @@ impl App {
             }
             MENU_REPORT => self.give_report(),
             MENU_START => keeper::start_with_windows(!keeper::starts_with_windows()),
-            MENU_DIARY => unsafe {
-                let path: Vec<u16> = journal::path().to_string_lossy().encode_utf16().chain([0]).collect();
-                ShellExecuteW(null_mut(), w!("open"), path.as_ptr(), null(), null(), SW_SHOWNORMAL);
-            },
             MENU_HIDE => self.hidden_until = self.now + HIDE_MS,
             MENU_SHOW => {
                 self.hidden_until = 0;
@@ -2518,13 +2586,13 @@ impl App {
     /// Whether you may quit now. In working hours she wants you to think about it first.
     fn wants_to_leave(&mut self) -> bool {
         let working = mood::is_working_hour(this_hour());
-        match self.leaving.ask(self.now, working) {
+        match self.leaving.ask(self.now, working, think_ms()) {
             Reply::Go => {
                 journal::note("you quit");
                 true
             }
             Reply::Wait(left) => {
-                if left == keeper::THINK_MS {
+                if left == think_ms() {
                     journal::note("you asked to quit in working hours");
                     self.say(mood::THINK_ABOUT_IT);
                 }
@@ -2545,6 +2613,7 @@ impl App {
     }
 
     fn say(&mut self, text: &str) {
+        let text = mood::for_you(text, settings::get().call);
         self.text = text.to_string();
         self.speak(text);
         let spoken = self.speech.as_ref().map_or(0, |s| s.ends() + 1_000);
@@ -2555,7 +2624,7 @@ impl App {
         if self.is_hidden() || LOCKED.load(Relaxed) {
             return;
         }
-        self.speech = voice::say(text, self.now);
+        self.speech = voice::say(mood::for_you(text, settings::get().call), self.now);
         self.silent = voice::is_silent();
     }
 }
@@ -2803,7 +2872,7 @@ mod tests {
         let mut all_fit = true;
         for (i, (worked, caught)) in [(24_000, 0), (13_000, 3), (4_500, 9), (0, 0), (18_000, 1), (7_300, 12), (86_400, 10_000)].into_iter().enumerate() {
             let day = Day { date: 20260929 + i as u32 % 2, worked, caught, breaks: 5, perfect: 4, skipped: caught, sprints: caught / 3, reported: false, trend: if caught > 2 { memory::Trend::Worse } else { memory::Trend::Better } };
-            let letter = Letter::new(&day);
+            let letter = Letter::new(&day, [settings::Call::Boy, settings::Call::Girl, settings::Call::Darling][i % 3]);
             let step = Step::at(letter.row_count(), Part::Closing, 99_250);
             let mut map = letter::paper(scale).unwrap();
             letter.paint(&mut map, scale, step);
@@ -2856,7 +2925,7 @@ mod tests {
         time("body", &mut || body.update(&act, 0.016));
         time("graphics card", &mut || assert!(!gpu.draw(&body.model, draw::camera(745.0, 1528.0, body.place), draw::LIGHT, body.cheek(), &body.bones, &mut map, 1528.0).unwrap()));
         time("her window's bitmap", &mut || unsafe { with_labels(&map, scale, &[], |_, _| ()); });
-        let letter = Letter::new(&Day { date: 20261228, worked: 20_000, sprints: 1, ..Day::default() });
+        let letter = Letter::new(&Day { date: 20261228, worked: 20_000, sprints: 1, ..Day::default() }, settings::Call::Boy);
         let mut paper = letter::paper(scale).unwrap();
         let all = Step::at(4, Part::Closing, 5_000);
         time("empty paper", &mut || drop(letter::paper(scale)));
@@ -2904,6 +2973,63 @@ mod tests {
             time("only the part she fills", &mut || show(window, &part, (0, 0), 2.0, &[]));
             DestroyWindow(window);
         }
+    }
+
+    /// Writes model/eyes-on-me.res: her picture, and what Windows tells about the program. The format is the one that the
+    /// resource compiler of Windows writes, so that nobody needs to have it.
+    /// Run with: cargo test pack_resources -- --ignored
+    #[test]
+    #[ignore = "writes a file"]
+    fn pack_resources() {
+        let number = |out: &mut Vec<u8>, n: u16| out.extend(n.to_le_bytes());
+        let pad = |out: &mut Vec<u8>| while out.len() % 4 != 0 { out.push(0) };
+        let entry = |out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]| {
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend(32u32.to_le_bytes());
+            [0xffff, kind, 0xffff, id].into_iter().for_each(|n| number(out, n));
+            out.extend([0; 4]);
+            [0x1030, if kind == 0 { 0 } else { 0x409 }].into_iter().for_each(|n| number(out, n));
+            out.extend([0; 8]);
+            out.extend(data);
+            pad(out);
+        };
+        let mut out = Vec::new();
+        entry(&mut out, 0, 0, &[]);
+        const SIZES: [u32; 6] = [16, 24, 32, 48, 64, 256];
+        let mut group = Vec::new();
+        [0, 1, SIZES.len() as u16].into_iter().for_each(|n| number(&mut group, n));
+        for (i, size) in SIZES.into_iter().enumerate() {
+            let picture = draw::icon(size).unwrap().encode_png().unwrap();
+            entry(&mut out, 3, i as u16 + 1, &picture);
+            group.extend([size as u8, size as u8, 0, 0]); // 256 is written as 0
+            [1, 32].into_iter().for_each(|n| number(&mut group, n));
+            group.extend((picture.len() as u32).to_le_bytes());
+            number(&mut group, i as u16 + 1);
+        }
+        entry(&mut out, 14, 1, &group);
+
+        // Everything about the program is a tree of these: length, length of the value, whether it is text, name, value.
+        fn node(name: &str, value: &[u8], text: bool, children: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = vec![0; 2];
+            out.extend((if text { value.len() / 2 } else { value.len() } as u16).to_le_bytes());
+            out.extend((text as u16).to_le_bytes());
+            out.extend(name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+            for part in std::iter::once(value).chain(children.iter().map(|c| c.as_slice())).filter(|p| !p.is_empty()) {
+                while out.len() % 4 != 0 { out.push(0) }
+                out.extend(part);
+            }
+            let length = (out.len() as u16).to_le_bytes();
+            out[..2].copy_from_slice(&length);
+            out
+        }
+        let version: Vec<u32> = env!("CARGO_PKG_VERSION").split('.').map(|n| n.parse().unwrap()).collect();
+        let (high, low) = (version[0] << 16 | version[1], version[2] << 16);
+        let fixed: Vec<u8> = [0xfeef04bdu32, 0x10000, high, low, high, low, 0x3f, 0, 0x40004, 1, 0, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+        let words = [("FileDescription", "Eyes on Me"), ("ProductName", "Eyes on Me"), ("CompanyName", "Eyes on Me"), ("InternalName", "eyes-on-me"), ("OriginalFilename", "eyes-on-me.exe"), ("FileVersion", env!("CARGO_PKG_VERSION")), ("ProductVersion", env!("CARGO_PKG_VERSION"))];
+        let words: Vec<_> = words.iter().map(|(name, value)| node(name, &value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>(), true, &[])).collect();
+        let about = node("VS_VERSION_INFO", &fixed, false, &[node("StringFileInfo", &[], true, &[node("040904b0", &[], true, &words)]), node("VarFileInfo", &[], true, &[node("Translation", &[9, 4, 0xb0, 4], false, &[])])]);
+        entry(&mut out, 16, 1, &about);
+        fs::write("model/eyes-on-me.res", out).unwrap();
     }
 
     #[test]

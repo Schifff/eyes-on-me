@@ -46,6 +46,26 @@ pub enum Group {
     Other,
 }
 
+/// What she calls you
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Call {
+    Boy,
+    Girl,
+    Darling,
+}
+
+impl Call {
+    const ALL: [Call; 3] = [Call::Boy, Call::Girl, Call::Darling];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Call::Boy => "boy",
+            Call::Girl => "girl",
+            Call::Darling => "darling",
+        }
+    }
+}
+
 /// Its name in the file, and in the window
 pub const GROUPS: [(&str, &str); 8] = [
     ("instagram", "Instagram"),
@@ -53,7 +73,7 @@ pub const GROUPS: [(&str, &str); 8] = [
     ("x", "X / Twitter"),
     ("chess", "Chess"),
     ("youtube", "YouTube just for fun"),
-    ("shows", "Netflix, Twitch, TikTok"),
+    ("shows", "Streaming and TikTok"),
     ("games", "Games"),
     ("other", "Other entertainment"),
 ];
@@ -159,12 +179,29 @@ pub struct Settings {
     pub remind_at: u16,
     pub power_off: bool,
     pub power_off_at: u16,
+    pub call: Call,
+    /// How loud she is, in percent of the recording
+    pub volume: u16,
+    /// Her size, in percent of what fits on the screen
+    pub size: u16,
+    /// Her words are always written beside her, not only when you cannot hear them.
+    pub written: bool,
+    /// She also speaks when nothing is wrong: she teases, notices when you drift, and greets you.
+    pub talk: bool,
+    /// After so many slips within ten minutes she makes you work with her. 0 is never.
+    pub strikes: u16,
+    /// Minutes of work until she is proud of you
+    pub session: u16,
+    /// Minutes she makes you wait before you may quit in working hours
+    pub think: u16,
+    /// Banned tabs in the background are closed too.
+    pub hidden: bool,
 }
 
 impl Default for Settings {
-    /// As agreed on in December 2026. Turning the PC off stays switched off until you want it.
+    /// Strict from the start, but she never turns the PC off before you want that.
     fn default() -> Settings {
-        Settings { days: [true; 7], work: (8, 20), groups: std::array::from_fn(|i| if i == Group::Chess as usize { Wish::Until(18) } else { Wish::Banned }), own: Vec::new(), eye_breaks: true, long_breaks: true, break_every: 20, report: true, report_at: 20, remind: true, remind_at: 23 * 60 + 30, power_off: false, power_off_at: 90 }
+        Settings { days: [true; 7], work: (8, 20), groups: std::array::from_fn(|i| if i == Group::Chess as usize { Wish::Until(18) } else { Wish::Banned }), own: Vec::new(), eye_breaks: true, long_breaks: true, break_every: 20, report: true, report_at: 20, remind: true, remind_at: 23 * 60 + 30, power_off: false, power_off_at: 90, call: Call::Boy, volume: 100, size: 100, written: false, talk: true, strikes: 3, session: 25, think: 5, hidden: true }
     }
 }
 
@@ -176,7 +213,12 @@ pub fn get() -> Arc<Settings> {
 }
 
 fn path() -> std::path::PathBuf {
-    journal::file("-settings")
+    journal::file("settings")
+}
+
+/// Whether you have ever chosen anything. If not, she asks first.
+pub fn exist() -> bool {
+    path().exists()
 }
 
 pub fn load() {
@@ -186,12 +228,17 @@ pub fn load() {
     }
 }
 
+/// Counts at once, but is not saved.
+pub fn try_out(new: Settings) {
+    if let Ok(mut current) = CURRENT.write() {
+        *current = Some(Arc::new(new));
+    }
+}
+
 /// Counts at once. If the file cannot be written, it still counts until she quits.
 pub fn set(new: Settings) {
-    if let Ok(mut current) = CURRENT.write() {
-        *current = Some(Arc::new(new.clone()));
-    }
-    if let Err(e) = fs::write(path(), new.write()) {
+    try_out(new.clone());
+    if let Err(e) = fs::create_dir_all(journal::folder()).and_then(|_| fs::write(path(), new.write())) {
         journal::note(&format!("the settings could not be saved: {e}"));
     }
 }
@@ -211,6 +258,15 @@ pub enum Item {
     RemindAt,
     PowerOff,
     PowerOffAt,
+    Call,
+    Volume,
+    Size,
+    Written,
+    Talk,
+    Strikes,
+    Session,
+    Think,
+    Hidden,
     /// What you want for a site or a program: first the groups, then your own
     Wish(usize),
     /// The hour until which it is banned
@@ -267,7 +323,7 @@ impl Settings {
         if name.len() > 80 || name == ".exe" || name.contains('=') {
             return Err(Refused::Nonsense);
         }
-        let needed = ["explorer.exe", "focus-companion.exe", "applicationframehost.exe", "taskmgr.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "lockapp.exe", "dwm.exe"];
+        let needed = ["explorer.exe", "eyes-on-me.exe", "applicationframehost.exe", "taskmgr.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "lockapp.exe", "dwm.exe"];
         if app && (crate::mood::is_browser(&name) || needed.contains(&name.as_str())) {
             return Err(Refused::Needed);
         }
@@ -303,6 +359,9 @@ impl Settings {
             Item::Report => Some(self.report),
             Item::Remind => Some(self.remind),
             Item::PowerOff => Some(self.power_off),
+            Item::Written => Some(self.written),
+            Item::Talk => Some(self.talk),
+            Item::Hidden => Some(self.hidden),
             _ => None,
         }
     }
@@ -317,6 +376,12 @@ impl Settings {
             Item::ReportAt => clock(self.report_at * 60),
             Item::RemindAt => clock(self.remind_at),
             Item::PowerOffAt => clock(self.power_off_at),
+            Item::Call => format!("My {}", self.call.word()),
+            Item::Volume => if self.volume == 0 { "silent".into() } else { format!("{} %", self.volume) },
+            Item::Size => format!("{} %", self.size),
+            Item::Strikes => if self.strikes == 0 { "never".into() } else { self.strikes.to_string() },
+            Item::Session => format!("{} min", self.session),
+            Item::Think => if self.think == 0 { "not at all".into() } else { format!("{} min", self.think) },
             Item::Wish(which) => self.wish(which).map_or("", Wish::name).into(),
             Item::WishUntil(which) => match self.wish(which) {
                 Some(Wish::Until(hour)) => clock(hour * 60),
@@ -353,6 +418,16 @@ impl Settings {
             Item::ReportAt => new.report_at = step(new.report_at, 1),
             Item::RemindAt => new.remind_at = night(new.remind_at),
             Item::PowerOffAt => new.power_off_at = night(new.power_off_at),
+            Item::Call => new.call = Call::ALL[(new.call as usize + if up { 1 } else { 2 }) % 3],
+            Item::Volume => new.volume = step(new.volume, 10),
+            Item::Size => new.size = step(new.size, 10),
+            Item::Written => new.written = !new.written,
+            Item::Talk => new.talk = !new.talk,
+            // One slip alone is not a habit.
+            Item::Strikes => new.strikes = if up { new.strikes.max(1) + 1 } else if new.strikes <= 2 { 0 } else { new.strikes - 1 },
+            Item::Session => new.session = step(new.session, 5),
+            Item::Think => new.think = step(new.think, 5),
+            Item::Hidden => new.hidden = !new.hidden,
             Item::Wish(which) => {
                 if let Some(wish) = new.wish_mut(which) {
                     *wish = wish.next(up);
@@ -377,6 +452,11 @@ impl Settings {
         self.work.0 = self.work.0.min(self.work.1 - 1);
         self.break_every = self.break_every.clamp(10, 90);
         self.report_at = self.report_at.clamp(12, 23);
+        self.volume = self.volume.min(100);
+        self.size = self.size.clamp(40, 100);
+        self.strikes = if self.strikes == 1 { 2 } else { self.strikes.min(9) };
+        self.session = self.session.clamp(10, 90);
+        self.think = self.think.min(30);
         self.remind_at %= DAY;
         self.power_off_at %= DAY;
         // Never in the middle of the day, whatever the file says
@@ -394,8 +474,9 @@ impl Settings {
         let mut out = String::new();
         let days: Vec<&str> = DAYS.iter().zip(self.days).filter(|d| d.1).map(|d| *d.0).collect();
         let _ = writeln!(out, "days = {}", days.join(" "));
-        let numbers = [("work from", self.work.0), ("work to", self.work.1), ("break every", self.break_every), ("report at", self.report_at), ("remind at", self.remind_at), ("power off at", self.power_off_at)];
-        let switches = [("eye breaks", self.eye_breaks), ("long breaks", self.long_breaks), ("report", self.report), ("remind", self.remind), ("power off", self.power_off)];
+        let numbers = [("work from", self.work.0), ("work to", self.work.1), ("break every", self.break_every), ("report at", self.report_at), ("remind at", self.remind_at), ("power off at", self.power_off_at), ("volume", self.volume), ("size", self.size), ("strikes", self.strikes), ("session", self.session), ("think", self.think)];
+        let switches = [("eye breaks", self.eye_breaks), ("long breaks", self.long_breaks), ("report", self.report), ("remind", self.remind), ("power off", self.power_off), ("written", self.written), ("talk", self.talk), ("hidden", self.hidden)];
+        let _ = writeln!(out, "call = {}", self.call.word());
         numbers.iter().for_each(|(name, n)| { let _ = writeln!(out, "{name} = {n}"); });
         GROUPS.iter().zip(self.groups).for_each(|(g, wish)| { let _ = writeln!(out, "{} = {}", g.0, wish.write()); });
         self.own.iter().for_each(|o| { let _ = writeln!(out, "{} {} = {}", if o.app { "app" } else { "site" }, o.name, o.wish.write()); });
@@ -418,6 +499,15 @@ impl Settings {
                 "report at" => number(&mut s.report_at),
                 "remind at" => number(&mut s.remind_at),
                 "power off at" => number(&mut s.power_off_at),
+                "volume" => number(&mut s.volume),
+                "size" => number(&mut s.size),
+                "strikes" => number(&mut s.strikes),
+                "session" => number(&mut s.session),
+                "think" => number(&mut s.think),
+                "written" => switch(&mut s.written),
+                "talk" => switch(&mut s.talk),
+                "hidden" => switch(&mut s.hidden),
+                "call" => s.call = Call::ALL.into_iter().find(|c| c.word() == value).unwrap_or(s.call),
                 "eye breaks" => switch(&mut s.eye_breaks),
                 "long breaks" => switch(&mut s.long_breaks),
                 "report" => switch(&mut s.report),
@@ -445,7 +535,7 @@ impl Settings {
 mod tests {
     use super::*;
 
-    const ALL: [Item; 15] = [Item::Day(6), Item::WorkFrom, Item::WorkTo, Item::EyeBreaks, Item::LongBreaks, Item::BreakEvery, Item::Report, Item::ReportAt, Item::Remind, Item::RemindAt, Item::PowerOff, Item::PowerOffAt, Item::Wish(3), Item::WishUntil(3), Item::Wish(8)];
+    const ALL: [Item; 24] = [Item::Day(6), Item::WorkFrom, Item::WorkTo, Item::EyeBreaks, Item::LongBreaks, Item::BreakEvery, Item::Report, Item::ReportAt, Item::Remind, Item::RemindAt, Item::PowerOff, Item::PowerOffAt, Item::Call, Item::Volume, Item::Size, Item::Written, Item::Talk, Item::Strikes, Item::Session, Item::Think, Item::Hidden, Item::Wish(3), Item::WishUntil(3), Item::Wish(8)];
 
     #[test]
     fn without_a_file_everything_is_as_agreed() {
@@ -494,6 +584,7 @@ mod tests {
             assert!(s.work.0 < s.work.1 && s.work.1 <= 24, "{s:?}");
             assert!((10..=90).contains(&s.break_every) && (12..=23).contains(&s.report_at), "{s:?}");
             assert!([s.remind_at, s.power_off_at].iter().all(|m| !(5 * 60 + 1..20 * 60).contains(m) && m % 30 == 0), "{s:?}");
+            assert!(s.volume <= 100 && (40..=100).contains(&s.size) && s.strikes != 1 && (10..=90).contains(&s.session) && s.think <= 30, "{s:?}");
             assert_eq!(Settings::read(&s.write()), s);
         }
     }
@@ -538,7 +629,7 @@ mod tests {
         for typed in ["", "   ", ".exe", "a=b", "http://", "\n", "?", "localhost:3000", &"x".repeat(300)] {
             assert_eq!(add(&s, typed), Err(Refused::Nonsense), "{typed:?}");
         }
-        for typed in ["firefox.exe", "Chrome", "explorer.exe", "C:\\Windows\\explorer.exe", "focus-companion.exe"] {
+        for typed in ["firefox.exe", "Chrome", "explorer.exe", "C:\\Windows\\explorer.exe", "eyes-on-me.exe"] {
             assert_eq!(add(&s, typed), Err(Refused::Needed), "{typed}");
         }
         let one = add(&s, "reddit.com").unwrap();

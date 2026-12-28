@@ -63,6 +63,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "eyes-on-me"
+version = "1.0.0"
+dependencies = [
+ "glam",
+ "serde_json",
+ "tiny-skia",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -81,17 +92,6 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "sirocco",
  "zlib-rs",
-]
-
-[[package]]
-name = "focus-companion"
-version = "0.1.0"
-dependencies = [
- "glam",
- "serde_json",
- "tiny-skia",
- "windows",
- "windows-sys",
 ]
 
 [[package]]

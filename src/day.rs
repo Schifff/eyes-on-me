@@ -2,6 +2,7 @@
 //! No Windows calls here, so it is easy to test.
 
 use crate::memory::Trend;
+use crate::settings::Call;
 
 /// This much work in a day is worth full marks. Nobody works twelve hours with full attention.
 const FULL_DAY: f32 = 6.0 * 3600.0;
@@ -91,10 +92,10 @@ impl Grade {
         }
     }
 
-    pub fn stamp(self) -> &'static str {
+    pub fn stamp(self, call: Call) -> &'static str {
         match self {
-            Grade::Star => "MY GOOD BOY",
-            Grade::A => "GOOD BOY",
+            Grade::Star => ["MY GOOD BOY", "MY GOOD GIRL", "ALL MINE"][call as usize],
+            Grade::A => ["GOOD BOY", "GOOD GIRL", "VERY GOOD"][call as usize],
             Grade::B => "DO BETTER",
             Grade::C => "BEHAVE",
             Grade::D => "NOT IMPRESSED",
@@ -109,7 +110,7 @@ impl Grade {
             Grade::A => "You're dismissed. But come here first. That wasn't a question.",
             Grade::B => "Tomorrow you give me one hour more. Say yes.",
             Grade::C => "Tomorrow you behave from the first minute. Understood?",
-            Grade::D => "Tomorrow at eight you start again, and I watch every minute.",
+            Grade::D => "Tomorrow you start again, and I watch every single minute.",
             Grade::Nothing => "Go and rest. Tomorrow you work, and I won't discuss it.",
         }
     }

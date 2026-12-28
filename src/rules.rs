@@ -76,7 +76,7 @@ mod tests {
 
     #[test]
     fn remembers_what_you_said() {
-        let file = std::env::temp_dir().join("focus-companion-rules-test.txt");
+        let file = std::env::temp_dir().join("eyes-on-me-rules-test.txt");
         let _ = fs::remove_file(&file);
         let mut r = Rules::load(&file);
         assert_eq!(r, Rules::default());

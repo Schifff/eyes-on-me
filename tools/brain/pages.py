@@ -3,7 +3,7 @@ Used to train and, above all, to measure how often a harmless page would be clos
 import gzip, json, pathlib, re, time, urllib.error, urllib.parse, urllib.request
 
 def get(url):
-    request = urllib.request.Request(url, headers={"User-Agent": "focus-companion-training/1.0", "Accept-Encoding": "gzip"})
+    request = urllib.request.Request(url, headers={"User-Agent": "eyes-on-me-training/1.0", "Accept-Encoding": "gzip"})
     try:
         raw = urllib.request.urlopen(request, timeout=20).read()
     except urllib.error.HTTPError as e:

@@ -7,12 +7,19 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 const FULL: u64 = 1 << 20;
 
 /// Her files are in the home folder rather than AppData, so a copy started from a packaged app sees the same ones.
+pub fn folder() -> PathBuf {
+    std::env::home_dir().unwrap_or_default().join(".eyes-on-me")
+}
+
+/// Everything she writes there. The old half of the diary has a name of its own.
+pub const ALL_FILES: [&str; 9] = ["save", "day", "history", "stamina", "rules", "settings", "log", "trace", "pace"];
+
 pub fn file(name: &str) -> PathBuf {
-    std::env::home_dir().unwrap_or_default().join(format!(".focus-companion{name}.txt"))
+    folder().join(format!("{name}.txt"))
 }
 
 pub fn path() -> PathBuf {
-    file("-log")
+    file("log")
 }
 
 pub fn note(text: &str) {
@@ -28,6 +35,9 @@ fn write(path: &Path, when: &str, text: &str) -> std::io::Result<()> {
         fs::rename(path, path.with_extension("old.txt"))?;
     }
     let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(400).collect();
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
     // One write per line, so that two programs cannot mix their lines.
     fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(format!("{when}  {text}\r\n").as_bytes())
 }
@@ -39,7 +49,7 @@ pub fn trace(what: impl FnOnce() -> String) {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("TEST_TRACE").is_some());
     if *ON {
         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis() % 1_000_000);
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(file("-trace")) {
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(file("trace")) {
             let _ = writeln!(f, "{ms} {}", what());
         }
     }
@@ -84,7 +94,7 @@ mod tests {
 
     #[test]
     fn keeps_one_line_per_note_and_does_not_grow_forever() {
-        let path = std::env::temp_dir().join("focus-companion-journal-test.txt");
+        let path = std::env::temp_dir().join("eyes-on-me-journal-test.txt");
         let old = path.with_extension("old.txt");
         let (_, _) = (fs::remove_file(&path), fs::remove_file(&old));
         write(&path, "T", "closed \"a\nb\r\"").unwrap();

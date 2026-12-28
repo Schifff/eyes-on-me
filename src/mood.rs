@@ -1,7 +1,7 @@
 //! What you are doing, and how she feels about it. No Windows calls here, so it is easy to test.
 
 
-use crate::settings::{self, Group, When};
+use crate::settings::{self, Call, Group, When};
 
 /// Trust is measured in seconds of work: 30 minutes makes her proud.
 const PROUD: i32 = 30 * 60;
@@ -12,7 +12,10 @@ const PENALTY: i32 = 10;
 /// Every time she has to close something costs this many.
 const CAUGHT: i32 = 60;
 /// A focus session is 25 minutes of real work.
-pub const SESSION: u32 = 25 * 60;
+/// Seconds of work until she is proud of you
+pub fn session() -> u32 {
+    settings::get().session as u32 * 60
+}
 const IDLE_SECS: u32 = crate::memory::AWAY_SECS;
 
 /// Switch this on to bring back coins: earning them, and the shop in her menu. Nothing else has to change.
@@ -243,8 +246,10 @@ pub const CLOSED: [&str; 4] = [
 pub const ENOUGH_FEED: [&str; 1] = ["Enough scrolling. If you need something to look at, look up."];
 pub const CANNOT_CLOSE: &str = "I can't close this one. So you will. Be a good boy.";
 pub const RULE_LEARNED: &str = "Fine. I allow this one. Don't get used to it.";
-pub const THINK_ABOUT_IT: &str = "Leaving me? Cute. Think for 5 minutes, then ask nicely.";
+pub const THINK_ABOUT_IT: &str = "Leaving me? Cute. Think about it first, then ask nicely.";
 pub const NOT_PRIVATE: &str = "Careful. Screen shares can see me on this computer!";
+/// The very first time, before you have worked a single second for her
+pub const INTRODUCTION: &str = "I'm Vexie. From now on, your eyes belong on me.";
 pub const HELLO: &str = "There you are. I was getting bored without you. Let's work.";
 pub const NEW_DANCE: &str = "A new dance? Watch closely. And close your mouth, darling.";
 pub const BREAK_ESCAPED: &str = "Running away from me? You have 5 minutes. I'll find you.";
@@ -312,13 +317,13 @@ impl Companion {
 
     /// You were not there, so this work does not count. A session that is over stays over, or it would be praised twice.
     pub fn take_back(&mut self, secs: u32) {
-        self.worked -= secs.min(self.worked % SESSION);
+        self.worked -= secs.min(self.worked % session());
     }
 
     /// Call after `tick`. Pays a surprise bonus if this second completed a focus session.
     /// Bonuses are only ever extra: you cannot lose coins or pay for another try.
     pub fn finish_session(&mut self, worked_before: u32, luck: u32) -> Option<&'static str> {
-        if self.worked == worked_before || self.worked % SESSION != 0 || self.trust < 0 {
+        if self.worked == worked_before || self.worked % session() != 0 || self.trust < 0 {
             return None;
         }
         let &(_, praise, bonus) = SESSION_PRAISE.iter().find(|p| luck % 100 < p.0)?;
@@ -393,6 +398,32 @@ pub enum Tone {
     Disappointed,
 }
 
+/// Lines that speak to a man, and the same for a woman and for anybody. All of them are recorded.
+const FOR_HER_AND_ANYBODY: [(&str, &str, &str); 12] = [
+    ("Good boy. See how easy it is to do as I say?", "Good girl. See how easy it is to do as I say?", "Good. See how easy it is to do as I say?"),
+    ("You're so handsome when you do as you're told.", "You're so pretty when you do as you're told.", "You're so cute when you do as you're told."),
+    ("YouTube? It had better be a lecture, handsome.", "YouTube? It had better be a lecture, gorgeous.", "YouTube? It had better be a lecture, darling."),
+    ("Nice try, handsome. Closed.", "Nice try, gorgeous. Closed.", "Nice try, darling. Closed."),
+    ("Watch something clever. I like my men smart.", "Watch something clever. I like my girls smart.", "Watch something clever. I like my company smart."),
+    ("Session done. Good boy. You may look at me now.", "Session done. Good girl. You may look at me now.", "Session done. Well done. You may look at me now."),
+    ("I can't close this one. So you will. Be a good boy.", "I can't close this one. So you will. Be a good girl.", "I can't close this one. So you will. Be good for me."),
+    ("Perfect. You do everything I say, and you like it. Good boy.", "Perfect. You do everything I say, and you like it. Good girl.", "Perfect. You do everything I say, and you like it. I noticed."),
+    ("There he is. Good boy. I knew who's in charge here.", "There she is. Good girl. I knew who's in charge here.", "There you are. Very good. I knew who's in charge here."),
+    ("Perfect. Exactly as I told you to. That's my good boy.", "Perfect. Exactly as I told you to. That's my good girl.", "Perfect. Exactly as I told you to. That's my darling."),
+    ("Good boy. You did as you were told. Keep it that way.", "Good girl. You did as you were told. Keep it that way.", "Very good. You did as you were told. Keep it that way."),
+    ("That's my man.", "That's my girl.", "That's my darling."),
+];
+
+/// The line as it fits you.
+pub fn for_you(line: &str, call: Call) -> &str {
+    let fits = FOR_HER_AND_ANYBODY.iter().find(|l| l.0 == line);
+    match (call, fits) {
+        (Call::Girl, Some(l)) => l.1,
+        (Call::Darling, Some(l)) => l.2,
+        _ => line,
+    }
+}
+
 #[cfg(test)]
 fn tone(mood: Mood) -> Tone {
     match mood {
@@ -428,6 +459,7 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
     all.extend([
         (CANNOT_CLOSE, Tone::Annoyed),
         (RULE_LEARNED, Tone::Calm),
+        (INTRODUCTION, Tone::Proud),
         (HELLO, Tone::Calm),
         (THINK_ABOUT_IT, Tone::Disappointed),
         (NOT_PRIVATE, Tone::Calm),
@@ -441,6 +473,8 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
     all.extend([(sprint::START, Tone::Angry), (sprint::HALFWAY, Tone::Proud), (sprint::FINISHED, Tone::Proud)]);
     all.extend(crate::day::lines());
     all.extend(ENOUGH_FEED.map(|l| (l, Tone::Annoyed)));
+    let others: Vec<_> = all.iter().filter_map(|(line, tone)| FOR_HER_AND_ANYBODY.iter().find(|l| l.0 == *line).map(|l| [(l.1, *tone), (l.2, *tone)])).flatten().collect();
+    all.extend(others);
     let mut seen = std::collections::HashSet::new();
     all.retain(|l| seen.insert(l.0));
     all
@@ -496,6 +530,22 @@ mod tests {
     use super::*;
 
     /// The voice spells such words letter by letter: "em em em".
+    /// Whoever is not called a boy must never hear that she thinks so.
+    #[test]
+    fn speaks_to_everybody_as_they_like() {
+        for (line, _) in all_lines() {
+            let words = |l: &str| l.to_lowercase().split(|c: char| !c.is_alphabetic()).map(String::from).collect::<Vec<_>>();
+            for call in [Call::Girl, Call::Darling] {
+                let said = for_you(line, call);
+                let of_a_man = ["boy", "man", "men", "handsome", "he", "him"];
+                let is_translation = FOR_HER_AND_ANYBODY.iter().any(|l| l.0 == line);
+                assert!(is_translation || !words(line).iter().any(|w| of_a_man.contains(&w.as_str())), "{line}");
+                assert!(!words(said).iter().any(|w| of_a_man.contains(&w.as_str())), "{said}");
+            }
+            assert_eq!(for_you(line, Call::Boy), line);
+        }
+    }
+
     #[test]
     fn says_only_real_words() {
         for (line, _) in all_lines() {
@@ -644,7 +694,7 @@ mod tests {
     fn sessions_pay_a_bonus_once() {
         let mut her = Companion::default();
         let mut bonuses = 0;
-        for _ in 0..SESSION * 2 {
+        for _ in 0..session() * 2 {
             let before = her.worked;
             her.tick(Activity::Work, 9, 0);
             bonuses += her.finish_session(before, 0).is_some() as u32;

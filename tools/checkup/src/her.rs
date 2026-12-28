@@ -17,28 +17,25 @@ impl Her {
     pub fn start(root: &Path, day: &str, env: &[(&str, &str)]) -> Result<Her, String> {
         let home = root.join("target/checkup/home");
         fs::create_dir_all(&home).map_err(|e| e.to_string())?;
-        for old in fs::read_dir(&home).into_iter().flatten().flatten() {
-            if old.file_name().to_string_lossy().starts_with(".focus-companion") {
-                let _ = fs::remove_file(old.path());
-            }
-        }
-        let _ = fs::write(home.join(".focus-companion.txt"), "0 0 0 0 0");
+        let _ = fs::remove_dir_all(home.join(".eyes-on-me"));
+        fs::create_dir_all(home.join(".eyes-on-me")).map_err(|e| e.to_string())?;
+        let _ = fs::write(home.join(".eyes-on-me/save.txt"), "0 0 0 0 0");
         if !day.is_empty() {
             let [y, m, d, ..] = pc::now();
-            let _ = fs::write(home.join(".focus-companion-day.txt"), format!("{y}{m:02}{d:02} {day}"));
+            let _ = fs::write(home.join(".eyes-on-me/day.txt"), format!("{y}{m:02}{d:02} {day}"));
         }
         if let Some((_, settings)) = env.iter().find(|e| e.0 == "SETTINGS") {
-            let _ = fs::write(home.join(".focus-companion-settings.txt"), settings);
+            let _ = fs::write(home.join(".eyes-on-me/settings.txt"), settings);
         }
-        let mut her = Command::new(root.join("target/debug/focus-companion.exe"));
+        let mut her = Command::new(root.join("target/debug/eyes-on-me.exe"));
         her.env("USERPROFILE", &home).envs(env.iter().copied()).stdout(Stdio::null()).stderr(Stdio::null());
         let child = her.spawn().map_err(|e| format!("she cannot be started: {e}"))?;
         let mut her = Her { child, home, window: 0, visible_after: Duration::ZERO };
         let pid = her.pid();
         let mut window = 0;
         let seen = pc::wait(Duration::from_secs(15), || {
-            window = pc::windows("FocusCompanion").into_iter().find(|&w| pc::process_of(w) == pid && pc::is_visible(w)).unwrap_or(0);
-            window != 0 && (pc::size(window).0 > 50 || pc::windows("FocusCompanionLight").into_iter().any(|w| pc::process_of(w) == pid && pc::title(w) == "Stage" && pc::is_visible(w)))
+            window = pc::windows("EyesOnMe").into_iter().find(|&w| pc::process_of(w) == pid && pc::is_visible(w)).unwrap_or(0);
+            window != 0 && (pc::size(window).0 > 50 || pc::windows("EyesOnMeLight").into_iter().any(|w| pc::process_of(w) == pid && pc::title(w) == "Stage" && pc::is_visible(w)))
         });
         her.window = window;
         her.visible_after = seen.ok_or("she did not appear within 15 s")?;
@@ -51,7 +48,7 @@ impl Her {
 
     /// Her diary, without titles of pages: windows of yours may be among them.
     pub fn diary(&self) -> Vec<String> {
-        let text = fs::read(self.home.join(".focus-companion-log.txt")).unwrap_or_default();
+        let text = fs::read(self.home.join(".eyes-on-me/log.txt")).unwrap_or_default();
         String::from_utf8_lossy(&text).lines().filter_map(|l| l.get(21..)).map(|l| l.split(" | ").next().unwrap_or(l).to_string()).collect()
     }
 
@@ -60,11 +57,11 @@ impl Her {
     }
 
     pub fn settings(&self) -> String {
-        fs::read_to_string(self.home.join(".focus-companion-settings.txt")).unwrap_or_default()
+        fs::read_to_string(self.home.join(".eyes-on-me/settings.txt")).unwrap_or_default()
     }
 
     pub fn day(&self) -> String {
-        fs::read_to_string(self.home.join(".focus-companion-day.txt")).unwrap_or_default()
+        fs::read_to_string(self.home.join(".eyes-on-me/day.txt")).unwrap_or_default()
     }
 
     /// One of her other windows: the light, the report and so on.
@@ -104,11 +101,11 @@ impl Drop for Her {
 
 /// Asks the installed copy to go. True if there was one, so that it can be started again.
 pub fn send_yours_away() -> Result<bool, String> {
-    let yours = pc::windows("FocusCompanion");
+    let yours = pc::windows("EyesOnMe");
     if yours.is_empty() {
         return Ok(false);
     }
     yours.iter().for_each(|&w| pc::ask_to_close(w));
-    let gone = pc::wait(Duration::from_secs(8), || !pc::is_running("focus-companion.exe"));
+    let gone = pc::wait(Duration::from_secs(8), || !pc::is_running("eyes-on-me.exe"));
     gone.map(|_| true).ok_or("Your copy of her is still running. Quit her from the tray icon first.".into())
 }

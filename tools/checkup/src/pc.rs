@@ -38,6 +38,18 @@ pub fn windows(class: &str) -> Vec<Window> {
     all
 }
 
+/// Every window that you could see
+pub fn all_visible() -> Vec<Window> {
+    unsafe extern "system" fn each(window: HWND, list: LPARAM) -> i32 {
+        (*(list as *mut Vec<Window>)).push(window as Window);
+        1
+    }
+    let mut all: Vec<Window> = Vec::new();
+    unsafe { EnumWindows(Some(each), &mut all as *mut _ as LPARAM) };
+    all.retain(|&w| is_visible(w));
+    all
+}
+
 fn class_of(window: Window) -> String {
     let mut buf = [0u16; 64];
     let len = unsafe { GetClassNameW(window as HWND, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
@@ -109,6 +121,11 @@ pub fn ask_to_close(window: Window) {
 /// Asks her to open the settings, as her menu does.
 pub fn open_settings(her: Window) {
     unsafe { PostMessageW(her as HWND, WM_APP + 3, 0, 0) };
+}
+
+/// Picks something in her menu. Only test builds listen to that.
+pub fn pick(her: Window, item: usize) {
+    unsafe { PostMessageW(her as HWND, WM_APP + 4, item, 0) };
 }
 
 pub fn key(window: Window, key: u16) {

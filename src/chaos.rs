@@ -181,7 +181,7 @@ fn any_day_with_the_coach() {
         let mut sprint = 0u32;
         for t in 0..20_000u64 {
             if dice.roll(400) == 0 {
-                c.strike(t);
+                c.strike(t, 3);
             }
             if dice.roll(900) == 0 {
                 c.forgive();

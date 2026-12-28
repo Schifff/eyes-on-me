@@ -2,7 +2,7 @@
 //! Quitting from her menu ends both. Also starts her together with Windows.
 
 use crate::journal;
-use std::{process::Command, ptr::null_mut, time::{Duration, Instant}};
+use std::{path::Path, process::Command, ptr::null_mut, time::{Duration, Instant}};
 use windows_sys::{core::w, Win32::{Foundation::ERROR_SUCCESS, System::Registry::*}};
 
 /// The keeper starts the program itself again with this word.
@@ -37,7 +37,7 @@ fn may_try_again(falls: &mut Vec<Instant>, now: Instant) -> bool {
 }
 
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const NAME: *const u16 = w!("FocusCompanion");
+const NAME: *const u16 = if cfg!(debug_assertions) { w!("EyesOnMe-test") } else { w!("EyesOnMe") };
 
 /// What is written in the list of programs that Windows starts. Empty means you switched it off.
 fn start_entry() -> Option<String> {
@@ -52,13 +52,22 @@ pub fn starts_with_windows() -> bool {
 }
 
 pub fn start_with_windows(on: bool) {
-    let command = match std::env::current_exe() {
-        Ok(program) if on => format!("\"{}\"", program.display()),
-        _ => String::new(),
-    };
+    if let Ok(program) = std::env::current_exe() {
+        start_program(&program, on);
+    }
+}
+
+/// Off is written down as well, so that she remembers it.
+pub fn start_program(program: &Path, on: bool) {
+    let command = if on { format!("\"{}\"", program.display()) } else { String::new() };
     let wide: Vec<u16> = command.encode_utf16().chain([0]).collect();
     let done = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ, wide.as_ptr() as _, wide.len() as u32 * 2) };
     journal::note(&format!("starting with Windows: {}", if done != ERROR_SUCCESS { "could not be changed" } else if on { "on" } else { "off" }));
+}
+
+/// When she is taken away again
+pub fn forget_start() {
+    unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME) };
 }
 
 /// On from the first start, until you switch it off. Follows the program when it is moved.
@@ -77,8 +86,9 @@ pub struct Leaving {
 }
 
 /// How long she makes you wait, and how long your request then stays valid.
+#[cfg(test)]
 pub const THINK_MS: u64 = 5 * 60 * 1000;
-const VALID_MS: u64 = 30 * 60 * 1000;
+const VALID_MS: u64 = 60 * 60 * 1000;
 
 #[derive(PartialEq, Debug)]
 pub enum Reply {
@@ -88,24 +98,24 @@ pub enum Reply {
 }
 
 impl Leaving {
-    pub fn ask(&mut self, now: u64, working_hours: bool) -> Reply {
-        if !working_hours {
+    pub fn ask(&mut self, now: u64, working_hours: bool, think: u64) -> Reply {
+        if !working_hours || think == 0 {
             return Reply::Go;
         }
-        match self.waiting(now) {
+        match self.waiting(now, think) {
             Some(0) => Reply::Go,
             Some(left) => Reply::Wait(left),
             None => {
                 self.asked = Some(now);
-                Reply::Wait(THINK_MS)
+                Reply::Wait(think)
             }
         }
     }
 
     /// Milliseconds left to wait. None if you have not asked, or changed your mind long ago.
-    pub fn waiting(&self, now: u64) -> Option<u64> {
+    pub fn waiting(&self, now: u64, think: u64) -> Option<u64> {
         let passed = now - self.asked?;
-        (passed <= VALID_MS).then(|| THINK_MS.saturating_sub(passed))
+        (passed <= VALID_MS).then(|| think.saturating_sub(passed))
     }
 }
 
@@ -127,13 +137,13 @@ mod tests {
     #[test]
     fn quitting_needs_a_second_thought() {
         let mut l = Leaving::default();
-        assert_eq!(l.ask(0, false), Reply::Go);
-        assert_eq!(l.waiting(0), None);
-        assert_eq!(l.ask(1_000, true), Reply::Wait(THINK_MS));
-        assert_eq!(l.ask(61_000, true), Reply::Wait(THINK_MS - 60_000));
-        assert_eq!(l.ask(1_000 + THINK_MS, true), Reply::Go);
+        assert_eq!(l.ask(0, false, THINK_MS), Reply::Go);
+        assert_eq!(l.waiting(0, THINK_MS), None);
+        assert_eq!(l.ask(1_000, true, THINK_MS), Reply::Wait(THINK_MS));
+        assert_eq!(l.ask(61_000, true, THINK_MS), Reply::Wait(THINK_MS - 60_000));
+        assert_eq!(l.ask(1_000 + THINK_MS, true, THINK_MS), Reply::Go);
         // Much later it is a new request.
-        assert_eq!(l.ask(1_000 + VALID_MS + 1, true), Reply::Wait(THINK_MS));
-        assert_eq!(l.ask(1_000 + VALID_MS + 2, false), Reply::Go, "evenings are free");
+        assert_eq!(l.ask(1_000 + VALID_MS + 1, true, THINK_MS), Reply::Wait(THINK_MS));
+        assert_eq!(l.ask(1_000 + VALID_MS + 2, false, THINK_MS), Reply::Go, "evenings are free");
     }
 }

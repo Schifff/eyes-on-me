@@ -28,11 +28,13 @@ const MOST_GRAPHICS: f64 = 25.0;
 const MOST_DIFFERENT: usize = 600;
 
 type Part = (&'static str, fn(&mut Report, &Path));
-const PARTS: [Part; 13] = [
+const PARTS: [Part; 15] = [
     ("code", code),
     ("pictures", pictures),
     ("sound", sound),
     ("start", start),
+    ("setup", setup),
+    ("menu", menu),
     ("apps", apps),
     ("tabs", tabs),
     ("hidden", hidden),
@@ -101,7 +103,9 @@ fn main() {
         eprintln!("The report cannot be written: {e}");
     }
     if yours {
-        let _ = Command::new(root.join("app/focus-companion.exe")).spawn();
+        // Without an output of ours, or whoever reads that would wait until she quits.
+        let nothing = std::process::Stdio::null;
+        let _ = Command::new(root.join("app/eyes-on-me.exe")).stdin(nothing()).stdout(nothing()).stderr(nothing()).spawn();
     }
     println!("\n{}\nReport: {}", report.summary(), path.display());
     std::process::exit(report.failed() as i32);
@@ -226,8 +230,8 @@ fn start(report: &mut Report, root: &Path) {
     // The keeper starts her again if she is killed.
     twice(report, "start", "comes back when she is killed", || {
         let home = root.join("target/checkup/home");
-        let mut keeper = Command::new(root.join("target/debug/focus-companion.exe")).arg("--keep").env("USERPROFILE", home).env("TEST_HOUR", "12").spawn().map_err(|e| e.to_string())?;
-        let hers = |not: u32| pc::windows("FocusCompanion").into_iter().find(|&w| pc::is_visible(w) && pc::process_of(w) != not);
+        let mut keeper = Command::new(root.join("target/debug/eyes-on-me.exe")).arg("--keep").env("USERPROFILE", home).env("TEST_HOUR", "12").spawn().map_err(|e| e.to_string())?;
+        let hers = |not: u32| pc::windows("EyesOnMe").into_iter().find(|&w| pc::is_visible(w) && pc::process_of(w) != not);
         let result = (|| {
             pc::wait(Duration::from_secs(10), || hers(0).is_some()).ok_or("she did not appear")?;
             let first = hers(0).map(pc::process_of).unwrap_or(0);
@@ -243,6 +247,122 @@ fn start(report: &mut Report, root: &Path) {
         let _ = keeper.wait();
         result
     });
+}
+
+const RETURN: u16 = 13;
+const ESCAPE: u16 = 27;
+const UP: u16 = 38;
+const TAB: u16 = 9;
+const SPACE: u16 = 32;
+
+/// The setup, as somebody sees it who gets her for the first time: all questions, moving in, and moving out again.
+/// Everything happens in folders of the checkup, and in entries of Windows that end in -test.
+fn setup(report: &mut Report, root: &Path) {
+    let home = root.join("target/checkup/new home");
+    let _ = std::fs::remove_dir_all(&home);
+    let (local, roaming) = (home.join("local"), home.join("roaming"));
+    let program = local.join("Programs/Eyes on Me/eyes-on-me.exe");
+    let link = roaming.join("Microsoft/Windows/Start Menu/Programs/Eyes on Me.lnk");
+    let settings = home.join(".eyes-on-me/settings.txt");
+    let file = home.join("EyesOnMe-Setup.exe");
+    let ready = std::fs::create_dir_all(link.parent().unwrap_or(&home)).and_then(|_| std::fs::create_dir_all(&local)).and_then(|_| std::fs::copy(root.join("target/debug/eyes-on-me.exe"), &file));
+    if let Err(e) = ready {
+        return report.check("setup", "a new home can be made", false, e.to_string());
+    }
+    let run = |program: &Path, word: &str| {
+        let mut c = Command::new(program);
+        c.env("USERPROFILE", &home).env("LOCALAPPDATA", &local).env("APPDATA", &roaming).env("TEST_HOUR", "12").env("TEST_CALM", "1");
+        if !word.is_empty() {
+            c.arg(word);
+        }
+        c.spawn()
+    };
+    let window_of = |pid: u32| pc::windows("EyesOnMeSettings").into_iter().find(|&w| pc::process_of(w) == pid && pc::is_visible(w));
+    let entry = |name: &str| Command::new("reg").args(["query", name]).args(if name.ends_with("Run") { vec!["/v", "EyesOnMe-test"] } else { vec![] }).output().is_ok_and(|o| o.status.success());
+    const LIST: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\EyesOnMe-test";
+    const RUN: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+    // What an interrupted try may have left
+    let _ = Command::new("reg").args(["delete", LIST, "/f"]).output();
+    // Somebody who changes their mind
+    if let Ok(mut asked) = run(&file, "") {
+        let opens = pc::wait(Duration::from_secs(8), || window_of(asked.id()).is_some());
+        report.check("setup", "a file called Setup begins with her questions", opens.is_some(), opens.map_or("not within 8 s".into(), |t| format!("after {} ms", t.as_millis())));
+        if let Some(window) = window_of(asked.id()) {
+            pc::key(window, RETURN);
+            pc::key(window, ESCAPE);
+        }
+        let ends = pc::wait(Duration::from_secs(5), || matches!(asked.try_wait(), Ok(Some(_))));
+        let _ = asked.kill();
+        report.check("setup", "closing the questions leaves nothing behind", ends.is_some() && !program.exists() && !settings.exists() && !entry(LIST), "");
+    }
+    // Somebody who takes Monday off and says yes to everything else
+    let Ok(mut asked) = run(&file, "") else { return report.check("setup", "the setup starts", false, "") };
+    pc::wait(Duration::from_secs(8), || window_of(asked.id()).is_some());
+    if let Some(window) = window_of(asked.id()) {
+        pc::key(window, RETURN);
+        [TAB, SPACE, UP, RETURN, RETURN, RETURN].into_iter().for_each(|k| pc::key(window, k));
+        report.check("setup", "nothing is installed before the last answer", !program.exists() && !settings.exists(), "");
+        pc::key(window, RETURN);
+    }
+    let there = pc::wait(Duration::from_secs(20), || matches!(asked.try_wait(), Ok(Some(_))) && program.exists());
+    let _ = asked.kill();
+    report.check("setup", "she moves in", there.is_some(), there.map_or("not within 20 s".into(), |t| format!("after {} ms", t.as_millis())));
+    let saved = std::fs::read_to_string(&settings).unwrap_or_default();
+    report.check("setup", "she remembers your answers", saved.starts_with("days = Tue Wed Thu Fri Sat Sun"), saved.lines().next().unwrap_or("no settings").to_string());
+    report.check("setup", "she is in the start menu", link.exists(), "");
+    report.check("setup", "Windows lists her, and starts her", entry(LIST) && entry(RUN), "");
+    let here = || pc::windows("EyesOnMe").into_iter().find(|&w| pc::is_visible(w));
+    let runs = pc::wait(Duration::from_secs(10), || here().is_some());
+    report.check("setup", "she runs from her new place", runs.is_some(), "");
+    std::thread::sleep(Duration::from_secs(2));
+    // An update is the same file once more, while she is away
+    here().into_iter().for_each(pc::ask_to_close);
+    let gone = pc::wait(Duration::from_secs(8), || !pc::is_running("eyes-on-me.exe"));
+    report.check("setup", "she goes when she is asked to", gone.is_some(), "");
+    let out = run(&program, "--uninstall-now").and_then(|mut c| c.wait());
+    let clean = out.is_ok_and(|s| s.success()) && !program.exists() && !link.exists() && !home.join(".eyes-on-me").exists() && !entry(LIST) && !entry(RUN);
+    report.check("setup", "she takes everything with her when she goes", clean, format!("program {}, link {}, diary {}, list {}, start {}", program.exists(), link.exists(), home.join(".eyes-on-me").exists(), entry(LIST), entry(RUN)));
+    let empty = || std::fs::read_dir(local.join("Programs")).map_or(true, |mut d| d.next().is_none());
+    report.check("setup", "not even an old file is left", pc::wait(Duration::from_secs(12), empty).is_some(), "");
+}
+
+/// Everything in her menu, one after the other. None of it may make her fall over.
+fn menu(report: &mut Report, root: &Path) {
+    const DIARY: usize = 7;
+    let items = [("hide her", 2), ("show her", 3), ("is for work", 4), ("distracts me", 5), ("more minutes", 8), ("how was I today", 9), ("the first dance", 100), ("another dance", 101)];
+    with_her(report, "menu", root, "21000 0 6 5 0 0 1", &[NOON, CALM], |report, her| {
+        // The diary is a file, and Windows opens it with whatever program you have for that. On the first day it does not
+        // even exist, so that is what is tried here. The program may use a window that is open already.
+        let now = || pc::all_visible().into_iter().map(|w| (w, pc::title(w))).collect::<Vec<_>>();
+        let before = now();
+        let shows = |(w, title): &(pc::Window, String)| title.to_lowercase().contains("log") && !before.contains(&(*w, title.clone()));
+        for _ in 0..3 {
+            pc::pick(her.window, DIARY);
+        }
+        let opened = pc::wait(Duration::from_secs(12), || now().iter().any(shows));
+        std::thread::sleep(Duration::from_secs(2));
+        report.check("menu", "her diary opens", opened.is_some(), opened.map_or(format!("no window with it within 12 s; {:?}", her.diary().last()), |t| format!("after {} ms", t.as_millis())));
+        report.check("menu", "she stays when her diary opens", her.is_alive() && !her.wrote("crashed"), "");
+        now().iter().filter(|w| shows(w) && !before.iter().any(|b| b.0 == w.0)).for_each(|w| pc::ask_to_close(w.0));
+        for (name, item) in items {
+            pc::pick(her.window, item);
+            std::thread::sleep(Duration::from_millis(700));
+            report.check("menu", format!("she stays after: {name}"), her.is_alive() && !her.wrote("crashed"), "");
+        }
+        pc::pick(her.window, 1);
+        std::thread::sleep(Duration::from_millis(800));
+        report.check("menu", "quitting in working hours needs a second thought", her.is_alive() && her.wrote("you asked to quit"), "");
+    });
+    match Her::start(root, "21000 0 6 5 0 0 1", &[NOON, CALM, ("SETTINGS", "think = 0\n")]) {
+        Ok(mut her) => {
+            std::thread::sleep(Duration::from_secs(1));
+            pc::pick(her.window, 1);
+            let gone = pc::wait(Duration::from_secs(5), || !her.is_alive());
+            report.check("menu", "she lets you go at once if you want that", gone.is_some() && !her.wrote("crashed"), "");
+        }
+        Err(why) => report.check("menu", "starts", false, why),
+    }
 }
 
 /// Whether a program with this name is closed. `None` if yours is running: she would close that one too.
@@ -371,7 +491,7 @@ fn hidden(report: &mut Report, root: &Path) {
     if bad < 3 {
         return report.add("hidden", "banned tabs in the background", Outcome::Skipped, format!("only {bad} of the pages could be loaded"));
     }
-    // If something fails here, target/checkup/home/.focus-companion-trace.txt tells what she saw.
+    // If something fails here, target/checkup/home/.eyes-on-me/trace.txt tells what she saw.
     with_her(report, "hidden", root, "", &[NOON, CALM, ("TEST_TRACE", "1")], |report, _| {
         pc::to_front(window);
         let (mut away, mut last) = (Duration::ZERO, Instant::now());
@@ -416,13 +536,13 @@ fn settings(report: &mut Report, root: &Path) {
         check_app(report, "settings", &plain, "LucasR.exe", false, " (chess) on a free day");
     });
     with_her(report, "settings", root, "21000 0 6 5 0 0 0", &[("TEST_HOUR", "20"), CALM, ("SETTINGS", &free)], |report, her| {
-        let comes = pc::wait(Duration::from_secs(8), || { pc::nudge(); her.shows("FocusCompanionLight", "Report") });
+        let comes = pc::wait(Duration::from_secs(8), || { pc::nudge(); her.shows("EyesOnMeLight", "Report") });
         report.check("settings", "no report on a free day", comes.is_none(), "");
     });
     let late = "work from = 10\nwork to = 22\nchess = until 12\nreport at = 17\n";
     with_her(report, "settings", root, "0 0 0 0 0 0 1", &[("TEST_HOUR", "9"), CALM, ("SETTINGS", late)], |report, _| check_app(report, "settings", &plain, "Discord.exe", false, " at 9:00, when you work from 10:00"));
     with_her(report, "settings", root, "21000 0 6 5 0 0 0", &[("TEST_HOUR", "17"), CALM, ("SETTINGS", late)], |report, her| {
-        let comes = pc::wait(Duration::from_secs(15), || { pc::nudge(); her.shows("FocusCompanionLight", "Report") });
+        let comes = pc::wait(Duration::from_secs(15), || { pc::nudge(); her.shows("EyesOnMeLight", "Report") });
         report.check("settings", "her report comes at the hour you chose", comes.is_some(), "17:00");
     });
     with_her(report, "settings", root, "0 0 0 0 0 0 1", &[("TEST_HOUR", "21"), CALM, ("SETTINGS", late)], |report, _| {
@@ -460,23 +580,42 @@ fn settings(report: &mut Report, root: &Path) {
         let begins = pc::wait(Duration::from_secs(6), || her.wrote("break: "));
         report.check("settings", "no break when both are switched off", begins.is_none(), "");
     });
+    with_her(report, "settings", root, "", &[NOON, ("SETTINGS", "strikes = 2\n")], |report, her| {
+        ["Discord.exe", "LucasR.exe"].into_iter().for_each(|exe| { let _ = try_app(&plain, exe, true); });
+        report.check("settings", "two slips are enough, if you want that", pc::wait(Duration::from_secs(3), || her.wrote("a sprint begins")).is_some(), "");
+    });
+    with_her(report, "settings", root, "", &[NOON, ("SETTINGS", "strikes = 0\n")], |report, her| {
+        ["Discord.exe", "LucasR.exe", "DiscordPTB.exe", "DiscordCanary.exe"].into_iter().for_each(|exe| { let _ = try_app(&plain, exe, true); });
+        report.check("settings", "no sprint at all, if you want that", pc::wait(Duration::from_secs(2), || her.wrote("a sprint begins")).is_none(), "");
+    });
+    // Written words are in her own window, which is empty otherwise.
+    for (name, text, expected) in [("written = on\n", "her words are written beside her, if you want that", true), ("written = off\nvolume = 0\n", "her words are written when you have silenced her", true)] {
+        with_her(report, "settings", root, "", &[NOON, CALM, ("SETTINGS", name)], |report, her| {
+            let seen = pc::wait(Duration::from_secs(5), || pc::size(her.window).0 > 100);
+            report.check("settings", text, seen.is_some() == expected, format!("{:?}", pc::size(her.window)));
+        });
+    }
+    let mut hair = Vec::new();
+    for size in ["size = 50\n", "size = 80\n", "size = 100\n"] {
+        with_her(report, "settings", root, "", &[NOON, CALM, ("SETTINGS", size)], |_, _| {
+            std::thread::sleep(Duration::from_millis(2_500));
+            hair.push(pc::red_hair(true));
+        });
+    }
+    report.check("settings", "she is as large as you want her", hair.len() == 3 && hair[0] > 3_000 && hair[0] * 2 < hair[1] && hair[1] * 5 < hair[2] * 4, format!("points of her hair at 50, 80 and 100 %: {hair:?}"));
     // The window itself, with the keyboard
     with_her(report, "settings", root, "", &[NOON, CALM], |report, her| {
-        const TAB: u16 = 9;
-        const SPACE: u16 = 32;
-        const RETURN: u16 = 13;
         const RIGHT: u16 = 39;
-        const ESCAPE: u16 = 27;
-        let find = || pc::windows("FocusCompanionSettings").into_iter().find(|&w| pc::process_of(w) == her.pid() && pc::is_visible(w));
+        let find = || pc::windows("EyesOnMeSettings").into_iter().find(|&w| pc::process_of(w) == her.pid() && pc::is_visible(w));
         pc::open_settings(her.window);
         let opens = pc::wait(Duration::from_secs(4), || find().is_some());
         let Some(window) = find() else { return report.check("settings", "the window opens", false, "not within 4 s") };
         report.check("settings", "the window opens", true, format!("after {} ms", opens.unwrap_or_default().as_millis()));
         pc::open_settings(her.window);
         std::thread::sleep(Duration::from_millis(400));
-        report.check("settings", "a second one is never opened", pc::windows("FocusCompanionSettings").len() == 1, "");
+        report.check("settings", "a second one is never opened", pc::windows("EyesOnMeSettings").len() == 1, "");
         check_app(report, "settings", &plain, "Discord.exe", true, " before anything is changed");
-        (0..today + 2).for_each(|_| pc::key(window, TAB)); // behind the names of the two pages
+        (0..today + 3).for_each(|_| pc::key(window, TAB)); // behind the names of the three pages
         pc::key(window, SPACE);
         let saved = pc::wait(Duration::from_secs(2), || her.settings().lines().next() == Some(free.trim_end()));
         report.check("settings", "today is switched off and saved", saved.is_some(), her.settings().lines().next().unwrap_or("nothing").to_string());
@@ -487,7 +626,7 @@ fn settings(report: &mut Report, root: &Path) {
         pc::key(window, RIGHT);
         report.check("settings", "the arrows change a number", her.settings().contains("work from = 9"), "");
         // The other page: a program of your own
-        (0..8).for_each(|_| pc::key(window, 38)); // up, to the name of the second page
+        (0..9).for_each(|_| pc::key(window, 38)); // up, to the name of the second page
         pc::key(window, SPACE);
         pc::type_text(window, "Notes");
         pc::key(window, RETURN);
@@ -538,24 +677,24 @@ fn evening_report(report: &mut Report, root: &Path) {
             let seen = pc::wait(Duration::from_secs(20), || {
                 pc::nudge(); // she waits until somebody is there
                 std::thread::sleep(Duration::from_millis(200));
-                her.shows("FocusCompanionLight", "Report")
+                her.shows("EyesOnMeLight", "Report")
             });
             report.check("report", format!("the letter comes after {name}"), seen.is_some(), seen.map_or("not within 20 s".into(), |t| format!("after {:.1} s", t.as_secs_f32())));
             let line = her.diary().into_iter().find(|l| l.starts_with("report: ")).unwrap_or_default();
             let is_a = line.starts_with("report: A") || line.starts_with("report: S");
             report.check("report", format!("the grade fits {name}"), !line.is_empty() && is_a == good, line);
             // It comes with the grade, after all lines have been read.
-            let heart = pc::wait(Duration::from_secs(40), || her.shows("FocusCompanionLight", "Heart"));
+            let heart = pc::wait(Duration::from_secs(40), || her.shows("EyesOnMeLight", "Heart"));
             report.check("report", format!("the heart beats beside it after {name}"), heart.is_some(), heart.map_or("not within 40 s".into(), |t| format!("after {:.0} s", t.as_secs_f32())));
             if good {
-                let away = pc::wait(Duration::from_secs(60), || !her.shows("FocusCompanionLight", "Report"));
+                let away = pc::wait(Duration::from_secs(60), || !her.shows("EyesOnMeLight", "Report"));
                 report.check("report", "she puts the letter away herself", away.is_some(), away.map_or("still there after 60 s".into(), |t| format!("after {:.0} s", t.as_secs_f32())));
                 report.check("report", "she remembers that it was read", her.day().trim_end().ends_with(" 1"), "");
             }
         });
     }
     with_her(report, "report", root, "21000 0 6 5 0 0 1", &[("TEST_HOUR", "20")], |report, her| {
-        let again = pc::wait(Duration::from_secs(8), || { pc::nudge(); her.shows("FocusCompanionLight", "Report") });
+        let again = pc::wait(Duration::from_secs(8), || { pc::nudge(); her.shows("EyesOnMeLight", "Report") });
         report.check("report", "only once in an evening", again.is_none(), "");
     });
 }
@@ -565,12 +704,12 @@ fn breaks(report: &mut Report, root: &Path) {
         let name = if kind == "eye" { format!("eye exercise {}", turn.parse::<u32>().unwrap_or(0) + 1) } else { "the long break".to_string() };
         with_her(report, "breaks", root, "", &[NOON, ("TEST_BREAK", short), ("TEST_TURN", turn), ("TEST_SPEED", "12")], |report, her| {
             let begins = pc::wait(Duration::from_secs(15), || her.wrote(&format!("break: {kind}")));
-            let dark = pc::wait(Duration::from_secs(3), || her.shows("FocusCompanionCurtain", ""));
+            let dark = pc::wait(Duration::from_secs(3), || her.shows("EyesOnMeCurtain", ""));
             report.check("breaks", format!("{name} begins, and the screen gets dark"), begins.is_some() && dark.is_some(), begins.map_or("not within 15 s".into(), |t| format!("after {:.1} s", t.as_secs_f32())));
             let done = pc::wait(Duration::from_secs(60), || her.wrote("break done"));
             let mistakes = her.diary().into_iter().find(|l| l.starts_with("break done")).unwrap_or_default();
             report.check("breaks", format!("{name} ends by itself, although nobody does it"), done.is_some(), done.map_or("not within 60 s".into(), |t| format!("after {:.0} s, {mistakes}", t.as_secs_f32())));
-            let light = pc::wait(Duration::from_secs(4), || !her.shows("FocusCompanionCurtain", ""));
+            let light = pc::wait(Duration::from_secs(4), || !her.shows("EyesOnMeCurtain", ""));
             report.check("breaks", format!("the screen is bright again after {name}"), light.is_some(), "");
         });
     }
@@ -633,7 +772,7 @@ fn load(report: &mut Report, root: &Path) {
         report.check("load", "still running well", her.is_alive(), "");
     });
     with_her(report, "load", root, "21000 0 6 5 0 0 0", &[("TEST_HOUR", "20"), ("TEST_TRACE", "1")], |report, her| {
-        pc::wait(Duration::from_secs(20), || { pc::nudge(); std::thread::sleep(Duration::from_millis(200)); her.shows("FocusCompanionLight", "Report") });
+        pc::wait(Duration::from_secs(20), || { pc::nudge(); std::thread::sleep(Duration::from_millis(200)); her.shows("EyesOnMeLight", "Report") });
         measure(report, her, "at full height with the letter", 12);
     });
 }

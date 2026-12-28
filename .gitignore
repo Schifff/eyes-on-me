@@ -1,4 +1,5 @@
 /target
 /app
+/dist
 __pycache__/
 /voice/lines.json

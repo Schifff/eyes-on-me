@@ -143,7 +143,7 @@ programs! {
     teams "ms-teams.exe" Never,
     wireshark "Wireshark.exe" Never,
     burp "BurpSuiteCommunity.exe" Never,
-    she_herself "focus-companion.exe" Never,
+    she_herself "eyes-on-me.exe" Never,
     nothing "" Never,
 }
 

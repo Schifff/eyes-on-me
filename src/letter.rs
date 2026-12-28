@@ -2,6 +2,7 @@
 //! What she thinks of it is not written there, she says it. No Windows calls here, so it can be looked at without a screen.
 
 use crate::day::{Day, Grade, Part};
+use crate::settings::Call;
 use crate::draw::{fill, heart as heart_small, stroke, Align, Font, Label};
 use std::f32::consts::PI;
 use tiny_skia::*;
@@ -61,18 +62,21 @@ pub struct Letter {
     date: String,
     rows: Vec<(String, &'static str, bool)>,
     percent: String,
+    call: Call,
+    title: String,
 }
 
 impl Letter {
-    pub fn new(day: &Day) -> Letter {
+    pub fn new(day: &Day, call: Call) -> Letter {
         const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
         let month = MONTHS[(day.date / 100 % 100).clamp(1, 12) as usize - 1];
         let level = day.level();
+        let good = ["good boy", "good girl", "darling"][call as usize];
         Letter { grade: day.grade(), level, date: format!("{} {month}", day.date % 100), rows: day.rows(), percent: match level.round() as u32 {
                 0 => "100% missed by me".to_string(),
-                100 => "100% good boy. Suspicious.".to_string(),
-                l => format!("{l}% good boy, {}% trouble", 100 - l),
-            },
+                100 => format!("100% {good}. Suspicious."),
+                l => format!("{l}% {good}, {}% trouble", 100 - l),
+            }, call, title: format!("For my {}", call.word()),
         }
     }
 
@@ -91,7 +95,7 @@ impl Letter {
 
     pub fn labels(&self, step: Step) -> Vec<Label<'_>> {
         let label = |text, area, size, rgb, font, turn| Label { text, area, size, rgb, font, align: Align::Middle, turn };
-        let mut all = vec![label("For my boy", [28.0, 28.0, 412.0, 72.0], 25.0, RED, Font::Pen, 0.0), label(&self.date, [28.0, 70.0, 412.0, 92.0], 11.5, 0x8d6b86, Font::Note, 0.0)];
+        let mut all = vec![label(&self.title, [28.0, 28.0, 412.0, 72.0], 25.0, RED, Font::Pen, 0.0), label(&self.date, [28.0, 70.0, 412.0, 92.0], 11.5, 0x8d6b86, Font::Note, 0.0)];
         for (i, (fact, ..)) in self.rows.iter().enumerate().take(step.rows) {
             let top = self.row_top(i);
             all.push(Label { align: Align::Left, ..label(fact, [68.0, top, 412.0, top + 34.0], 18.5, PLUM, Font::NoteBold, 0.0) });
@@ -100,7 +104,8 @@ impl Letter {
             all.push(label(&self.percent, [28.0, 494.0, 412.0, 518.0], 14.0, PLUM, Font::NoteBold, 0.0));
         }
         if step.closing {
-            all.push(Label { align: Align::Left, ..label("You're mine. Don't forget it.", [40.0, 532.0, 300.0, 564.0], 16.0, RED, Font::Pen, -3.0) });
+            all.push(Label { align: Align::Left, ..label("You're mine. Don't forget it.", [40.0, 515.0, 300.0, 547.0], 16.0, RED, Font::Pen, -3.0) });
+            all.push(Label { align: Align::Left, ..label("Vexie", [190.0, 536.0, 320.0, 570.0], 19.0, RED, Font::Pen, -3.0) });
         }
         all
     }
@@ -146,7 +151,7 @@ impl Letter {
 
     pub fn moving_labels(&self, step: Step) -> Vec<Label<'_>> {
         let area = [STAMP[0] - MOVING[0], STAMP[1] - MOVING[1], STAMP[2] - MOVING[0], STAMP[3] - MOVING[1]];
-        step.stamp.map(|size| Label { text: self.grade.stamp(), area, size: 17.0 * size, rgb: RED, font: Font::Bold, align: Align::Middle, turn: STAMP_TURN }).into_iter().collect()
+        step.stamp.map(|size| Label { text: self.grade.stamp(self.call), area, size: 17.0 * size, rgb: RED, font: Font::Bold, align: Align::Middle, turn: STAMP_TURN }).into_iter().collect()
     }
 
     /// It fills like a glass and beats.
@@ -323,7 +328,7 @@ fn lipstick(x: f32, y: f32) -> f32 {
 }
 
 /// She kissed the letter.
-fn kiss(map: &mut Pixmap, at: Transform) {
+pub fn kiss(map: &mut Pixmap, at: Transform) {
     let Some(back) = at.invert() else { return };
     let size = (at.sx * at.sx + at.ky * at.ky).sqrt() * 36.0;
     let (w, h) = (map.width() as i32, map.height() as i32);
@@ -384,7 +389,7 @@ mod tests {
 
     #[test]
     fn is_solid_where_it_is_written_on() {
-        let letter = Letter::new(&Day { date: 20261228, worked: 24_000, sprints: 1, ..Day::default() });
+        let letter = Letter::new(&Day { date: 20261228, worked: 24_000, sprints: 1, ..Day::default() }, Call::Boy);
         let step = Step::at(4, Part::Closing, 99_250);
         let mut map = paper(1.0).unwrap();
         letter.paint(&mut map, 1.0, step);
