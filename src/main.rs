@@ -1848,7 +1848,8 @@ impl App {
             }
         }
         let page_appears = self.asked.values().any(|a| self.now - a.first < NEW_PAGE_MS);
-        if self.now >= self.next_sweep && !page_appears && mood::is_working_hour(local_time().wHour) {
+        // But not forever, if you open one page after the other.
+        if self.now >= self.next_sweep + if page_appears { 2 * SWEEP_MS } else { 0 } && mood::is_working_hour(local_time().wHour) {
             self.next_sweep = self.now + SWEEP_MS;
             for window in browser_windows().into_iter().filter(|&w| describe(w).is_browser()) {
                 self.scout.sweep(window as isize);
