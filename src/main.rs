@@ -29,7 +29,7 @@ use apps::{Apps, Clue, Verdict};
 use brain::Lessons;
 use body::{Act, Body, Gesture, DANCES};
 use breaks::{Breaks, Due};
-use exercise::{Glow, Moment, Next, Session, Show, Side, You};
+use exercise::{Glow, Kind, Moment, Next, Session, Show, Side, You};
 use day::{Day, Grade, Part};
 use draw::{Align, Font, Label};
 use gpu::Gpu;
@@ -469,7 +469,8 @@ fn run() {
             heart,
             orders,
             light,
-            breaks_taken: 0,
+            // Which exercises come first can be chosen for a test.
+            breaks_taken: if cfg!(debug_assertions) { std::env::var("TEST_TURN").ok().and_then(|n| n.parse().ok()).unwrap_or(0) } else { 0 },
             next_guard: 0,
             scout: Scout::start(),
             seen: None,
@@ -1836,6 +1837,9 @@ impl App {
                     rest.orders.text = line.to_string();
                 }
                 rest.moment = Some(moment);
+                if say.is_some() && rest.session.kind() == Some(Kind::CloseEyes) {
+                    self.gesture = Some((Gesture::Hush, self.now));
+                }
                 if let Some(line) = say {
                     self.text = line.to_string();
                     self.speak(line);
