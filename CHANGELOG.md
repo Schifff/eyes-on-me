@@ -26,7 +26,7 @@ The first person who lived with Vexie for a while had three complaints. She list
 **She needs less**
 - Fixed: every time she spoke after a silence, *Windows Audio Device Graph Isolation* grew by more than a megabyte. She
   now keeps one connection to the speakers.
-- She takes 79 MB instead of 92 after the start, and gets there in seconds.
+- She gives back about 10 MB seconds after the start instead of a minute later. At work she takes about 88 MB.
 - Standing quietly she is drawn 16 times a second, also when the laptop is plugged in, and 10 times while you are away.
 - Hidden tabs are read separately. Before, that could hold up closing the tab in front by three seconds.
 - She paints nothing while the screen is off, and wakes up less often while she is hidden or the PC is locked.
