@@ -72,7 +72,7 @@ fn main() {
         eprintln!("She does not build. Run: cargo build");
         std::process::exit(1);
     }
-    let yours = if live { her::send_yours_away() } else { Ok(false) };
+    let yours = if live { her::send_yours_away() } else { Ok(None) };
     let yours = yours.unwrap_or_else(|why| { eprintln!("{why}"); std::process::exit(2) });
 
     let mut report = Report::default();
@@ -102,10 +102,10 @@ fn main() {
     if let Err(e) = std::fs::write(&path, report.markdown()) {
         eprintln!("The report cannot be written: {e}");
     }
-    if yours {
+    if let Some(yours) = yours {
         // Without an output of ours, or whoever reads that would wait until she quits.
         let nothing = std::process::Stdio::null;
-        let _ = Command::new(root.join("app/eyes-on-me.exe")).stdin(nothing()).stdout(nothing()).stderr(nothing()).spawn();
+        let _ = Command::new(yours).stdin(nothing()).stdout(nothing()).stderr(nothing()).spawn();
     }
     println!("\n{}\nReport: {}", report.summary(), path.display());
     std::process::exit(report.failed() as i32);
@@ -656,6 +656,8 @@ fn settings(report: &mut Report, root: &Path) {
         // Everything once, forwards, wherever it stands
         (0..60).for_each(|i| pc::key(window, if i % 2 == 0 { TAB } else { SPACE }));
         report.check("settings", "pressing everything does no harm", her.is_alive() && pc::is_there(window), "");
+        let starts = Command::new("reg").args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "EyesOnMe-test"]).output();
+        report.check("settings", "a test build never starts with Windows", starts.is_ok_and(|o| !o.status.success()), "");
         pc::key(window, ESCAPE);
         let closed = pc::wait(Duration::from_secs(2), || !pc::is_there(window));
         report.check("settings", "Esc closes the window, and she stays", closed.is_some() && her.is_alive(), "");

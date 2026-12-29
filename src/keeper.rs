@@ -52,6 +52,10 @@ pub fn starts_with_windows() -> bool {
 }
 
 pub fn start_with_windows(on: bool) {
+    // The checkup presses every switch. After the next start of Windows a test build would stand beside the real one.
+    if cfg!(debug_assertions) {
+        return;
+    }
     if let Ok(program) = std::env::current_exe() {
         start_program(&program, on);
     }

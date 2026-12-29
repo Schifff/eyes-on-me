@@ -195,6 +195,21 @@ pub fn now() -> [u16; 5] {
     }
 }
 
+/// The program file that a window belongs to
+pub fn program_of(window: Window) -> Option<std::path::PathBuf> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_of(window));
+        if process.is_null() {
+            return None;
+        }
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        let known = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(process);
+        known.then(|| String::from_utf16_lossy(&path[..len as usize]).into())
+    }
+}
+
 pub fn is_running(exe: &str) -> bool {
     let out = Command::new("tasklist").args(["/fo", "csv", "/nh", "/fi", &format!("imagename eq {exe}")]).output();
     out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains(&exe.to_lowercase()))

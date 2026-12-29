@@ -118,13 +118,15 @@ impl Drop for Her {
     }
 }
 
-/// Asks the installed copy to go. True if there was one, so that it can be started again.
-pub fn send_yours_away() -> Result<bool, String> {
+/// Asks your copy to go. Gives where it is, if there was one, so that exactly this one can be started again.
+pub fn send_yours_away() -> Result<Option<PathBuf>, String> {
     let yours = pc::windows("EyesOnMe");
     if yours.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
+    // Not a test build that was left over
+    let program = yours.iter().filter_map(|&w| pc::program_of(w)).find(|p| !p.components().any(|c| c.as_os_str() == "debug"));
     yours.iter().for_each(|&w| pc::ask_to_close(w));
     let gone = pc::wait(Duration::from_secs(8), || !pc::is_running("eyes-on-me.exe"));
-    gone.map(|_| true).ok_or("Your copy of her is still running. Quit her from the tray icon first.".into())
+    gone.map(|_| program).ok_or("Your copy of her is still running. Quit her from the tray icon first.".into())
 }
