@@ -108,6 +108,7 @@ diary and your settings stay as they are.
 | `src/brain.rs`, `tools/brain` | the small model that knows videos and pages, and how it is trained |
 | `tools/checkup` | the test program |
 | `tools/record_voice.ps1` | records new lines in her voice |
+| `.github/workflows/test.yml` | tests every push, and makes a release when `Cargo.toml` has a new version and `CHANGELOG.md` says what is new |
 
 After changing something that is prepared beforehand, a test tells you what to run: `pack_shaders`, `pack_textures`,
 `pack_resources`, or `tools\record_voice.ps1` for new words.
