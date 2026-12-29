@@ -297,6 +297,21 @@ impl Settings {
         self.days.get(when.day).copied().unwrap_or(true) && (self.work.0..self.work.1).contains(&when.hour)
     }
 
+    /// Outside your working hours she leaves you alone. She only comes for her evening letter, and shortly before you
+    /// should sleep. Then she stays until the morning.
+    pub fn is_off_duty(&self, when: When, minute: u16, reported: bool) -> bool {
+        const EARLIER: u16 = 5;
+        /// Of the warnings before the PC goes off, this is the first one.
+        const WARNING: u16 = 30;
+        const MORNING: u16 = 18 * 60;
+        let from_noon = |minute: u16| (minute + DAY - NOON) % DAY;
+        let letter = self.report && !reported && self.days.get(when.day).copied().unwrap_or(true) && (self.report_at..(self.report_at + 3).min(24)).contains(&when.hour);
+        let bedtimes = [self.remind.then(|| from_noon(self.remind_at)), self.power_off.then(|| from_noon(self.power_off_at).saturating_sub(WARNING))];
+        let now = from_noon(when.hour * 60 + minute);
+        let night = bedtimes.into_iter().flatten().min().is_some_and(|bed| now + EARLIER >= bed && now < MORNING);
+        !self.is_working(when) && !letter && !night
+    }
+
     pub fn forbids(&self, activity: Activity, when: When) -> bool {
         match activity {
             Activity::Social | Activity::Fun => self.is_working(when),
@@ -640,6 +655,30 @@ mod tests {
             assert!(!(5 * 60 + 1..20 * 60).contains(&s.power_off_at), "the PC must never go off at noon: {s:?}");
         }
         assert_eq!(Settings::read("days = \n").days, [false; 7], "no working day at all is fine too");
+    }
+
+    #[test]
+    fn leaves_after_work_and_comes_back_before_bed() {
+        let off = |s: &Settings, day: usize, time: &str, reported: bool| {
+            let (hour, minute) = time.split_once(':').unwrap();
+            s.is_off_duty(When { hour: hour.parse().unwrap(), day }, minute.parse().unwrap(), reported)
+        };
+        let s = Settings { days: [true, true, true, true, true, false, false], ..Settings::default() };
+        for (day, time, reported, expected) in [
+            (0, "7:59", false, true), (0, "8:00", false, false), (0, "19:59", false, false),
+            (0, "20:00", false, false), (0, "20:10", true, true), (0, "22:30", false, false), (0, "23:00", false, true),
+            (0, "23:24", true, true), (0, "23:25", true, false), (0, "23:59", true, false), (1, "0:00", false, false), (1, "5:59", false, false), (1, "6:00", false, true),
+            // At the weekend there is no work and no letter, but there is a bedtime.
+            (5, "10:00", false, true), (5, "20:30", false, true), (6, "23:25", false, false),
+        ] {
+            assert_eq!(off(&s, day, time, reported), expected, "day {day} at {time}, reported {reported}");
+        }
+        let late = Settings { work: (8, 18), report_at: 21, ..s.clone() };
+        assert!(off(&late, 0, "18:00", false) && !off(&late, 0, "21:00", false) && off(&late, 0, "21:05", true));
+        let no_bed = Settings { remind: false, ..s.clone() };
+        assert!(off(&no_bed, 0, "23:45", true) && off(&no_bed, 1, "2:00", true));
+        let dark = Settings { power_off: true, ..no_bed };
+        assert!(off(&dark, 1, "0:54", true) && !off(&dark, 1, "0:55", true));
     }
 
     #[test]

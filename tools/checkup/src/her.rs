@@ -19,7 +19,9 @@ impl Her {
         fs::create_dir_all(&home).map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(home.join(".eyes-on-me"));
         fs::create_dir_all(home.join(".eyes-on-me")).map_err(|e| e.to_string())?;
-        let _ = fs::write(home.join(".eyes-on-me/save.txt"), "0 0 0 0 0");
+        // Whoever has never worked with her meets her for the first time, and then she shows herself at any hour.
+        let given = |name: &str| env.iter().find(|e| e.0 == name).map(|e| e.1);
+        let _ = fs::write(home.join(".eyes-on-me/save.txt"), given("SAVE").unwrap_or("0 0 0 0 0"));
         if !day.is_empty() {
             let [y, m, d, ..] = pc::now();
             let _ = fs::write(home.join(".eyes-on-me/day.txt"), format!("{y}{m:02}{d:02} {day}"));
@@ -34,8 +36,8 @@ impl Her {
         let pid = her.pid();
         let mut window = 0;
         let seen = pc::wait(Duration::from_secs(15), || {
-            window = pc::windows("EyesOnMe").into_iter().find(|&w| pc::process_of(w) == pid && pc::is_visible(w)).unwrap_or(0);
-            window != 0 && (pc::size(window).0 > 50 || pc::windows("EyesOnMeLight").into_iter().any(|w| pc::process_of(w) == pid && pc::title(w) == "Stage" && pc::is_visible(w)))
+            window = pc::windows("EyesOnMe").into_iter().find(|&w| pc::process_of(w) == pid && (given("SAVE").is_some() || pc::is_visible(w))).unwrap_or(0);
+            window != 0 && (given("SAVE").is_some() || pc::size(window).0 > 50 || pc::windows("EyesOnMeLight").into_iter().any(|w| pc::process_of(w) == pid && pc::title(w) == "Stage" && pc::is_visible(w)))
         });
         her.window = window;
         her.visible_after = seen.ok_or("she did not appear within 15 s")?;

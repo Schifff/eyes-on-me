@@ -545,6 +545,24 @@ fn hidden(report: &mut Report, root: &Path) {
 
 fn hours(report: &mut Report, root: &Path) {
     let plain = root.join("target/checkup/apps");
+    const KNOWS_YOU: (&str, &str) = ("SAVE", "100 5000 0 0 0");
+    let bed = format!("remind at = {}\n", (23 * 60 + pc::now()[4] + 3) % (24 * 60));
+    for (name, hour, settings, there) in [("at work", "12", "", true), ("after work", "21", "", false), ("on a free day", "12", "days = \n", false), ("just before bedtime", "23", bed.as_str(), true)] {
+        with_her(report, "hours", root, "0 0 0 0 0 0 1", &[("TEST_HOUR", hour), CALM, KNOWS_YOU, ("SETTINGS", settings)], |report, her| {
+            std::thread::sleep(Duration::from_secs(5));
+            let seen = |her: &Her| her.shows("EyesOnMeLight", "Stage");
+            report.check("hours", format!("{name} she is {}", if there { "there" } else { "gone" }), seen(her) == there, format!("{:.0} MB", pc::usage(her.pid()).0));
+            if name == "on a free day" {
+                pc::pick(her.window, 9);
+                report.check("hours", format!("{name} she still tells you how you were"), pc::wait(Duration::from_secs(8), || her.shows("EyesOnMeLight", "Report")).is_some(), "");
+            } else if !there {
+                pc::pick(her.window, 3);
+                report.check("hours", format!("{name} she comes when you want her"), pc::wait(Duration::from_secs(3), || seen(her)).is_some(), "");
+                pc::pick(her.window, 2);
+                report.check("hours", format!("{name} she goes again"), pc::wait(Duration::from_secs(3), || !seen(her)).is_some(), "");
+            }
+        });
+    }
     for (hour, discord, chess) in [("7", false, false), ("8", true, true), ("17", true, true), ("18", true, false), ("19", true, false), ("20", false, false), ("23", false, false)] {
         with_her(report, "hours", root, "0 0 0 0 0 0 1", &[("TEST_HOUR", hour), CALM], |report, _| {
             check_app(report, "hours", &plain, "Discord.exe", discord, &format!(" at {hour}:00"));

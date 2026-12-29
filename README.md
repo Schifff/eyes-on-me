@@ -37,6 +37,7 @@ She flirts, she commands, she never undresses. No explicit content.
 - **Shows where your day went,** by program and site.
 - **Three slips** in ten minutes, and you work ten minutes together with her.
 - **Writes you a letter every evening** with what you really did. Praise has to be earned.
+- **Leaves when your work is over**, and stays away on free days, except for her letter and your bedtime.
 - **Sends you to bed**, and turns the PC off if you ask her to.
 - Uses little: about 90 MB and well under 1 % of a laptop processor while she stands there.
 

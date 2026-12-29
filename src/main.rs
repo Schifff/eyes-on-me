@@ -589,6 +589,9 @@ struct App {
     free_ends: bool,
     next_scolding: u64,
     hidden_until: u64,
+    /// Your work is over, so she leaves, unless you want to see her anyway.
+    off_duty: bool,
+    show_off_duty: bool,
     in_call: bool,
     /// You asked to see her during this call anyway.
     show_in_call: bool,
@@ -801,12 +804,18 @@ fn run() {
             free_until: 0,
             free_ends: false,
             hidden_until: 0,
+            off_duty: false,
+            // Whoever meets her for the first time should see her, at whatever hour.
+            show_off_duty: hello == mood::INTRODUCTION,
             in_call: false,
             show_in_call: false,
             visible: true,
         };
         let mut app = app;
-        if ![mood::HELLO, mood::SMALL_DAY].contains(&hello) || settings::get().talk > 0 {
+        app.off_duty = app.is_off_duty();
+        if app.off_duty && !app.show_off_duty {
+            app.quiet_at = now;
+        } else if ![mood::HELLO, mood::SMALL_DAY].contains(&hello) || settings::get().talk > 0 {
             app.say(hello);
         }
         body::forget_tiny_numbers();
@@ -1945,9 +1954,18 @@ impl App {
         sites::is_serious(&site, &title)
     }
 
-    /// By hand, or because of a call.
+    /// The clock on the wall counts here, not your free time.
+    fn is_off_duty(&self) -> bool {
+        let now = unsafe { local_time() };
+        let when = settings::When { hour: now.wHour, day: (now.wDayOfWeek as usize + 6) % 7 };
+        settings::get().is_off_duty(when, now.wMinute, self.day.reported)
+    }
+
+    /// By hand, because of a call, or because your work is over.
     fn is_hidden(&self) -> bool {
-        self.now < self.hidden_until || (self.in_call && !self.show_in_call)
+        // She does not vanish in the middle of something, and what you ask her for you also see.
+        let busy = self.show_off_duty || self.report.is_some() || self.rest.is_some() || self.full || self.now < self.quiet_at.max(self.joy_until).max(self.pet_until);
+        self.now < self.hidden_until || (self.in_call && !self.show_in_call) || self.off_duty && !busy
     }
 
     /// A call or a locked PC interrupts the report. She starts again afterwards.
@@ -2006,6 +2024,8 @@ impl App {
             self.weak_hours = memory::weak_hours(&String::from_utf8_lossy(&fs::read(journal::path()).unwrap_or_default()), &today);
         }
         self.watch_free_time();
+        self.off_duty = self.is_off_duty();
+        self.show_off_duty &= self.off_duty;
         // She waits until you are there to hear it.
         let chosen = settings::get();
         let report = chosen.report && chosen.days[this_hour().day] && self.day.is_due(now.wHour, chosen.report_at);
@@ -2845,10 +2865,14 @@ impl App {
             }
             MENU_REPORT => self.give_report(),
             MENU_START => keeper::start_with_windows(!keeper::starts_with_windows()),
-            MENU_HIDE => self.hidden_until = self.now + HIDE_MS,
+            MENU_HIDE => {
+                self.hidden_until = self.now + HIDE_MS;
+                self.show_off_duty = false;
+            }
             MENU_SHOW => {
                 self.hidden_until = 0;
                 self.show_in_call = self.in_call;
+                self.show_off_duty = self.off_duty;
             }
             MENU_FOR_WORK | MENU_DISTRACTS => {
                 if let Some(Guessed { rule, name, words }) = self.guessed.clone() {

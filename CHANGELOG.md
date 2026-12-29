@@ -1,5 +1,12 @@
 # What is new
 
+## 1.3.0
+
+- **She goes when your work is over**, and stays away on free days. She only comes for her evening letter, and five
+  minutes before your bedtime. Meanwhile she takes 7 MB and leaves the graphics card alone. If you miss her: *Show Vexie
+  now* in her menu.
+- There are no eye breaks while she is away.
+
 ## 1.2.0
 
 **Reasons to keep her, not only rules**
