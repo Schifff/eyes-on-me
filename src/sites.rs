@@ -1,5 +1,7 @@
 //! What is certain about a site from its address alone.
 
+use crate::settings::Group;
+
 /// Whether a host is this site or a part of it.
 fn is(host: &str, site: &str) -> bool {
     host == site || host.strip_suffix(site).is_some_and(|rest| rest.ends_with('.'))
@@ -26,9 +28,14 @@ pub fn is_serious(host: &str, title: &str) -> bool {
         || ["online exam", "online-klausur", "e-klausur", "quiz attempt", "attempt quiz", "testversuch", "спроба тесту", "онлайн-іспит", "bigbluebutton"].iter().any(|w| title.contains(w))
 }
 
-/// Entertainment that needs no closer look. What you allowed yourself still counts more.
-pub fn is_known_fun(host: &str) -> bool {
-    ["twitch.tv", "netflix.com", "tiktok.com", "disneyplus.com", "primevideo.com", "crunchyroll.com", "roblox.com", "9gag.com", "kick.com", "hulu.com", "hbomax.com", "megogo.net", "sweet.tv", "joyn.de", "webtoons.com"].iter().any(|s| is(host, s))
+/// Entertainment that needs no closer look, and which row of the settings it belongs to. What you allowed yourself still
+/// counts more.
+pub fn known_fun(host: &str) -> Option<Group> {
+    let any = |sites: &[&str]| sites.iter().any(|s| is(host, s));
+    if any(&["twitch.tv", "netflix.com", "tiktok.com", "disneyplus.com", "primevideo.com", "crunchyroll.com", "roblox.com", "9gag.com", "kick.com", "hulu.com", "hbomax.com", "megogo.net", "sweet.tv", "joyn.de", "webtoons.com"]) {
+        return Some(Group::Shows);
+    }
+    any(&["reddit.com", "redd.it", "pinterest.com", "pinterest.de", "pinterest.co.uk", "pinterest.at", "pinterest.ch", "pinterest.fr", "pin.it", "pikabu.ru"]).then_some(Group::Other)
 }
 
 /// Music goes on in the background while you work, so it is a matter of its own.
@@ -49,7 +56,7 @@ pub fn is_fun_app(title: &str) -> bool {
 
 /// It is clear what this is without asking the site.
 pub fn is_decided(host: &str) -> bool {
-    is_institution(host) || is_known_shop(host) || is_known_fun(host) || is_music(host)
+    is_institution(host) || is_known_shop(host) || known_fun(host).is_some() || is_music(host)
 }
 
 /// Shops that do not answer programs, so they cannot be asked what they are.
@@ -88,8 +95,8 @@ mod tests {
 
     #[test]
     fn knows_entertainment() {
-        assert!(["twitch.tv", "m.twitch.tv", "vm.tiktok.com", "netflix.com"].into_iter().all(is_known_fun));
-        assert!(!["nottwitch.tv", "netflix.com.example.org", "github.com", "reddit.com", ""].into_iter().any(is_known_fun));
+        assert!(["twitch.tv", "m.twitch.tv", "vm.tiktok.com", "netflix.com", "old.reddit.com", "de.pinterest.com"].into_iter().all(|h| known_fun(h).is_some()));
+        assert!(!["nottwitch.tv", "netflix.com.example.org", "github.com", "notreddit.com", ""].into_iter().any(|h| known_fun(h).is_some()));
     }
 
     #[test]

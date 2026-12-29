@@ -91,7 +91,7 @@ pub struct Own {
 
 /// The steps of what has no number that means anything to you
 const TALKS: [(&str, u16); 4] = [("never", 0), ("rarely", 120), ("sometimes", 60), ("often", 20)];
-const VOICES: [(&str, u16); 3] = [("deep", 100), ("warm", 112), ("light", 122)];
+const VOICES: [(&str, u16); 3] = [("deep", 93), ("warm", 100), ("light", 106)];
 
 fn step_of(steps: &[(&str, u16)], now: u16) -> usize {
     steps.iter().position(|s| s.1 == now).unwrap_or(0)
@@ -214,7 +214,7 @@ pub struct Settings {
 impl Default for Settings {
     /// Strict from the start, but she never turns the PC off before you want that.
     fn default() -> Settings {
-        Settings { days: [true; 7], work: (8, 20), groups: std::array::from_fn(|i| match i { i if i == Group::Chess as usize => Wish::Until(18), i if i == Group::Music as usize => Wish::Allowed, _ => Wish::Banned }), own: Vec::new(), eye_breaks: true, long_breaks: true, break_every: 20, report: true, report_at: 20, remind: true, remind_at: 23 * 60 + 30, power_off: false, power_off_at: 90, call: Call::Boy, volume: 100, size: 100, written: false, talk: 60, voice: 112, strikes: 3, session: 25, think: 5, hidden: true }
+        Settings { days: [true; 7], work: (8, 20), groups: std::array::from_fn(|i| match i { i if i == Group::Chess as usize => Wish::Until(18), i if i == Group::Music as usize => Wish::Allowed, _ => Wish::Banned }), own: Vec::new(), eye_breaks: true, long_breaks: true, break_every: 20, report: true, report_at: 20, remind: true, remind_at: 23 * 60 + 30, power_off: false, power_off_at: 90, call: Call::Boy, volume: 100, size: 100, written: false, talk: 60, voice: 100, strikes: 3, session: 25, think: 5, hidden: true }
     }
 }
 

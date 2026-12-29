@@ -62,7 +62,7 @@ use windows_sys::{
         Foundation::*,
         Graphics::{Dwm::DwmFlush, Gdi::*},
         Security::*,
-        System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION}, SystemServices::GUID_CONSOLE_DISPLAY_STATE, Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING, GetSystemPowerStatus, IsPwrHibernateAllowed, SetSuspendState, SYSTEM_POWER_STATUS}, Shutdown::{InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED}, SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64}, Threading::*},
+        System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION}, SystemServices::GUID_CONSOLE_DISPLAY_STATE, Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING, IsPwrHibernateAllowed, SetSuspendState}, Shutdown::{InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED}, SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64}, Threading::*},
         UI::{Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
@@ -92,7 +92,8 @@ const PUT_AWAY_MS: u64 = 600;
 const TEASE_PAUSE_MS: u64 = 10 * 60_000;
 /// She has just told you off, so for so long she only wags her finger.
 const SCOLD_PAUSE_MS: u64 = 3 * 60_000;
-/// Standing quietly in her corner on battery she needs fewer pictures.
+/// Standing quietly in her corner she needs fewer pictures, and even fewer while you are away.
+const AWAY_FRAME_MS: u64 = 100;
 const SAVING_FRAME_MS: u64 = 60;
 const BUBBLE_MS: u64 = 6_000;
 /// Her size compared to normal text size, unless the screen is too small for her full height.
@@ -503,7 +504,6 @@ struct App {
     screen: Screen,
     pos: (i32, i32),
     lively: bool,
-    on_battery: bool,
     /// Her own clock. The one of Windows jumps by 16 ms, and so would she.
     clock: (Instant, u64),
     last_picture: Instant,
@@ -731,7 +731,6 @@ fn run() {
             extras: None,
             pos: (0, 0),
             lively: false,
-            on_battery: false,
             clock: (Instant::now(), now),
             last_picture: Instant::now(),
             seconds: 0.0,
@@ -827,7 +826,7 @@ fn judge_hidden(page: &Page, title: &str, rules: &Rules, lessons: &Lessons) -> A
             Some(Activity::YouTube) => Activity::Work, // the start page only matters while you scroll there
             Some(known) => known,
             None if sites::is_institution(site) => Activity::Work,
-            None => allowed(rules.get(&rules::site(site)).unwrap_or(!sites::is_known_fun(site))),
+            None => allowed(rules.get(&rules::site(site)).unwrap_or(sites::known_fun(site).is_none())),
         },
         _ => Activity::Work,
     }
@@ -1393,8 +1392,6 @@ impl App {
             self.next_call_check = self.now + CALL_CHECK_MS;
             self.in_call = journal::cost(" microphone", || in_call()) || self.is_serious();
             self.show_in_call &= self.in_call;
-            let mut power: SYSTEM_POWER_STATUS = zeroed();
-            self.on_battery = GetSystemPowerStatus(&mut power) != 0 && power.ACLineStatus == 0 && !(cfg!(debug_assertions) && std::env::var_os("TEST_PLUGGED").is_some());
             self.silent = journal::cost(" sound", voice::is_silent); // you may switch the sound off while she talks
         }
         if self.now >= self.next_second {
@@ -1504,10 +1501,11 @@ impl App {
         let acts = self.gesture.is_some() || exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry || self.speech.is_some() || self.full || self.walked != 0.0;
         // Only following your mouse she needs no more pictures than for standing there: the timer is enough.
         self.lively = acts;
-        let saves = !acts && self.now >= self.lively_until && self.on_battery;
-        self.pace(hwnd, if saves { SAVING_FRAME_MS as u32 } else { TICK_MS });
+        let saves = !acts && self.now >= self.lively_until;
+        let pause = if saves && idle_secs() >= memory::AWAY_SECS { AWAY_FRAME_MS } else { SAVING_FRAME_MS };
+        self.pace(hwnd, if saves { pause as u32 } else { TICK_MS });
         // Changes of windows wake her in between.
-        if saves && self.now - self.last_tick < SAVING_FRAME_MS - 10 {
+        if saves && self.now - self.last_tick < pause - 10 {
             return;
         }
         let area = work_area();
@@ -2355,7 +2353,7 @@ impl App {
                 Some(Activity::YouTube) if mood::video_title(&front.title).is_none() && (self.feed.is_full() || self.coach.progress().is_some()) => for_fun(Group::YouTube, false),
                 Some(known) => known,
                 None if sites::is_institution(site) => Activity::Work,
-                None if sites::is_known_fun(site) && self.rules.get(&rules::site(site)).is_none() => {
+                None if sites::known_fun(site).is_some() && self.rules.get(&rules::site(site)).is_none() => {
                     self.guessed = Some(Guessed { rule: rules::site(site), name: site.clone(), words: title });
                     Activity::Fun
                 }
@@ -3168,7 +3166,7 @@ mod tests {
         let (rules, lessons) = (Rules::default(), Lessons::default());
         let site = |host: &str| judge_hidden(&Page::Site(host.into(), None), "Some title", &rules, &lessons);
         assert_eq!([site("x.com"), site("discord.com"), site("chess.com"), site("twitch.tv")], [Activity::Social, Activity::Social, Activity::Later(18), Activity::Fun]);
-        for harmless in ["youtube.com", "moodle.ruhr-uni-bochum.de", "github.com", "amazon.de", "reddit.com", "example.org"] {
+        for harmless in ["youtube.com", "moodle.ruhr-uni-bochum.de", "github.com", "amazon.de", "example.org"] {
             assert!(!mood::forbidden(site(harmless), 12), "{harmless}");
         }
         assert_eq!(judge_hidden(&Page::Local, "Discord", &rules, &lessons), Activity::Work);

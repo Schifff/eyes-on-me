@@ -1,14 +1,10 @@
-"""Finishes the recordings (depth, warmth, loudness) and writes voice/*.wav and src/voice_clips.rs."""
+"""Finishes the recordings (silence, loudness) and writes voice/*.wav and src/voice_clips.rs."""
 import json, pathlib
 import numpy as np
 from scipy import signal
 from scipy.io import wavfile
 
 LOUD = {"Angry": 0.14, "Happy": 0.1, "Annoyed": 0.095, "Sad": 0.055, "Disappointed": 0.07}
-# Percent of the length: more is deeper and slower. 106 is about one semitone.
-DEEPER = {"Angry": 104, "Happy": 102, "Sad": 107, "Disappointed": 107}
-# How much the sharp sounds are softened: anger keeps its edge.
-SOFT = {"Angry": 0.2, "Annoyed": 0.35, "Happy": 0.4, "Sad": 0.7, "Disappointed": 0.65}
 raw, out = pathlib.Path("tools/kokoro/raw"), pathlib.Path("voice")
 lines = json.loads((out / "lines.json").read_text(encoding="utf-8"))
 names = json.loads((raw / "index.json").read_text())
@@ -18,11 +14,7 @@ for i, line in enumerate(lines):
     rate, x = wavfile.read(raw / names[i])
     x = x.astype(np.float64)
     x /= np.abs(x).max()
-    x = signal.resample_poly(x, DEEPER.get(line["tone"], 106), 100)
     x = signal.sosfilt(signal.butter(2, 60, "high", fs=rate, output="sos"), x)
-    x += 0.35 * signal.sosfilt(signal.butter(2, 300, "low", fs=rate, output="sos"), x)
-    soft = SOFT.get(line["tone"], 0.55)
-    x = (1 - soft) * x + soft * signal.sosfilt(signal.butter(1, 3500, "low", fs=rate, output="sos"), x)
     level = np.sqrt(np.convolve(x**2, np.ones(480) / 480, "same"))
     heard = np.flatnonzero(level > 0.012)
     x = x[max(heard[0] - 900, 0) : heard[-1] + 3000]

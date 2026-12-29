@@ -281,13 +281,19 @@ pub fn load(bytes: &[u8]) -> Option<Model> {
         .iter()
         .filter_map(|b| Some((b["bone"].as_str()?.to_string(), index(&b["node"]).filter(|&n| n < nodes.len())?)))
         .collect();
-    let expressions = list(&vrm["blendShapeMaster"]["blendShapeGroups"])
+    let expressions: HashMap<String, Vec<(usize, usize, f32)>> = list(&vrm["blendShapeMaster"]["blendShapeGroups"])
         .iter()
         .filter_map(|g| {
             let binds = list(&g["binds"]).iter().filter_map(|b| Some((index(&b["mesh"])?, index(&b["index"])?, number(&b["weight"], 0.0) / 100.0)));
             Some((g["name"].as_str()?.to_lowercase(), binds.filter(|b| meshes.get(b.0).is_some_and(|m| b.1 < m.shapes.len())).collect()))
         })
         .collect();
+
+    // Most of the shapes of a face belong to no expression.
+    let used = |mesh, shape| expressions.values().flatten().any(|b: &(usize, usize, f32)| (b.0, b.1) == (mesh, shape));
+    for (m, mesh) in meshes.iter_mut().enumerate() {
+        mesh.shapes.iter_mut().enumerate().filter(|(i, _)| !used(m, *i)).for_each(|(_, s)| *s = Vec::new());
+    }
 
     let physics = &vrm["secondaryAnimation"];
     let groups = list(&physics["colliderGroups"]);

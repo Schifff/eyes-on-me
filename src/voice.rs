@@ -60,7 +60,7 @@ pub fn say(text: &str, now: u64) -> Option<Speech> {
         return None;
     };
     let (rate, sound) = samples(wav)?;
-    // Played faster she sounds higher. Only the simple way of playing cannot do that.
+    // Played faster she sounds higher. The simple way of playing below cannot do that.
     let rate = rate * crate::settings::get().voice as u32 / 100;
     let step = rate as usize * STEP_MS as usize / 1000;
     let mouth = lips(sound, step, rate);
@@ -77,11 +77,9 @@ enum Order {
     Silence,
 }
 
-/// Without a word for so long she closes her channel, so that Windows can end its sound process.
-const QUIET: Duration = Duration::from_secs(5 * 60);
-
 /// The effects of some sound drivers (Realtek with DTS) lose a megabyte in the sound process of Windows whenever a
-/// program opens a channel. So she opens one and says everything through it.
+/// program opens a channel. So she opens one, says everything through it, and never closes it: standing still it costs
+/// nothing.
 fn player() -> &'static Sender<Order> {
     static PLAYER: OnceLock<Sender<Order>> = OnceLock::new();
     PLAYER.get_or_init(|| {
@@ -98,17 +96,7 @@ fn speak_all(todo: Receiver<Order>) {
     let mut channel: Option<Channel> = None;
     let mut next: Option<Order> = None;
     loop {
-        let order = match next.take().map_or_else(|| todo.recv_timeout(QUIET), Ok) {
-            Ok(order) => order,
-            Err(RecvTimeoutError::Timeout) => {
-                channel = None;
-                match todo.recv() {
-                    Ok(order) => order,
-                    Err(_) => return,
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => return,
-        };
+        let Ok(order) = next.take().map_or_else(|| todo.recv(), Ok) else { return };
         let Order::Play { wav, rate, sound } = order else { continue };
         // She may speak through other speakers than the last time, or those may just be gone.
         let is_right = channel.as_ref().is_some_and(|c| c.rate == rate && default_device().is_ok_and(|d| d.1 == c.device));

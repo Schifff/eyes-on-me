@@ -4,7 +4,7 @@
 use crate::textures::{Format, Sheet};
 use crate::vrm::{Material, Mesh, Model, Vertex};
 use glam::{Mat4, Vec3, Vec4};
-use std::{ffi::c_void, mem::size_of};
+use std::{ffi::c_void, mem::size_of, time::Instant};
 use tiny_skia::Pixmap;
 use windows::{
     core::{s, Interface, Result, PCSTR},
@@ -190,7 +190,7 @@ Shown outline_pixel(Point p) {
 const SAMPLES: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC { Count: 8, Quality: 0 };
 /// Points along one side of the picture that the light sees.
 const SHADOW_SIZE: u32 = 2048;
-/// So many pictures later the canvas may become smaller again.
+/// So many pictures of a smooth movement later the canvas may become smaller again. That is five seconds.
 const SHRINK_AFTER: u32 = 300;
 
 /// In steps, so that breathing does not change the size.
@@ -350,6 +350,7 @@ struct Canvas {
     /// The most room she needed lately, and for how many pictures that has been counted.
     needed: (u32, u32),
     counted: u32,
+    used: Instant,
 }
 
 pub struct Gpu {
@@ -871,7 +872,9 @@ impl Gpu {
     fn canvas(&mut self, of: (u32, u32), needed: (u32, u32)) -> Result<()> {
         if let Some(c) = self.canvas.as_mut().filter(|c| c.of == of) {
             c.needed = (c.needed.0.max(needed.0), c.needed.1.max(needed.1));
-            c.counted += 1;
+            // Standing still she is drawn less often, but the time counts the same.
+            c.counted += (c.used.elapsed().as_millis() / 16).clamp(1, 20) as u32;
+            c.used = Instant::now();
             let fits = c.width >= needed.0 && c.height >= needed.1;
             // After a wide movement it stays large for a while, but not for hours.
             let too_large = c.counted >= SHRINK_AFTER && (c.width * c.height) as f32 > 1.3 * (room_for(c.needed.0) * room_for(c.needed.1)) as f32;
@@ -915,6 +918,7 @@ impl Gpu {
             // The first pose is often not the usual one, so it does not count, and she looks again soon.
             needed: if before == (0, 0) { (0, 0) } else { needed },
             counted: if before == (0, 0) { SHRINK_AFTER - 40 } else { 0 },
+            used: Instant::now(),
             smooth,
         });
         Ok(())

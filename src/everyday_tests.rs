@@ -130,8 +130,6 @@ kinopolis.de|Kinoprogramm Kinopolis Bochum|Aktuelles Kinoprogramm, Filme, Ticket
 telegram.org|Telegram Web|Telegram is a cloud-based mobile and desktop messaging app
 web.whatsapp.com|WhatsApp|WhatsApp Web
 chatgpt.com|ChatGPT|ChatGPT helps you get answers, find inspiration and be more productive.
-pinterest.com|Pinterest|Discover recipes, home ideas, style inspiration and other ideas to try.
-reddit.com|How do I fix this error? : r/learnprogramming|Reddit is a network of communities where people can dive into their interests, hobbies and passions.
 monkeytype.com|Monkeytype | A minimalistic, customizable typing test|The most customizable typing test website with a minimalistic design and a ton of features.
 duolingo.com|Duolingo - The world's best way to learn a language|Learn languages by playing a game. It's 100% free, fun, and scientifically proven to work.
 kahoot.com|Kahoot! | Learning games | Make learning awesome!|Kahoot! is a game-based learning platform that brings engagement and fun to school, work and home

@@ -150,9 +150,9 @@ pub fn known_site(host: &str) -> Option<Activity> {
         s.group(Group::Music, Activity::Fun)
     } else if host == "youtube.com" || host == "m.youtube.com" {
         s.group(Group::YouTube, Activity::YouTube)
-    } else if crate::sites::is_known_fun(host) {
+    } else if let Some(group) = crate::sites::known_fun(host) {
         // What you told her in her menu counts here too, so an ordinary ban is decided there.
-        return Some(s.group(Group::Shows, Activity::Fun)).filter(|a| *a != Activity::Fun);
+        return Some(s.group(group, Activity::Fun)).filter(|a| *a != Activity::Fun);
     } else {
         return None;
     };

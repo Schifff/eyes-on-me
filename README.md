@@ -35,7 +35,7 @@ She flirts, she commands, she never undresses. No explicit content.
 - **Three slips** in ten minutes, and you work ten minutes together with her.
 - **Writes you a letter every evening** with what you really did. Praise has to be earned.
 - **Sends you to bed**, and turns the PC off if you ask her to.
-- Uses little: about 100 MB and well under 1 % of a laptop processor while she stands there.
+- Uses little: about 80 MB and well under 1 % of a laptop processor while she stands there.
 
 ![What Vexie wants to know about you](docs/settings.png)
 

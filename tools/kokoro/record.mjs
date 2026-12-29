@@ -6,23 +6,21 @@ import fs from "node:fs";
 env.cacheDir = "./cache";
 
 // A voice file has rows of 256 numbers: the first half is how the voice sounds, the second half how it
-// speaks. Her sound is always the same mix. Each feeling borrows its manner of speaking from another
-// voice, and `push` exaggerates it. Speed 1 is normal talking.
-const sound = { af_kore: 0.45, af_nicole: 0.4, af_bella: 0.15 };
+// speaks. Her sound is always the same mix of two natural women's voices. For a feeling she speaks a little like
+// another woman. Never exaggerate that, mix in men or go below 0.85: then she sounds like a machine.
+const sound = { af_heart: 0.6, af_bella: 0.4 };
 const tones = {
-  Calm: { speed: 0.7, push: 1.0, manner: { af_kore: 0.65, af_nicole: 0.35 } },
-  Happy: { speed: 0.8, push: 1.6, manner: { af_jessica: 0.6, af_heart: 0.4 } },
-  Proud: { speed: 0.68, push: 1.15, manner: { af_aoede: 0.7, af_nicole: 0.3 } },
-  Annoyed: { speed: 0.74, push: 1.2, manner: { am_fenrir: 0.6, bf_emma: 0.4 } },
-  Angry: { speed: 0.92, push: 1.7, manner: { af_sarah: 1 } },
-  Sad: { speed: 0.88, push: 1.5, manner: { af_nicole: 1 } },
-  Disappointed: { speed: 0.7, push: 1.1, manner: { am_puck: 0.7, af_nicole: 0.3 } },
+  Calm: { speed: 0.92, manner: sound },
+  Happy: { speed: 1.0, manner: { af_heart: 0.4, af_bella: 0.6 } },
+  Proud: { speed: 0.9, manner: { af_heart: 0.5, af_bella: 0.25, af_nicole: 0.25 } },
+  Annoyed: { speed: 0.95, manner: { af_heart: 0.4, af_bella: 0.35, af_sarah: 0.25 } },
+  Angry: { speed: 1.02, manner: { af_heart: 0.3, af_bella: 0.3, af_sarah: 0.4 } },
+  Sad: { speed: 0.88, manner: { af_heart: 0.6, af_nicole: 0.4 } },
+  Disappointed: { speed: 0.88, manner: { af_heart: 0.7, af_nicole: 0.3 } },
 };
 // Punctuation also steers how a sentence is said.
 const spoken = {
   Angry: (t) => t.replace(/\.(?= |$)/g, "!"),
-  Sad: (t) => t.replace(/\.(?= |$)/g, "..."),
-  Disappointed: (t) => t.replace(/, /g, "... "),
 };
 const voices = "node_modules/kokoro-js/voices";
 const read = (name) => {
@@ -34,9 +32,9 @@ const blend = (parts) => {
   return all[0][0].map((_, i) => all.reduce((sum, [v, part]) => sum + v[i] * part, 0));
 };
 const base = blend(sound);
-for (const [tone, { push, manner }] of Object.entries(tones)) {
+for (const [tone, { manner }] of Object.entries(tones)) {
   const other = blend(manner);
-  const own = base.map((v, i) => (i % 256 < 128 ? v : v + (other[i] - v) * push));
+  const own = base.map((v, i) => (i % 256 < 128 ? v : other[i]));
   fs.writeFileSync(`${voices}/her_${tone}.bin`, Buffer.from(own.buffer));
 }
 
