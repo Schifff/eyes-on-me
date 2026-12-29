@@ -49,8 +49,10 @@ pub fn trace(what: impl FnOnce() -> String) {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("TEST_TRACE").is_some());
     if *ON {
         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis() % 1_000_000);
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(file("trace")) {
-            let _ = writeln!(f, "{ms} {}", what());
+        // Kept open: opening it again every time cost more than what is measured.
+        static FILE: std::sync::LazyLock<Option<std::fs::File>> = std::sync::LazyLock::new(|| std::fs::OpenOptions::new().append(true).create(true).open(file("trace")).ok());
+        if let Some(mut f) = FILE.as_ref() {
+            let _ = f.write_all(format!("{ms} {}\n", what()).as_bytes());
         }
     }
 }

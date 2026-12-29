@@ -20,6 +20,8 @@ mod mood;
 mod night;
 #[cfg(test)]
 mod rule_tests;
+#[cfg(test)]
+mod everyday_tests;
 mod rules;
 mod settings;
 mod settings_window;
@@ -32,7 +34,7 @@ mod voice;
 mod voice_clips;
 mod vrm;
 
-use apps::{Apps, Clue, Verdict};
+use apps::{Apps, Verdict};
 use brain::Lessons;
 use body::{Act, Body, Gesture, DANCES};
 use breaks::{Breaks, Due};
@@ -60,8 +62,8 @@ use windows_sys::{
         Foundation::*,
         Graphics::{Dwm::DwmFlush, Gdi::*},
         Security::*,
-        System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION}, Power::{GetSystemPowerStatus, IsPwrHibernateAllowed, SetSuspendState, SYSTEM_POWER_STATUS}, Shutdown::{InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED}, SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64}, Threading::*},
-        UI::{Accessibility::{SetWinEventHook, HWINEVENTHOOK}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION}, SystemServices::GUID_CONSOLE_DISPLAY_STATE, Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING, GetSystemPowerStatus, IsPwrHibernateAllowed, SetSuspendState, SYSTEM_POWER_STATUS}, Shutdown::{InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED}, SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64}, Threading::*},
+        UI::{Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
 
@@ -69,6 +71,10 @@ use windows_sys::{
 pub const ICON: *const u16 = 1 as *const u16;
 /// How often she moves. Everything that takes time uses the clock, because timers run late.
 const TICK_MS: u32 = 30;
+/// While she is hidden, only the rules need her.
+const HIDDEN_MS: u32 = GUARD_MS as u32;
+/// Nobody can see her: she only looks now and then whether you are back.
+const UNSEEN_MS: u32 = 250;
 /// While she moves, a new picture comes with every picture of the screen, but not more often than this.
 const SMOOTH_MS: f32 = 11.0;
 /// Even standing still she is painted this often, for example because the bar at her feet grows.
@@ -83,7 +89,9 @@ const GESTURE_PAUSE_MS: u64 = 25_000;
 /// Holding Esc this long puts her letter away.
 const PUT_AWAY_MS: u64 = 600;
 /// Your mouse on her face makes her talk at most this often.
-const TEASE_PAUSE_MS: u64 = 90_000;
+const TEASE_PAUSE_MS: u64 = 10 * 60_000;
+/// She has just told you off, so for so long she only wags her finger.
+const SCOLD_PAUSE_MS: u64 = 3 * 60_000;
 /// Standing quietly in her corner on battery she needs fewer pictures.
 const SAVING_FRAME_MS: u64 = 60;
 const BUBBLE_MS: u64 = 6_000;
@@ -101,7 +109,7 @@ const WALK: f32 = 0.8;
 const ANGRY_WALK: f32 = 1.3;
 static HER: &[u8] = include_bytes!("../model/companion.vrm");
 /// Pause between scoldings while a banned page stays open.
-const NAG_MS: u64 = 12_000;
+const NAG_MS: u64 = 60_000;
 const HIDE_MS: u64 = 60 * 60 * 1000;
 const CALL_CHECK_MS: u64 = 2_000;
 
@@ -117,6 +125,8 @@ const LEARNING: f32 = 0.6;
 const LONGEST_VIDEO: u32 = 45 * 60;
 /// How often she looks for something banned in front.
 const GUARD_MS: u64 = 200;
+/// After every change of a window she looks that often for so long.
+const ALERT_MS: u64 = 3_000;
 /// And how often in the other windows that you can see. Mostly Windows tells her earlier.
 const GUARD_ALL_MS: u64 = 1_000;
 /// How often she goes through the tabs that you do not see. With large pages that takes a quarter of a second, so it
@@ -131,6 +141,9 @@ const CLOSE_AGAIN_MS: u64 = 400;
 const BY_KEYBOARD_MS: u64 = 3_000;
 /// Pause after closing something, so that a slow browser is not told twice and loses another tab.
 const CLOSE_PAUSE_MS: u64 = 1_500;
+/// A program that is asked to close gets so much time for its own questions. Shorter than the time after which it would
+/// count as another offence.
+const GENTLE_PAUSE_MS: u64 = 6_000;
 /// How long she stays angry after she had to close something.
 const ANGER_MS: u64 = 6_000;
 /// Hold Esc this long to end a break early, or to quit at once.
@@ -251,15 +264,11 @@ static CHANGED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
 /// Windows calls this for every change of a window, also while she is busy. So it only takes a note.
 unsafe extern "system" fn on_change(_: HWINEVENTHOOK, event: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) {
-    journal::cost("event", || note_change(event, window, object, child));
+    journal::cost(if event == EVENT_OBJECT_NAMECHANGE { "event name" } else { "event" }, || note_change(window, object, child));
 }
 
-unsafe fn note_change(event: u32, window: HWND, object: i32, child: i32) {
+unsafe fn note_change(window: HWND, object: i32, child: i32) {
     if object != OBJID_WINDOW || child != 0 || window.is_null() || GetAncestor(window, GA_ROOT) != window {
-        return;
-    }
-    // Many programs change their titles all the time. Only pages matter.
-    if event == EVENT_OBJECT_NAMECHANGE && !is_browser_window(window) {
         return;
     }
     let Ok(mut changed) = CHANGED.lock() else { return };
@@ -276,6 +285,12 @@ unsafe fn is_browser_window(window: HWND) -> bool {
     let mut name = [0u16; 32];
     let len = GetClassNameW(window, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
     ["MozillaWindowClass", "Chrome_WidgetWin_1"].contains(&String::from_utf16_lossy(&name[..len]).as_str())
+}
+
+unsafe fn program_of(window: HWND) -> u32 {
+    let mut program = 0;
+    GetWindowThreadProcessId(window, &mut program);
+    program
 }
 
 /// It is somewhere on the screen, though maybe behind others.
@@ -310,6 +325,13 @@ struct Extras {
 
 /// The PC is locked, so nobody sees her.
 static LOCKED: AtomicBool = AtomicBool::new(false);
+/// The screen itself is switched off, as Windows does after some minutes without you.
+static DARK: AtomicBool = AtomicBool::new(false);
+
+/// Nobody can see her, so there is nothing to paint.
+fn is_unseen() -> bool {
+    LOCKED.load(Relaxed) || DARK.load(Relaxed)
+}
 
 /// Paints the heart on the letter 30 times a second, until this is dropped.
 struct Beating(Arc<AtomicBool>);
@@ -419,6 +441,10 @@ struct App {
     /// Short breaks so far, so that they take turns.
     breaks_taken: usize,
     next_guard: u64,
+    /// Until then something may still be going on in the windows, so she looks more often.
+    alert_until: u64,
+    /// Programs with windows like those of browsers, and what tells her about new titles there. None if it is no browser.
+    followed: Vec<(u32, Option<HWINEVENTHOOK>)>,
     next_guard_all: u64,
     next_sweep: u64,
     /// Hidden tabs that are being closed, by window and name, and since when.
@@ -427,6 +453,9 @@ struct App {
     closing: HashMap<isize, u64>,
     by_keyboard: HashMap<isize, u64>,
     scout: Scout,
+    /// Looks after the tabs you do not see. While Firefox loads a page that can take seconds, and the page in front must
+    /// not wait for it.
+    sweeper: Scout,
     /// The page in front, as she last saw it.
     seen: HashMap<isize, Seen>,
     asked: HashMap<isize, Asked>,
@@ -451,6 +480,8 @@ struct App {
     warned: Option<u16>,
     night: Night,
     next_second: u64,
+    /// How often Windows wakes her at the moment
+    timer: u32,
     /// The last window in which you worked.
     last_work: HWND,
     escape_since: Option<u64>,
@@ -523,6 +554,9 @@ struct App {
     /// Since when your mouse has been resting on her face.
     touched: Option<u64>,
     next_tease: u64,
+    /// When she may speak again without a need, and when she may tell you off again.
+    next_chat: u64,
+    next_scolding: u64,
     hidden_until: u64,
     in_call: bool,
     /// You asked to see her during this call anyway.
@@ -629,6 +663,10 @@ fn run() {
         let breaks = Breaks::default();
         let rules = Rules::load(&rules_path());
         let hello = if !private { mood::NOT_PRIVATE } else if companion.worked == 0 { mood::INTRODUCTION } else { mood::HELLO };
+        let thread = GetCurrentThreadId();
+        let wake = move || {
+            PostThreadMessageW(thread, LOOK_MESSAGE, 0, 0);
+        };
         let app = App {
             curtain,
             breaks,
@@ -643,17 +681,15 @@ fn run() {
             // Which exercises come first can be chosen for a test.
             breaks_taken: if cfg!(debug_assertions) { std::env::var("TEST_TURN").ok().and_then(|n| n.parse().ok()).unwrap_or(0) } else { 0 },
             next_guard: 0,
+            alert_until: 0,
+            followed: Vec::new(),
             next_guard_all: 0,
             next_sweep: 0,
             swept: HashMap::new(),
             closing: HashMap::new(),
             by_keyboard: HashMap::new(),
-            scout: Scout::start({
-                let thread = GetCurrentThreadId();
-                move || {
-                    PostThreadMessageW(thread, LOOK_MESSAGE, 0, 0);
-                }
-            }),
+            scout: Scout::start(wake),
+            sweeper: Scout::start(wake),
             seen: HashMap::new(),
             asked: HashMap::new(),
             offences: Offences::default(),
@@ -674,6 +710,7 @@ fn run() {
             warned: None,
             night: Night::default(),
             next_second: 0,
+            timer: TICK_MS,
             last_work: null_mut(),
             escape_since: None,
             anger_until: 0,
@@ -728,19 +765,25 @@ fn run() {
             pet_until: 0,
             touched: None,
             next_tease: 0,
+            next_chat: now + settings::get().talk as u64 * 60_000,
+            next_scolding: 0,
             hidden_until: 0,
             in_call: false,
             show_in_call: false,
             visible: true,
         };
         let mut app = app;
-        app.say(hello);
+        if hello != mood::HELLO || settings::get().talk > 0 {
+            app.say(hello);
+        }
         body::forget_tiny_numbers();
         APP.set(Some(app));
         tray(hwnd, NIM_ADD);
         WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        RegisterPowerSettingNotification(hwnd, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE] {
+        // Changes of titles come only from browsers, see `follow`: other programs send dozens of them every second.
+        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_SHOW] {
             SetWinEventHook(event, event, null_mut(), Some(on_change), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
         SetTimer(hwnd, 1, TICK_MS, None);
@@ -779,7 +822,7 @@ fn run() {
 fn judge_hidden(page: &Page, title: &str, rules: &Rules, lessons: &Lessons) -> Activity {
     let allowed = |yes: bool| if yes { Activity::Work } else { Activity::Fun };
     match page {
-        Page::Video(v) => for_fun(Group::YouTube, rules.get(&rules::channel(&v.channel)).unwrap_or_else(|| video::may_stay(page, title, lessons))),
+        Page::Video(v) => judge_video(page, title, rules.get(&rules::channel(&v.channel)), lessons),
         Page::Site(site, _) => match mood::known_site(site) {
             Some(Activity::YouTube) => Activity::Work, // the start page only matters while you scroll there
             Some(known) => known,
@@ -788,6 +831,12 @@ fn judge_hidden(page: &Page, title: &str, rules: &Rules, lessons: &Lessons) -> A
         },
         _ => Activity::Work,
     }
+}
+
+/// `said` is what you told her about its channel. Without that, songs count as music, the rest depends on the video.
+fn judge_video(page: &Page, title: &str, said: Option<bool>, lessons: &Lessons) -> Activity {
+    let group = if video::is_song(page) { Group::Music } else { Group::YouTube };
+    for_fun(group, said.unwrap_or_else(|| video::may_stay(page, title, lessons)))
 }
 
 /// Entertainment, unless it is for studying. What that means for this group is up to you.
@@ -803,6 +852,10 @@ fn with_her(then: impl FnOnce(&mut App)) {
             then(app);
         }
     });
+}
+
+fn same_guid(a: &windows_sys::core::GUID, b: &windows_sys::core::GUID) -> bool {
+    (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
 }
 
 /// Hands a message to its window, or lets her look at what has changed.
@@ -827,6 +880,14 @@ unsafe extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         // The checkup presses everything in the menu this way.
         PICK_MESSAGE if cfg!(debug_assertions) => pick(hwnd, wp),
         TRAY_MESSAGE if matches!(lp as u32, WM_LBUTTONUP | WM_RBUTTONUP) => tray_menu(hwnd),
+        // The screen goes off, on, or only gets darker.
+        WM_POWERBROADCAST if wp as u32 == PBT_POWERSETTINGCHANGE && lp != 0 => {
+            let news = &*(lp as *const POWERBROADCAST_SETTING);
+            if same_guid(&news.PowerSetting, &GUID_CONSOLE_DISPLAY_STATE) {
+                DARK.store(news.Data[0] == 0, Relaxed);
+                journal::trace(|| format!("the screen is {}", ["off", "on", "dimmed"][news.Data[0].min(2) as usize]));
+            }
+        }
         // Locked or unlocked. This can arrive while she is busy, so it is only noted here.
         WM_WTSSESSION_CHANGE if [WTS_SESSION_LOCK, WTS_SESSION_UNLOCK].contains(&(wp as u32)) => LOCKED.store(wp as u32 == WTS_SESSION_LOCK, Relaxed),
         // Windows is shutting down or you are signing out
@@ -1317,6 +1378,13 @@ unsafe fn idle_secs() -> u32 {
 }
 
 impl App {
+    /// Every time she wakes up costs energy, also if she then has nothing to do.
+    unsafe fn pace(&mut self, hwnd: HWND, ms: u32) {
+        if self.timer != ms && SetTimer(hwnd, 1, ms, None) != 0 {
+            self.timer = ms;
+        }
+    }
+
     unsafe fn tick(&mut self, hwnd: HWND) {
         #[cfg(debug_assertions)]
         let began = Instant::now();
@@ -1334,7 +1402,8 @@ impl App {
             self.watch_the_clock();
         }
         self.hear();
-        if LOCKED.load(Relaxed) {
+        if is_unseen() {
+            self.pace(hwnd, UNSEEN_MS);
             self.wait_until_unlocked();
             return;
         }
@@ -1352,6 +1421,7 @@ impl App {
             }
         }
         if !visible {
+            self.pace(hwnd, HIDDEN_MS);
             self.next_watch = self.now + 1000;
             self.end_rest();
             self.lively = false;
@@ -1362,7 +1432,7 @@ impl App {
             }
             // Hidden by hand she still keeps the rules, but silently. In a call she touches nothing.
             if !self.in_call && self.now >= self.next_guard {
-                self.next_guard = self.now + GUARD_MS;
+                self.next_guard = self.now + self.guard_pause();
                 journal::cost(" guard", || self.guard_all());
             }
             return;
@@ -1375,7 +1445,7 @@ impl App {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         if self.rest.is_none() && self.now >= self.next_guard {
-            self.next_guard = self.now + GUARD_MS;
+            self.next_guard = self.now + self.guard_pause();
             journal::cost(" guard", || self.guard_all());
         }
         if self.rest.is_some() {
@@ -1434,7 +1504,10 @@ impl App {
         let acts = self.gesture.is_some() || exercise.is_some() || reporting || joyful || petting || mood == Mood::Angry || self.speech.is_some() || self.full || self.walked != 0.0;
         // Only following your mouse she needs no more pictures than for standing there: the timer is enough.
         self.lively = acts;
-        if !acts && self.now >= self.lively_until && self.now - self.last_tick < SAVING_FRAME_MS && self.on_battery {
+        let saves = !acts && self.now >= self.lively_until && self.on_battery;
+        self.pace(hwnd, if saves { SAVING_FRAME_MS as u32 } else { TICK_MS });
+        // Changes of windows wake her in between.
+        if saves && self.now - self.last_tick < SAVING_FRAME_MS - 10 {
             return;
         }
         let area = work_area();
@@ -1534,7 +1607,7 @@ impl App {
         self.touched = if on_face { self.touched.or(Some(self.now)) } else { None };
         let shy = self.touched.is_some_and(|since| self.now - since > 600) && mood != Mood::Angry;
         // She has something to say about that, but not every time.
-        if shy && settings::get().talk && self.now >= self.next_tease && self.speech.is_none() && self.now >= self.quiet_at && self.report.is_none() && exercise.is_none() {
+        if shy && settings::get().talk > 0 && self.now >= self.next_tease && self.speech.is_none() && self.now >= self.quiet_at && self.report.is_none() && exercise.is_none() {
             self.next_tease = self.now + TEASE_PAUSE_MS;
             self.gesture = Some((if self.now % 2 == 0 { Gesture::Wag } else { Gesture::Wink }, self.now));
             self.say(mood::TOUCHED[(self.now / 1_000) as usize % mood::TOUCHED.len()]);
@@ -1824,7 +1897,7 @@ impl App {
         // She waits until you are there to hear it.
         let chosen = settings::get();
         let report = chosen.report && chosen.days[this_hour().day] && self.day.is_due(now.wHour, chosen.report_at);
-        if report && self.rest.is_none() && self.report.is_none() && !self.is_hidden() && !LOCKED.load(Relaxed) && idle_secs() < 30 && !full_screen() {
+        if report && self.rest.is_none() && self.report.is_none() && !self.is_hidden() && !is_unseen() && idle_secs() < 30 && !full_screen() {
             self.day.reported = true;
             let _ = fs::write(day_path(), self.day.write());
             self.give_report();
@@ -1994,7 +2067,7 @@ impl App {
             self.coach.stop();
         }
         match self.coach.tick(self.now / 1000, working) {
-            Some(News::Halfway) => self.say(sprint::HALFWAY),
+            Some(News::Halfway) => self.chat(sprint::HALFWAY),
             Some(News::Finished) => {
                 journal::note("sprint finished");
                 self.day.sprints += 1;
@@ -2031,44 +2104,42 @@ impl App {
         if self.companion.worked != before && self.companion.worked % 60 == 0 || mood == Mood::Angry && now.wSecond % 10 == 0 {
             let _ = write_save(&self.companion);
         }
+        // For more than a moment: usually she has closed it by now, and says so herself.
+        let still_angry = mood == Mood::Angry && self.mood == Mood::Angry;
         self.mood = mood;
-        // Only anger may interrupt what she is saying. She repeats it while you keep going.
-        let finished = self.now >= self.quiet_at;
-        let talk = settings::get().talk;
-        let changed = mood != self.spoken_mood && (finished || mood == Mood::Angry);
-        let nags = mood == Mood::Angry && self.now >= self.quiet_at + NAG_MS && idle < 60;
+        // Only anger may interrupt what she is saying, and it always speaks. She repeats it while you keep going.
+        let angry = still_angry && self.now >= self.next_scolding && idle < 60;
+        let line = mood::line(mood, activity, self.said_count);
         if let Some(praise) = self.companion.finish_session(before, GetTickCount() / 7) {
             if praise == mood::RARE_PRAISE {
                 self.pet_until = self.now + PET_MS;
             }
             self.gesture = Some((Gesture::Wink, self.now));
-            self.say(praise);
+            self.chat(praise);
             let _ = write_save(&self.companion);
-        } else if changed || nags || (self.companion.worked != before && self.companion.worked % mood::session() == mood::session() / 2) {
-            // Otherwise she stays quiet: chatter while you focus would be one more distraction.
-            self.say(mood::line(mood, activity, self.said_count));
+        } else if angry {
+            self.next_scolding = self.now + NAG_MS;
+            self.say(line);
             self.said_count += 1;
-            self.spoken_mood = mood;
-        } else if let Some(endurance) = endurance.filter(|_| working_hour && finished && talk) {
-            let turn = self.said_count;
-            self.said_count += 1;
-            self.say(match endurance {
-                Endurance::Soon => memory::SOON[turn % memory::SOON.len()],
-                Endurance::Longer => memory::LONGER[turn % memory::LONGER.len()],
+        } else if mood != self.spoken_mood && mood != Mood::Angry {
+            self.chat(line);
+        } else if let Some(endurance) = endurance.filter(|_| working_hour) {
+            self.chat(match endurance {
+                Endurance::Soon => memory::SOON[self.said_count % memory::SOON.len()],
+                Endurance::Longer => memory::LONGER[self.said_count % memory::LONGER.len()],
             });
             self.gesture = Some((if endurance == Endurance::Soon { Gesture::Lean } else { Gesture::Wink }, self.now));
-        } else if back && working_hour && finished && talk {
-            self.say(memory::BACK[self.said_count % memory::BACK.len()]);
-            self.said_count += 1;
+        } else if back && working_hour {
+            self.chat(memory::BACK[self.said_count % memory::BACK.len()]);
             self.gesture = Some((Gesture::Beckon, self.now));
-        } else if working_hour && idle < 60 && finished && talk && self.weak_hours.contains(&now.wHour) && self.warned != Some(now.wHour) {
+        } else if working_hour && idle < 60 && self.weak_hours.contains(&now.wHour) && self.warned != Some(now.wHour) {
             self.warned = Some(now.wHour);
-            self.say(memory::WEAK_HOUR[now.wDay as usize % memory::WEAK_HOUR.len()]);
+            self.chat(memory::WEAK_HOUR[now.wDay as usize % memory::WEAK_HOUR.len()]);
         }
-        if self.drift.tick(activity, working_hour && idle < memory::AWAY_SECS) && finished && talk {
+        self.spoken_mood = mood;
+        if self.drift.tick(activity, working_hour && idle < memory::AWAY_SECS) {
             journal::note("drifting");
-            self.say(memory::DRIFTING[self.said_count % memory::DRIFTING.len()]);
-            self.said_count += 1;
+            self.chat(memory::DRIFTING[self.said_count % memory::DRIFTING.len()]);
             self.gesture = Some((Gesture::Lean, self.now));
         }
     }
@@ -2076,7 +2147,7 @@ impl App {
     /// Takes in what the scout has found out, and acts on it at once.
     unsafe fn hear(&mut self) {
         let mut about = Vec::new();
-        while let Ok(reply) = self.scout.replies.try_recv() {
+        while let Ok(reply) = self.scout.replies.try_recv().or_else(|_| self.sweeper.replies.try_recv()) {
             match reply {
                 video::Reply::Page(answer) => {
                     let window = answer.window;
@@ -2122,6 +2193,12 @@ impl App {
         self.now = self.clock.1 + self.clock.0.elapsed().as_millis() as u64;
         self.hear();
         let changed = CHANGED.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
+        if !changed.is_empty() {
+            self.alert_until = self.now + ALERT_MS;
+        }
+        for &window in changed.iter().filter(|&&w| is_browser_window(w as HWND)) {
+            self.follow(window as HWND);
+        }
         if self.may_guard() {
             let front = GetForegroundWindow();
             self.guard(front, true);
@@ -2133,7 +2210,29 @@ impl App {
 
     /// Not in a call, not in a break, and not while the PC is locked.
     fn may_guard(&self) -> bool {
-        !self.in_call && self.rest.is_none() && !LOCKED.load(Relaxed)
+        !self.in_call && self.rest.is_none() && !is_unseen()
+    }
+
+    /// Pages can change without a word, so browsers are looked at more often. For everything else Windows wakes her.
+    unsafe fn guard_pause(&self) -> u64 {
+        let front = program_of(GetForegroundWindow());
+        if self.now < self.alert_until || self.followed.iter().any(|(program, hook)| *program == front && hook.is_some()) { GUARD_MS } else { GUARD_ALL_MS }
+    }
+
+    /// From now on Windows tells her about new titles in this browser.
+    unsafe fn follow(&mut self, window: HWND) {
+        let program = program_of(window);
+        if program == 0 || self.followed.iter().any(|f| f.0 == program) {
+            return;
+        }
+        if !describe(window).is_browser() {
+            self.followed.push((program, None));
+            return;
+        }
+        let hook = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, null_mut(), Some(on_change), program, 0, WINEVENT_OUTOFCONTEXT);
+        if !hook.is_null() {
+            self.followed.push((program, Some(hook)));
+        }
     }
 
     /// The regular round, in case Windows did not tell about something.
@@ -2142,8 +2241,20 @@ impl App {
         self.guard(front, true);
         if self.now >= self.next_guard_all {
             self.next_guard_all = self.now + GUARD_ALL_MS;
-            for window in browser_windows().into_iter().filter(|&w| w != front) {
-                self.guard(window, false);
+            let windows = browser_windows();
+            let open: Vec<u32> = windows.iter().map(|&w| program_of(w)).collect();
+            self.followed.retain(|(program, hook)| {
+                let stays = open.contains(program);
+                if let Some(hook) = hook.filter(|_| !stays) {
+                    UnhookWinEvent(hook);
+                }
+                stays
+            });
+            for window in windows {
+                self.follow(window);
+                if window != front {
+                    self.guard(window, false);
+                }
             }
         }
         let page_appears = self.asked.values().any(|a| self.now - a.first < NEW_PAGE_MS);
@@ -2151,7 +2262,7 @@ impl App {
         if self.now >= self.next_sweep + if page_appears { 2 * SWEEP_MS } else { 0 } && mood::is_working_hour(this_hour()) && settings::get().hidden {
             self.next_sweep = self.now + SWEEP_MS;
             for window in browser_windows().into_iter().filter(|&w| describe(w).is_browser()) {
-                self.scout.sweep(window as isize);
+                self.sweeper.sweep(window as isize);
             }
         }
     }
@@ -2170,7 +2281,7 @@ impl App {
                 continue;
             }
             self.swept.insert(key, self.now);
-            self.scout.close_hidden(window, name, address);
+            self.sweeper.close_hidden(window, name, address);
         }
     }
 
@@ -2237,7 +2348,7 @@ impl App {
                 let rule = rules::channel(&v.channel);
                 let said = self.rules.get(&rule);
                 self.guessed = Some(Guessed { rule, name: v.channel.clone(), words: v.words() });
-                for_fun(Group::YouTube, said.unwrap_or_else(|| video::may_stay(&page, &title, &self.lessons)))
+                judge_video(&page, &title, said, &self.lessons)
             }
             Page::Site(site, about) => match mood::known_site(site) {
                 // The start page is fine for a short search, but not to live there.
@@ -2286,7 +2397,7 @@ impl App {
         }
         match activity {
             // Store apps all share one program, so only the title says what they are.
-            Activity::Unknown if front.is("ApplicationFrameHost.exe") && self.lessons.read(&front.title).fun >= apps::SURE => for_fun(Group::Games, false),
+            Activity::Unknown if front.is("ApplicationFrameHost.exe") && sites::is_fun_app(&front.title) => for_fun(Group::Games, false),
             Activity::Unknown if !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\") => {
                 let rule = rules::app(&front.path);
                 let known = self.rules.get(&rule);
@@ -2298,7 +2409,7 @@ impl App {
                     Some(true) => Activity::Work,
                     Some(false) => Activity::Fun,
                     None => match self.apps.judge(&front.path, &self.lessons) {
-                        Verdict::Fun(_) => for_fun(Group::Games, false),
+                        Verdict::Fun | Verdict::Game => for_fun(Group::Games, false),
                         Verdict::Work => Activity::Work,
                         Verdict::Fine => activity,
                     },
@@ -2319,7 +2430,8 @@ impl App {
         if !in_front && !browser && !mood::must_close(front.exe(), hour) {
             return; // other programs only matter while you use them
         }
-        let id = window as isize;
+        // A program's question whether to save belongs to its window, and must not be closed while you answer it.
+        let id = if browser { window } else { GetAncestor(window, GA_ROOTOWNER) } as isize;
         if browser && self.swept.keys().any(|(w, name)| *w == id && mood::is_title_of(&front.title, name)) {
             return; // she is just closing this one herself, you have not opened it
         }
@@ -2329,20 +2441,15 @@ impl App {
         if !in_front {
             self.guessed = guessed; // corrections are about what you use
         }
-        // In a sprint everything that is not work is put away. That loses nothing.
-        let puts_away = in_front && activity == Activity::Unknown && !browser && self.visible && self.coach.progress().is_some() && !front.is("eyes-on-me.exe") && !front.path.is_empty() && !front.path.to_lowercase().contains("\\windows\\");
-        if puts_away {
-            if self.offences.is_new(front.exe(), self.now) {
-                journal::note(&format!("put away during a sprint: {}", front.exe()));
-            }
-            ShowWindowAsync(front.window, SW_MINIMIZE);
-            return;
-        }
         if self.closing.get(&id).is_some_and(|&when| self.now.saturating_sub(when) < CLOSE_AGAIN_MS) {
             return; // it has just been told
         }
+        if mood::forbidden(activity, hour) {
+            self.alert_until = self.now + ALERT_MS; // she watches it until it is gone
+        }
         // The button did not work just now. The keyboard only reaches the window in front.
         let by_keyboard = in_front && self.by_keyboard.get(&id).is_some_and(|&when| self.now.saturating_sub(when) < BY_KEYBOARD_MS);
+        let mut gently = false;
         let closed = if mood::must_close(front.exe(), hour) {
             close_program(front.exe())
         } else if !mood::forbidden(activity, hour) {
@@ -2361,15 +2468,16 @@ impl App {
                 return; // not a safe moment, try again in an instant
             }
             true
-        } else if matches!(self.apps.judge(&front.path, &self.lessons), Verdict::Fun(Clue::WindowsSaysGame | Clue::GameFiles)) && settings::get().own_app(front.exe()).is_none() {
+        } else if self.apps.judge(&front.path, &self.lessons) == Verdict::Game && settings::get().own_app(front.exe()).is_none() {
             close_program(front.exe())
         } else {
-            // Only words gave it away, so be gentle: the program may still ask you to save.
+            // She could be wrong, so be gentle: the program may still ask you to save.
+            gently = true;
             PostMessageW(front.window, WM_CLOSE, 0, 0) != 0
         };
         journal::trace(|| format!("told window {id:x} to close: {closed}"));
         // Ctrl+W hits whatever is there, so a slow browser must not be told twice.
-        let pause = if by_keyboard { CLOSE_PAUSE_MS - CLOSE_AGAIN_MS } else { 0 };
+        let pause = if by_keyboard { CLOSE_PAUSE_MS - CLOSE_AGAIN_MS } else if gently { GENTLE_PAUSE_MS } else { 0 };
         self.closing.insert(id, self.now + pause);
         let what = if browser { mood::page_title(&front.title) } else { front.exe().to_string() };
         if !self.offences.is_new(&what, self.now) {
@@ -2397,7 +2505,8 @@ impl App {
             self.say(sprint::START);
             self.gesture = Some((Gesture::Lean, self.now));
             self.return_to_work();
-        } else if !speaking {
+        } else if !speaking && (!closed || self.now >= self.next_scolding) {
+            self.next_scolding = self.now + if closed { SCOLD_PAUSE_MS } else { NAG_MS };
             let feed = activity == Activity::Fun && mood::classify(front.exe(), &front.title) == Activity::YouTube && mood::video_title(&front.title).is_none();
             self.say(if !closed { mood::CANNOT_CLOSE } else if feed { mood::ENOUGH_FEED[0] } else { remark });
             self.said_count += 1;
@@ -2612,7 +2721,19 @@ impl App {
         self.say(text);
     }
 
+    /// Something nice to hear, but nothing you need. Mostly she keeps it to herself: every word costs you your thought.
+    fn chat(&mut self, text: &str) {
+        let pause = settings::get().talk as u64 * 60_000;
+        if pause == 0 || self.now < self.next_chat || self.now < self.quiet_at || self.watching_video || self.report.is_some() || self.is_hidden() {
+            return;
+        }
+        self.next_chat = self.now + pause;
+        self.said_count += 1;
+        self.say(text);
+    }
+
     fn say(&mut self, text: &str) {
+        journal::trace(|| "says something".into());
         let text = mood::for_you(text, settings::get().call);
         self.text = text.to_string();
         self.speak(text);
@@ -2621,7 +2742,7 @@ impl App {
     }
 
     fn speak(&mut self, text: &str) {
-        if self.is_hidden() || LOCKED.load(Relaxed) {
+        if self.is_hidden() || is_unseen() {
             return;
         }
         self.speech = voice::say(mood::for_you(text, settings::get().call), self.now);

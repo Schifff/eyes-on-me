@@ -87,6 +87,9 @@ fn let_you_decide(exe: &str) -> Option<Activity> {
     if exe.starts_with("discord") {
         return Some(s.group(Group::Discord, Activity::Social));
     }
+    if crate::sites::is_music_player(exe) {
+        return Some(s.group(Group::Music, Activity::Fun));
+    }
     // Lucas Chess
     (exe == "lucasr").then(|| s.group(Group::Chess, Activity::Fun))
 }
@@ -143,6 +146,8 @@ pub fn known_site(host: &str) -> Option<Activity> {
         s.group(Group::X, Activity::Social)
     } else if is(&["chess.com", "lichess.org", "chesspuzzle.net", "listudy.org", "chess24.com", "chesstempo.com"]) {
         s.group(Group::Chess, Activity::Fun)
+    } else if crate::sites::is_music(host) {
+        s.group(Group::Music, Activity::Fun)
     } else if host == "youtube.com" || host == "m.youtube.com" {
         s.group(Group::YouTube, Activity::YouTube)
     } else if crate::sites::is_known_fun(host) {

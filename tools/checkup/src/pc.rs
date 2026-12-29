@@ -288,11 +288,26 @@ fn read_graphics(text: &str, pid: u32) -> Graphics {
     g
 }
 
+pub const QUESTION: &str = "Save your work?";
+
+/// Like a program with work that is not saved
+unsafe extern "system" fn ask_before_closing(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CLOSE {
+        let title: Vec<u16> = QUESTION.encode_utf16().chain([0]).collect();
+        MessageBoxW(window, title.as_ptr(), title.as_ptr(), MB_OK);
+        return 0;
+    }
+    DefWindowProcW(window, msg, wp, lp)
+}
+
 /// A plain window with this title, until it is closed. This is what the copies called Discord.exe and so on show.
 pub fn show_plain_window(name: &str) {
     unsafe {
         let title: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let window = CreateWindowExW(0, w!("STATIC"), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 200, 420, 240, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+        if name.starts_with("Asking") {
+            SetWindowLongPtrW(window, GWLP_WNDPROC, ask_before_closing as *const () as isize);
+        }
         SetForegroundWindow(window);
         let (mut msg, began) = (std::mem::zeroed(), Instant::now());
         // Never longer than a minute, whatever happens to the program that started it.

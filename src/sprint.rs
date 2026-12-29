@@ -1,5 +1,5 @@
 //! What happens when you break the rules again and again. Locking the screen would only stop you from
-//! working, so instead she gets you started: ten minutes in which only work stays open.
+//! working, so instead she gets you started: ten minutes of work, with her beside you.
 //! No Windows calls here, so it is easy to test.
 
 /// So many times as you have chosen, within this many seconds, start a sprint.

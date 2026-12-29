@@ -22,13 +22,16 @@ She flirts, she commands, she never undresses. No explicit content.
 ## What she does
 
 - **Closes what tempts you**, at once and without asking: Instagram, Discord, X, streaming, games, and whatever you
-  confess to her. Tabs you have hidden behind others as well.
+  confess to her. Tabs you have hidden behind others as well. What she does not know, she leaves alone.
 - **Knows a lecture from a cat video.** YouTube stays open for studying and closes for fun.
-- **Never touches** universities, exams, live lectures, your own projects on `localhost`, or shops. In a call or an exam
+- **Never touches** universities, exams, live lectures, your own projects on `localhost`, or shops. Music may play, unless
+  you ban it. In a call or an exam
   she disappears by herself.
 - **Leads your breaks:** six short exercises for your eyes, and standing up. The screen gets dark, and she gives the
   orders.
 - **Learns you:** at which hour you get weak, how long you last, and what tempts you. She steps in shortly before.
+- **Knows when to be quiet.** At most one tease or word of praise an hour. Rarely, often or never, if you prefer. Her voice can
+  be deep, warm or light.
 - **Three slips** in ten minutes, and you work ten minutes together with her.
 - **Writes you a letter every evening** with what you really did. Praise has to be earned.
 - **Sends you to bed**, and turns the PC off if you ask her to.
@@ -67,8 +70,9 @@ stay open there.
   a small model in the program.
 - Screen shares and screenshots do not show her.
 
-She closes programs and tabs. That is her job, but **what is not saved in a banned program can be lost**. Programs you add
-yourself are asked politely to close, so that they can still ask you to save.
+She closes programs and tabs. That is her job, but **what is not saved in a banned program can be lost**. Only
+Discord, chess and what is certainly a game are ended at once. Everything else is asked politely to close, so that it can still ask
+you to save.
 
 ## Build her yourself
 

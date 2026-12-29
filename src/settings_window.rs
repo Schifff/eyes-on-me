@@ -21,7 +21,7 @@ use windows_sys::{
 
 const WIDTH: f32 = 480.0;
 /// So many of your own sites and programs are visible at once.
-const ROWS: usize = 5;
+const ROWS: usize = 4;
 const BACK: u32 = 0x1e1626;
 const PANEL: u32 = 0x2b2036;
 const QUIET: u32 = 0x4a3a58;
@@ -294,10 +294,10 @@ fn temptations(p: &mut Page, s: &Settings, view: &View) {
             p.button(Action::Change(Item::Remove(which), None), [437.0, y + 5.0, 457.0, y + 25.0]);
         }
     };
-    p.head("I know these already", 84.0, 8.0 * HIGH + 12.0);
+    p.head("I know these already", 84.0, GROUPS.len() as f32 * HIGH + 12.0);
     (0..GROUPS.len()).for_each(|i| row(p, i, 90.0 + i as f32 * HIGH));
 
-    let top = 386.0;
+    let top = 417.0;
     p.head("Your own weak spots", top, ROWS as f32 * HIGH + 60.0);
     if s.own.is_empty() {
         p.text("None? I don't believe you. Type one below.", 36.0, top + 12.0, 400.0, 14.0, SOFT, Align::Left);
@@ -319,31 +319,33 @@ fn temptations(p: &mut Page, s: &Settings, view: &View) {
 
 fn about_me(p: &mut Page, s: &Settings, view: &View) {
     let right = WIDTH - 36.0;
-    p.head("How I talk to you", 84.0, 160.0);
+    p.head("How I talk to you", 84.0, 198.0);
     p.row("You are", 92.0);
     who(p, s, 92.0);
     p.row("How loud I am", 130.0);
     p.wide_number(s, Item::Volume, right, 130.0, 80.0);
     p.row("Write it down as well", 168.0);
     p.switch(Action::Change(Item::Written, None), 168.0);
-    p.row("Let me tease you", 206.0);
-    p.switch(Action::Change(Item::Talk, None), 206.0);
+    p.row("My voice", 206.0);
+    p.wide_number(s, Item::Voice, right, 206.0, 92.0);
+    p.row("I tease and praise you", 244.0);
+    p.wide_number(s, Item::Talk, right, 244.0, 92.0);
 
-    p.head("How strict I am", 286.0, 160.0);
-    p.row("I'm proud of you after", 294.0);
-    p.wide_number(s, Item::Session, right, 294.0, 80.0);
-    p.row("Slips until I work beside you", 332.0);
-    p.wide_number(s, Item::Strikes, right, 332.0, 80.0);
-    p.row("You think before you leave me", 370.0);
-    p.wide_number(s, Item::Think, right, 370.0, 80.0);
-    p.row("I also close what you hide", 408.0);
-    p.switch(Action::Change(Item::Hidden, None), 408.0);
+    p.head("How strict I am", 320.0, 160.0);
+    p.row("I'm proud of you after", 328.0);
+    p.wide_number(s, Item::Session, right, 328.0, 80.0);
+    p.row("Slips until I work beside you", 366.0);
+    p.wide_number(s, Item::Strikes, right, 366.0, 80.0);
+    p.row("You think before you leave me", 404.0);
+    p.wide_number(s, Item::Think, right, 404.0, 80.0);
+    p.row("I also close what you hide", 442.0);
+    p.switch(Action::Change(Item::Hidden, None), 442.0);
 
-    p.head("How much of me you get", 488.0, 84.0);
-    p.row("My size", 496.0);
-    p.wide_number(s, Item::Size, right, 496.0, 80.0);
-    p.row("I start together with Windows", 534.0);
-    p.switch(Action::Startup, 534.0);
+    p.head("How much of me you get", 518.0, 84.0);
+    p.row("My size", 526.0);
+    p.wide_number(s, Item::Size, right, 526.0, 80.0);
+    p.row("I start together with Windows", 564.0);
+    p.switch(Action::Startup, 564.0);
     let _ = view;
 }
 
@@ -378,7 +380,9 @@ fn remark(item: Item, before: &Settings, after: &Settings) -> &'static str {
         Item::Volume => grew(before.volume, after.volume, "Louder? You do like my voice.", "Shy about me? Use headphones."),
         Item::Size => grew(before.size, after.size, "More of me. Naturally.", "Smaller, but I still see everything."),
         Item::Written => pick("In writing, so you can't deny it.", "Then listen closely."),
-        Item::Talk => pick("I knew you'd miss my teasing.", "Only orders, then. How serious of you."),
+        Item::Talk if after.talk == 0 => "Only orders, then. How serious of you.",
+        Item::Talk => grew(before.step(item), after.step(item), "I knew you'd miss my teasing.", "Fine. I'll watch you in silence."),
+        Item::Voice => ["Deep and slow. You like it when I mean it.", "Warm. Like a hand on your shoulder.", "Light and sweet. Don't let it fool you."][after.step(item) as usize],
         Item::Strikes if after.strikes == 0 => "No consequences? How boring.",
         Item::Strikes => grew(if before.strikes == 0 { 99 } else { before.strikes }, after.strikes, "More chances? Don't get used to them.", "Stricter? You asked for it."),
         Item::Session => grew(before.session, after.session, "Longer? Prove it.", "Short and focused. I can work with that."),

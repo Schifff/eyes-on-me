@@ -11,6 +11,6 @@ jobs:
   test:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cargo test --locked --workspace
       - run: cargo build --release --locked

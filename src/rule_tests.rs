@@ -70,6 +70,19 @@ sites! {
     nine_gag "9gag.com" Work,
     kick "kick.com" Work,
     hulu "hulu.com" Work,
+    hbo "hbomax.com" Work,
+    megogo "megogo.net" Work,
+    sweet_tv "sweet.tv" Work,
+    joyn "joyn.de" Work,
+    webtoons "webtoons.com" Work,
+    soundcloud "soundcloud.com" Never,
+    spotify_site "open.spotify.com" Never,
+    youtube_music "music.youtube.com" Never,
+    apple_music "music.apple.com" Never,
+    deezer "deezer.com" Never,
+    bandcamp "bandcamp.com" Never,
+    reddit "reddit.com" Never,
+    linkedin "linkedin.com" Never,
     chess_com "chess.com" Chess,
     lichess "lichess.org" Chess,
     chess_puzzle "chesspuzzle.net" Chess,
@@ -127,6 +140,12 @@ programs! {
     discord_ptb "DiscordPTB.exe" Work,
     discord_canary "DiscordCanary.exe" Work,
     lucas_chess "LucasR.exe" Chess,
+    spotify "Spotify.exe" Never,
+    soundcloud "SoundCloud.exe" Never,
+    itunes "iTunes.exe" Never,
+    vlc "vlc.exe" Never,
+    obs "obs64.exe" Never,
+    stream_deck "StreamDeck.exe" Never,
     firefox "firefox.exe" Never,
     edge "msedge.exe" Never,
     chrome "chrome.exe" Never,
@@ -217,4 +236,19 @@ fn nonsense_does_no_harm() {
         }
         let _ = (mood::page_title(text), mood::video_title(text), mood::classify_web_app(text), video::is_same_spot(text, text));
     }
+}
+
+/// Music may play while you work, wherever it comes from, unless you ban it.
+#[test]
+fn music_is_your_choice() {
+    use crate::settings::{self, Group, Item, Settings};
+    let song = Page::Video(std::sync::Arc::new(video::Video { title: "Official Music Video".into(), category: "Music".into(), ..Default::default() }));
+    let joke = Page::Video(std::sync::Arc::new(video::Video { title: "Funny cats compilation".into(), category: "Comedy".into(), ..Default::default() }));
+    let judge = |page: &Page| mood::forbidden(judge_hidden(page, "", &Rules::default(), &Lessons::default()), 12);
+    assert!(!judge(&song) && judge(&joke));
+    // Whoever had her before music was a matter of its own gets the same.
+    assert_eq!(Settings::read("other = banned").group(Group::Music, mood::Activity::Fun), mood::Activity::Unknown);
+    let strict = Settings::default().change(Item::Wish(Group::Music as usize), true).change(Item::Wish(Group::Music as usize), true);
+    assert_eq!(strict.wish(Group::Music as usize), Some(settings::Wish::Banned));
+    assert_eq!(strict.group(Group::Music, mood::Activity::Fun), mood::Activity::Fun);
 }

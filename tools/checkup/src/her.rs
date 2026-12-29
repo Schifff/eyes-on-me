@@ -56,6 +56,25 @@ impl Her {
         self.diary().iter().any(|l| l.contains(what))
     }
 
+    /// What she notices, step by step. Needs TEST_TRACE.
+    fn trace(&self) -> String {
+        String::from_utf8_lossy(&fs::read(self.home.join(".eyes-on-me/trace.txt")).unwrap_or_default()).into_owned()
+    }
+
+    pub fn traced(&self, what: &str) -> bool {
+        self.trace().contains(what)
+    }
+
+    /// How often she has spoken
+    pub fn sentences(&self) -> usize {
+        self.trace().matches("says something").count()
+    }
+
+    /// What the last ten seconds of her thread were spent on
+    pub fn costs(&self) -> String {
+        self.trace().lines().rev().find_map(|l| l.split_once("COST per second: ").map(|c| c.1.to_string())).unwrap_or_default()
+    }
+
     pub fn settings(&self) -> String {
         fs::read_to_string(self.home.join(".eyes-on-me/settings.txt")).unwrap_or_default()
     }

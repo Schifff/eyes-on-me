@@ -397,13 +397,27 @@ fn apps(report: &mut Report, root: &Path) {
     let shop = root.join("target/checkup/steamapps/common/Some Quest");
     let engine = root.join("target/checkup/Another Quest");
     let _ = std::fs::create_dir_all(&engine).and_then(|_| std::fs::write(engine.join("UnityPlayer.dll"), ""));
-    with_her(report, "apps", root, "", &[NOON, CALM], |report, _| {
+    let tool = root.join("target/checkup/steamapps/common/krita");
+    with_her(report, "apps", root, "", &[NOON, CALM, ("TEST_TRACE", "1")], |report, her| {
         for exe in ["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe", "LucasR.exe"] {
             check_app(report, "apps", &plain, exe, true, "");
         }
         check_app(report, "apps", &shop, "SomeQuest.exe", true, " from a game shop");
         check_app(report, "apps", &engine, "AnotherQuest.exe", true, " made with a game engine");
-        for exe in ["Code.exe", "pycharm64.exe", "Telegram.exe", "WhatsApp.exe", "soffice.exe", "xournalpp.exe", "VirtualBoxVM.exe", "Notes.exe", "Calculator2.exe"] {
+        let asked = pc::pretend(&shop, "AskingQuest.exe").map(|mut app| {
+            let question = || pc::all_visible().into_iter().any(|w| pc::process_of(w) == app.id() && pc::title(w) == pc::QUESTION);
+            let asks = pc::wait(Duration::from_secs(5), question).is_some();
+            let stays = pc::wait(Duration::from_secs(4), || !question()).is_none();
+            let _ = app.kill();
+            let _ = app.wait();
+            (asks, stays)
+        });
+        report.check("apps", "a program may ask whether to save, and you have time to answer", asked.as_ref().is_ok_and(|a| a.0 && a.1), format!("asks and stays: {asked:?}"));
+        // One remark for all of them is enough. The other sentence is her greeting.
+        let says = her.sentences();
+        report.check("apps", "she does not comment on every single one", says <= 2, format!("{says} sentences"));
+        check_app(report, "apps", &tool, "krita.exe", false, " from a game shop");
+        for exe in ["SoundCloud.exe", "Spotify.exe", "vlc.exe", "StreamDeck.exe", "Code.exe", "pycharm64.exe", "Telegram.exe", "WhatsApp.exe", "soffice.exe", "xournalpp.exe", "VirtualBoxVM.exe", "Notes.exe", "Calculator2.exe"] {
             check_app(report, "apps", &plain, exe, false, "");
         }
     });
@@ -413,10 +427,12 @@ fn apps(report: &mut Report, root: &Path) {
 const BANNED: [&str; 17] = [
     "https://x.com", "https://twitter.com", "https://www.instagram.com", "https://discord.com/app", "https://www.twitch.tv", "https://www.netflix.com", "https://www.tiktok.com",
     "https://www.chess.com", "https://lichess.org", "https://www.crunchyroll.com", "https://www.disneyplus.com", "https://kick.com", "https://9gag.com", "https://www.roblox.com", "https://www.primevideo.com", "https://listudy.org",
-    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "https://www.youtube.com/watch?v=J---aiyznGQ",
 ];
 /// Sites that must never be touched
-const ALLOWED: [&str; 13] = [
+const ALLOWED: [&str; 16] = [
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ", // a song
+    "https://soundcloud.com", "https://open.spotify.com",
     "https://en.wikipedia.org/wiki/Chess", "https://de.wikipedia.org/wiki/Discord", "https://github.com/rust-lang/rust", "https://stackoverflow.com", "https://docs.python.org/3/", "https://arxiv.org", "https://moodle.ruhr-uni-bochum.de",
     "https://kpi.ua", "https://doc.rust-lang.org/book/", "https://www.amazon.de", "https://www.youtube.com/watch?v=aircAruvnKk", "https://duckduckgo.com/?q=discord", "https://www.deepl.com",
 ];
@@ -434,7 +450,7 @@ fn tabs(report: &mut Report, root: &Path) {
         Ok(w) => w,
         Err(why) => return report.check("tabs", "Firefox opens", false, why),
     };
-    with_her(report, "tabs", root, "", &[NOON, CALM], |report, _| {
+    with_her(report, "tabs", root, "", &[NOON, CALM, ("TEST_TRACE", "1")], |report, _| {
         for address in BANNED {
             twice(report, "tabs", &format!("{} is closed", short(address)), || {
                 let before = firefox.tabs(window).len();
@@ -472,7 +488,7 @@ fn hidden(report: &mut Report, root: &Path) {
         Err(why) => return report.check("hidden", "Firefox opens", false, why),
     };
     // Banned and harmless ones mixed, and enough of them that the tabs become too narrow for a close button
-    let banned = ["https://x.com", "https://www.twitch.tv", "https://www.chess.com", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://lichess.org"];
+    let banned = ["https://x.com", "https://www.twitch.tv", "https://www.chess.com", "https://www.youtube.com/watch?v=J---aiyznGQ", "https://lichess.org"];
     let allowed = ["https://en.wikipedia.org/wiki/Cryptography", "https://www.youtube.com/watch?v=aircAruvnKk", "https://github.com", "https://docs.python.org/3/"];
     let own = ["Notes", "Discord", "Homework", "Yours"].map(|n| format!("{}/{n}", firefox.here));
     for i in 0..5 {
@@ -485,7 +501,7 @@ fn hidden(report: &mut Report, root: &Path) {
     firefox.tab(&format!("{}/Work", firefox.here));
     std::thread::sleep(Duration::from_secs(2));
     let name = |t: &firefox::Tab| t.name.to_lowercase();
-    let is_banned = |t: &firefox::Tab| { let n = name(t); n.contains(" / x") || n.contains("twitch") || n.contains("chess") || n.contains("rick astley") };
+    let is_banned = |t: &firefox::Tab| { let n = name(t); n.contains(" / x") || n.contains("twitch") || n.contains("chess") || n.contains("keyboard cat") };
     let before = firefox.tabs(window);
     let bad = before.iter().filter(|t| is_banned(t)).count();
     if bad < 3 {
@@ -656,16 +672,9 @@ fn sprint(report: &mut Report, root: &Path) {
         }
         let begins = pc::wait(Duration::from_secs(3), || her.wrote("a sprint begins"));
         report.check("sprint", "three strikes start a sprint", begins.is_some(), "");
-        // Everything that is not work is put away, but not closed.
+        // What is not banned stays where it is, also now.
         std::thread::sleep(Duration::from_secs(1));
-        let put_away = pc::pretend(&plain, "Notes.exe").map(|mut app| {
-            let gone = pc::wait(Duration::from_secs(5), || her.wrote("put away during a sprint: Notes.exe"));
-            let lives = matches!(app.try_wait(), Ok(None));
-            let _ = app.kill();
-            let _ = app.wait();
-            gone.is_some() && lives
-        });
-        report.check("sprint", "other programs are put away, not closed", put_away.unwrap_or(false), "");
+        check_app(report, "sprint", &plain, "Notes.exe", false, " during a sprint");
         report.check("sprint", "strikes are counted for the evening", her.wrote("closed Social") && her.wrote("closed Later"), "");
     });
 }
@@ -757,6 +766,7 @@ fn load(report: &mut Report, root: &Path) {
     with_her(report, "load", root, "", &[NOON, CALM, ("TEST_TRACE", "1")], |report, her| {
         std::thread::sleep(Duration::from_secs(12)); // her greeting is over
         measure(report, her, "in her corner", 10);
+        report.add("load", "what that is, in millions a second", Outcome::Info, her.costs());
         let mut firefox = match Firefox::new(root) {
             Ok(f) => f,
             Err(why) => return report.add("load", "the jump", Outcome::Skipped, why),
@@ -769,6 +779,7 @@ fn load(report: &mut Report, root: &Path) {
                 report.check("load", "she jumps in to close a tab", false, "nothing was closed");
             }
         }
+        report.check("load", "Windows tells her whether the screen is on", her.traced("the screen is on"), "");
         report.check("load", "still running well", her.is_alive(), "");
     });
     with_her(report, "load", root, "21000 0 6 5 0 0 0", &[("TEST_HOUR", "20"), ("TEST_TRACE", "1")], |report, her| {

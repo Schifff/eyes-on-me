@@ -5,28 +5,17 @@ use crate::brain::Lessons;
 use std::{collections::HashMap, fs, path::Path, ptr::{null, null_mut}};
 use windows_sys::{core::w, Win32::{Foundation::ERROR_SUCCESS, Storage::FileSystem::*, System::Registry::*}};
 
-/// What gave a program away.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Clue {
-    /// Windows keeps a list of games for its Game Mode.
-    WindowsSaysGame,
-    /// Installed by a game shop, or built with a game engine.
-    GameFiles,
-    /// How it describes itself.
-    Words,
-}
-
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Verdict {
-    Fun(Clue),
+    /// Certainly a game: several signs agree, so it can be ended at once.
+    Game,
+    /// Known entertainment, or one sign of a game. It is asked to close, because it could still be a tool.
+    Fun,
     /// Clearly a tool for work or studying.
     Work,
     /// Neutral, useful, or not clear enough to act.
     Fine,
 }
-
-/// Closing the wrong program is worse than missing one, so words alone must be very clear.
-pub const SURE: f32 = 0.9;
 
 /// This likely to be about studying or technology makes it work.
 const WORK: f32 = 0.6;
@@ -36,7 +25,11 @@ const SURE_TOOL: f32 = 0.7;
 /// Folders in which game shops install their games.
 const GAME_FOLDERS: [&str; 8] = ["\\steamapps\\common\\", "\\epic games\\", "\\gog galaxy\\games\\", "\\gog games\\", "\\riot games\\", "\\xboxgames\\", "\\ea games\\", "\\ubisoft game launcher\\games\\"];
 /// Parts of game engines and shops that lie beside a game.
-const GAME_FILES: [&str; 8] = ["unityplayer.dll", "steam_api64.dll", "steam_api.dll", "galaxy64.dll", "eossdk-win64-shipping.dll", "easyanticheat", "battleye", "fmod.dll"];
+const GAME_FILES: [&str; 7] = ["unityplayer.dll", "steam_api64.dll", "steam_api.dll", "galaxy64.dll", "eossdk-win64-shipping.dll", "easyanticheat", "battleye"];
+/// Shops and games that nothing else gives away, by the name of the program without its ending.
+const KNOWN_FUN: [&str; 14] = ["steam", "epicgameslauncher", "battle.net", "galaxyclient", "eadesktop", "ubisoftconnect", "upc", "riotclientux", "leagueclientux", "robloxplayerbeta", "minecraftlauncher", "minecraft.windows", "osu!", "xboxpcapp"];
+/// Tools that come from game shops or are made with game engines.
+const TOOLS: [&str; 20] = ["unity", "unity hub", "unrealeditor", "ue4editor", "ue5editor", "blender", "krita", "aseprite", "obs64", "wallpaper32", "wallpaper64", "soundpad", "sharex", "vroidstudio", "vtube studio", "losslessscaling", "rpgmaker", "rpgmv", "rpgmz", "substance painter"];
 
 /// Remembers its verdicts: the files are read only once per program.
 #[derive(Default)]
@@ -62,27 +55,32 @@ impl Apps {
     }
 }
 
-fn examine(path: &str, listed: bool, beside: &[String], words: &str, lessons: &Lessons) -> Verdict {
+/// How it describes itself can only save a program, never condemn it: words alone once closed SoundCloud and Stream Deck.
+pub fn examine(path: &str, listed: bool, beside: &[String], words: &str, lessons: &Lessons) -> Verdict {
     // Windows itself, and its Store apps for settings and the like
     if path.is_empty() || path.contains("\\windows\\") {
         return Verdict::Fine;
     }
+    let file = path.rsplit('\\').next().unwrap_or_default();
+    let name = file.strip_suffix(".exe").unwrap_or(file);
     let guess = lessons.read(words);
     // A short name says nothing, whatever the model makes of it.
     let letters = words.chars().filter(|c| c.is_alphabetic()).count();
     let says_enough = letters >= 10 && words.split_whitespace().count() >= 2;
-    let surely_a_tool = says_enough && guess.learn >= SURE_TOOL;
-    if listed && !surely_a_tool {
-        return Verdict::Fun(Clue::WindowsSaysGame);
-    }
-    // Tools for making games carry the same files, but describe themselves as tools.
-    let in_shop = GAME_FOLDERS.iter().any(|f| path.contains(f));
-    let engine = beside.iter().any(|f| GAME_FILES.iter().any(|g| f.starts_with(g)));
-    if (in_shop || engine) && !surely_a_tool {
-        return Verdict::Fun(Clue::GameFiles);
-    }
-    if letters >= 4 && guess.fun >= SURE {
-        return Verdict::Fun(Clue::Words);
+    let tool = TOOLS.contains(&name) || name.starts_with("godot") || says_enough && guess.learn >= SURE_TOOL;
+    if !tool {
+        let in_shop = GAME_FOLDERS.iter().any(|f| path.contains(f));
+        let engine = beside.iter().any(|f| GAME_FILES.iter().any(|g| f.starts_with(g)));
+        if KNOWN_FUN.contains(&name) {
+            return Verdict::Fun;
+        }
+        match listed as u8 + in_shop as u8 + engine as u8 {
+            0 => {}
+            // Windows also lists other programs that once filled the whole screen.
+            1 if listed && guess.fun < 0.5 => {}
+            1 => return Verdict::Fun,
+            _ => return Verdict::Game,
+        }
     }
     if says_enough && guess.learn >= WORK { Verdict::Work } else { Verdict::Fine }
 }
@@ -172,9 +170,12 @@ mod tests {
     #[test]
     fn finds_games_without_knowing_their_names() {
         let nothing = "qwx";
-        assert_eq!(see("d:\\steam\\steamapps\\common\\qwx\\qwx.exe", false, &[], nothing), Verdict::Fun(Clue::GameFiles));
-        assert_eq!(see("d:\\stuff\\qwx.exe", false, &["qwx.exe", "unityplayer.dll"], nothing), Verdict::Fun(Clue::GameFiles));
-        assert_eq!(see("d:\\stuff\\qwx.exe", true, &[], nothing), Verdict::Fun(Clue::WindowsSaysGame));
+        assert_eq!(see("d:\\steam\\steamapps\\common\\qwx\\qwx.exe", false, &[], nothing), Verdict::Fun);
+        assert_eq!(see("d:\\stuff\\qwx.exe", false, &["qwx.exe", "unityplayer.dll"], nothing), Verdict::Fun);
+        assert_eq!(see("d:\\stuff\\qwx.exe", true, &["steam_api64.dll"], nothing), Verdict::Game);
+        assert_eq!(see("d:\\stuff\\qwx.exe", true, &[], "Epic dragon battle arena shooter game"), Verdict::Fun);
+        assert_eq!(see("d:\\stuff\\qwx.exe", true, &[], "Report viewer for the office"), Verdict::Fine, "it only filled the screen once");
+        assert_eq!(see("c:\\program files (x86)\\battle.net\\battle.net.exe", false, &[], nothing), Verdict::Fun);
         assert_eq!(see("d:\\stuff\\qwx.exe", false, &["qt6core.dll"], nothing), Verdict::Fine);
         assert_eq!(see("c:\\windows\\explorer.exe", true, &["steam_api.dll"], "steam games"), Verdict::Fine);
         assert_eq!(see("", false, &[], ""), Verdict::Fine);
@@ -191,19 +192,19 @@ mod tests {
         for i in 0..600 {
             let name: String = (0..2 + i % 9).map(|_| letter()).collect();
             let path = format!("d:\\steam\\steamapps\\common\\{name}\\{name}.exe");
-            assert_eq!(see(&path, false, &[], &name), Verdict::Fun(Clue::GameFiles), "{name}");
+            assert_eq!(see(&path, false, &[], &name), Verdict::Fun, "{name}");
             assert_ne!(see(&format!("d:\\{name}.exe"), false, &[], &name), Verdict::Work, "{name}");
         }
         // But a real tool from the same shop is fine.
         let tool = "blender Blender 3D modelling software for artists and developers Blender Foundation";
-        assert!(!matches!(see("d:\\steam\\steamapps\\common\\blender\\blender.exe", false, &[], tool), Verdict::Fun(_)), "{:?}", Lessons::default().read(tool));
+        assert!(!matches!(see("d:\\steam\\steamapps\\common\\blender\\blender.exe", false, &[], tool), Verdict::Fun | Verdict::Game), "{:?}", Lessons::default().read(tool));
     }
 
     #[test]
     fn never_calls_your_work_programs_fun() {
         for words in ["Code Visual Studio Code Microsoft Corporation", "pycharm64 PyCharm JetBrains s.r.o.", "VirtualBox Oracle VirtualBox Manager", "soffice LibreOffice The Document Foundation", "xournalpp Xournal++", "Telegram Telegram Desktop Telegram FZ-LLC",
             "WhatsApp WhatsApp Inc.", "claude Claude Anthropic", "mspaint Paint Microsoft Corporation", "firefox Firefox Mozilla Corporation", "Wireshark Wireshark Foundation", "x"] {
-            assert!(!matches!(see("c:\\program files\\some\\app.exe", false, &[], words), Verdict::Fun(_)), "{words}: {:?}", Lessons::default().read(words));
+            assert!(!matches!(see("c:\\program files\\some\\app.exe", false, &[], words), Verdict::Fun | Verdict::Game), "{words}: {:?}", Lessons::default().read(words));
         }
     }
 
@@ -214,7 +215,7 @@ mod tests {
         let list = std::fs::read_to_string("target/programs.txt").expect("a list of program paths");
         for path in list.lines().filter(|l| !l.trim().is_empty()) {
             let (verdict, g, words) = explain(path);
-            println!("{} learn {:.2} plain {:.2} fun {:.2} | {}", match verdict { Verdict::Fun(c) => format!("CLOSE {c:?}"), Verdict::Work => "work".into(), Verdict::Fine => "ok".into() }, g.learn, g.plain, g.fun, words);
+            println!("{} learn {:.2} plain {:.2} fun {:.2} | {}", match verdict { Verdict::Fun | Verdict::Game => format!("CLOSE {verdict:?}"), Verdict::Work => "work".into(), Verdict::Fine => "ok".into() }, g.learn, g.plain, g.fun, words);
         }
     }
 }

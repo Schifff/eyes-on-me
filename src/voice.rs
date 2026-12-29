@@ -60,6 +60,8 @@ pub fn say(text: &str, now: u64) -> Option<Speech> {
         return None;
     };
     let (rate, sound) = samples(wav)?;
+    // Played faster she sounds higher. Only the simple way of playing cannot do that.
+    let rate = rate * crate::settings::get().voice as u32 / 100;
     let step = rate as usize * STEP_MS as usize / 1000;
     let mouth = lips(sound, step, rate);
     let _ = player().send(Order::Play { wav, rate, sound });

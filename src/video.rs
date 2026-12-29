@@ -452,7 +452,7 @@ fn address(tools: &IUIAutomation, window: isize) -> Option<String> {
 /// She keeps a video when it is at least this likely to be about studying.
 const KEEP: f32 = 0.4;
 /// With only the title to go by, she closes it when it is this likely to be entertainment.
-const CLEARLY_FUN: f32 = 0.6;
+const CLEARLY_FUN: f32 = 0.8;
 
 /// A page to look at. The title makes sure the answer still fits when it arrives.
 pub struct Question {
@@ -554,6 +554,11 @@ impl Seen {
     }
 }
 
+/// A song, not a video about one. Its author has said so.
+pub fn is_song(page: &Page) -> bool {
+    matches!(page, Page::Video(v) if v.category == "Music")
+}
+
 /// Whether a video may stay. `title` is used if nothing else is known.
 pub fn may_stay(page: &Page, title: &str, lessons: &Lessons) -> bool {
     match page {
@@ -566,8 +571,8 @@ pub fn may_stay(page: &Page, title: &str, lessons: &Lessons) -> bool {
 /// One article with a funny title is not enough: closing the wrong page is worse than missing one.
 pub fn is_fun(title: f32, about: Option<f32>) -> bool {
     match about {
-        Some(about) => title >= DOUBT && about >= 0.7 && title + about >= 1.6,
-        None => title >= 0.93,
+        Some(about) => title >= 0.85 && about >= 0.85,
+        None => false, // a site that says nothing about itself is not judged by one title
     }
 }
 
@@ -577,7 +582,8 @@ pub fn is_a_shop(about: &About, lessons: &Lessons) -> bool {
 }
 
 /// Pages whose title is this likely to be entertainment are looked at more closely.
-pub const DOUBT: f32 = 0.6;
+#[cfg(test)]
+const DOUBT: f32 = 0.6;
 
 /// Where an address leads.
 #[derive(PartialEq, Debug)]
@@ -1184,7 +1190,7 @@ mod tests {
         for broken in ["", "<title>", "<title>x", "<meta description\" content=", "<meta name=\"description\" content=\"no end>", "<meta"] {
             describe(broken); // must not panic
         }
-        assert!(is_fun(0.75, Some(0.9)) && !is_fun(0.7, Some(0.75)) && !is_fun(0.99, Some(0.2)) && !is_fun(0.5, Some(1.0)) && !is_fun(0.9, None) && is_fun(0.95, None));
+        assert!(is_fun(0.9, Some(0.9)) && !is_fun(0.75, Some(0.93)) && !is_fun(0.99, Some(0.2)) && !is_fun(0.5, Some(1.0)) && !is_fun(1.0, None));
     }
 
     /// Her judgement on the sites in SITES, one per line as {"host", "titles"}. Prints everything that is not plain work.

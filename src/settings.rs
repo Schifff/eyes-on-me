@@ -44,6 +44,7 @@ pub enum Group {
     Shows,
     Games,
     Other,
+    Music,
 }
 
 /// What she calls you
@@ -67,7 +68,7 @@ impl Call {
 }
 
 /// Its name in the file, and in the window
-pub const GROUPS: [(&str, &str); 8] = [
+pub const GROUPS: [(&str, &str); 9] = [
     ("instagram", "Instagram"),
     ("discord", "Discord"),
     ("x", "X / Twitter"),
@@ -76,6 +77,7 @@ pub const GROUPS: [(&str, &str); 8] = [
     ("shows", "Streaming and TikTok"),
     ("games", "Games"),
     ("other", "Other entertainment"),
+    ("music", "Music"),
 ];
 
 /// A site or a program that you have added yourself
@@ -85,6 +87,14 @@ pub struct Own {
     pub name: String,
     pub app: bool,
     pub wish: Wish,
+}
+
+/// The steps of what has no number that means anything to you
+const TALKS: [(&str, u16); 4] = [("never", 0), ("rarely", 120), ("sometimes", 60), ("often", 20)];
+const VOICES: [(&str, u16); 3] = [("deep", 100), ("warm", 112), ("light", 122)];
+
+fn step_of(steps: &[(&str, u16)], now: u16) -> usize {
+    steps.iter().position(|s| s.1 == now).unwrap_or(0)
 }
 
 /// More would be a hobby of its own.
@@ -186,8 +196,11 @@ pub struct Settings {
     pub size: u16,
     /// Her words are always written beside her, not only when you cannot hear them.
     pub written: bool,
-    /// She also speaks when nothing is wrong: she teases, notices when you drift, and greets you.
-    pub talk: bool,
+    /// So many minutes she is silent at least, before she speaks without a need: teasing, praise, noticing that you
+    /// drift. 0 is never.
+    pub talk: u16,
+    /// How fast her recordings are played, in percent. That makes her voice higher or deeper.
+    pub voice: u16,
     /// After so many slips within ten minutes she makes you work with her. 0 is never.
     pub strikes: u16,
     /// Minutes of work until she is proud of you
@@ -201,7 +214,7 @@ pub struct Settings {
 impl Default for Settings {
     /// Strict from the start, but she never turns the PC off before you want that.
     fn default() -> Settings {
-        Settings { days: [true; 7], work: (8, 20), groups: std::array::from_fn(|i| if i == Group::Chess as usize { Wish::Until(18) } else { Wish::Banned }), own: Vec::new(), eye_breaks: true, long_breaks: true, break_every: 20, report: true, report_at: 20, remind: true, remind_at: 23 * 60 + 30, power_off: false, power_off_at: 90, call: Call::Boy, volume: 100, size: 100, written: false, talk: true, strikes: 3, session: 25, think: 5, hidden: true }
+        Settings { days: [true; 7], work: (8, 20), groups: std::array::from_fn(|i| match i { i if i == Group::Chess as usize => Wish::Until(18), i if i == Group::Music as usize => Wish::Allowed, _ => Wish::Banned }), own: Vec::new(), eye_breaks: true, long_breaks: true, break_every: 20, report: true, report_at: 20, remind: true, remind_at: 23 * 60 + 30, power_off: false, power_off_at: 90, call: Call::Boy, volume: 100, size: 100, written: false, talk: 60, voice: 112, strikes: 3, session: 25, think: 5, hidden: true }
     }
 }
 
@@ -263,6 +276,7 @@ pub enum Item {
     Size,
     Written,
     Talk,
+    Voice,
     Strikes,
     Session,
     Think,
@@ -360,9 +374,17 @@ impl Settings {
             Item::Remind => Some(self.remind),
             Item::PowerOff => Some(self.power_off),
             Item::Written => Some(self.written),
-            Item::Talk => Some(self.talk),
             Item::Hidden => Some(self.hidden),
             _ => None,
+        }
+    }
+
+    /// Which step it is on, for what has a few steps with names
+    pub fn step(&self, item: Item) -> u16 {
+        match item {
+            Item::Talk => step_of(&TALKS, self.talk) as u16,
+            Item::Voice => step_of(&VOICES, self.voice) as u16,
+            _ => 0,
         }
     }
 
@@ -379,6 +401,8 @@ impl Settings {
             Item::Call => format!("My {}", self.call.word()),
             Item::Volume => if self.volume == 0 { "silent".into() } else { format!("{} %", self.volume) },
             Item::Size => format!("{} %", self.size),
+            Item::Talk => TALKS[step_of(&TALKS, self.talk)].0.into(),
+            Item::Voice => VOICES[step_of(&VOICES, self.voice)].0.into(),
             Item::Strikes => if self.strikes == 0 { "never".into() } else { self.strikes.to_string() },
             Item::Session => format!("{} min", self.session),
             Item::Think => if self.think == 0 { "not at all".into() } else { format!("{} min", self.think) },
@@ -422,7 +446,8 @@ impl Settings {
             Item::Volume => new.volume = step(new.volume, 10),
             Item::Size => new.size = step(new.size, 10),
             Item::Written => new.written = !new.written,
-            Item::Talk => new.talk = !new.talk,
+            Item::Talk => new.talk = TALKS[step(step_of(&TALKS, new.talk) as u16, 1).min(3) as usize].1,
+            Item::Voice => new.voice = VOICES[step(step_of(&VOICES, new.voice) as u16, 1).min(2) as usize].1,
             // One slip alone is not a habit.
             Item::Strikes => new.strikes = if up { new.strikes.max(1) + 1 } else if new.strikes <= 2 { 0 } else { new.strikes - 1 },
             Item::Session => new.session = step(new.session, 5),
@@ -454,6 +479,13 @@ impl Settings {
         self.report_at = self.report_at.clamp(12, 23);
         self.volume = self.volume.min(100);
         self.size = self.size.clamp(40, 100);
+        let usual = Settings::default();
+        if !TALKS.iter().any(|t| t.1 == self.talk) {
+            self.talk = usual.talk;
+        }
+        if !VOICES.iter().any(|v| v.1 == self.voice) {
+            self.voice = usual.voice;
+        }
         self.strikes = if self.strikes == 1 { 2 } else { self.strikes.min(9) };
         self.session = self.session.clamp(10, 90);
         self.think = self.think.min(30);
@@ -474,8 +506,8 @@ impl Settings {
         let mut out = String::new();
         let days: Vec<&str> = DAYS.iter().zip(self.days).filter(|d| d.1).map(|d| *d.0).collect();
         let _ = writeln!(out, "days = {}", days.join(" "));
-        let numbers = [("work from", self.work.0), ("work to", self.work.1), ("break every", self.break_every), ("report at", self.report_at), ("remind at", self.remind_at), ("power off at", self.power_off_at), ("volume", self.volume), ("size", self.size), ("strikes", self.strikes), ("session", self.session), ("think", self.think)];
-        let switches = [("eye breaks", self.eye_breaks), ("long breaks", self.long_breaks), ("report", self.report), ("remind", self.remind), ("power off", self.power_off), ("written", self.written), ("talk", self.talk), ("hidden", self.hidden)];
+        let numbers = [("work from", self.work.0), ("work to", self.work.1), ("break every", self.break_every), ("report at", self.report_at), ("remind at", self.remind_at), ("power off at", self.power_off_at), ("volume", self.volume), ("size", self.size), ("strikes", self.strikes), ("session", self.session), ("think", self.think), ("talk", self.talk), ("voice", self.voice)];
+        let switches = [("eye breaks", self.eye_breaks), ("long breaks", self.long_breaks), ("report", self.report), ("remind", self.remind), ("power off", self.power_off), ("written", self.written), ("hidden", self.hidden)];
         let _ = writeln!(out, "call = {}", self.call.word());
         numbers.iter().for_each(|(name, n)| { let _ = writeln!(out, "{name} = {n}"); });
         GROUPS.iter().zip(self.groups).for_each(|(g, wish)| { let _ = writeln!(out, "{} = {}", g.0, wish.write()); });
@@ -505,7 +537,9 @@ impl Settings {
                 "session" => number(&mut s.session),
                 "think" => number(&mut s.think),
                 "written" => switch(&mut s.written),
-                "talk" => switch(&mut s.talk),
+                "talk" if value == "off" => s.talk = 0, // it was a switch before
+                "talk" => number(&mut s.talk),
+                "voice" => number(&mut s.voice),
                 "hidden" => switch(&mut s.hidden),
                 "call" => s.call = Call::ALL.into_iter().find(|c| c.word() == value).unwrap_or(s.call),
                 "eye breaks" => switch(&mut s.eye_breaks),
@@ -535,7 +569,7 @@ impl Settings {
 mod tests {
     use super::*;
 
-    const ALL: [Item; 24] = [Item::Day(6), Item::WorkFrom, Item::WorkTo, Item::EyeBreaks, Item::LongBreaks, Item::BreakEvery, Item::Report, Item::ReportAt, Item::Remind, Item::RemindAt, Item::PowerOff, Item::PowerOffAt, Item::Call, Item::Volume, Item::Size, Item::Written, Item::Talk, Item::Strikes, Item::Session, Item::Think, Item::Hidden, Item::Wish(3), Item::WishUntil(3), Item::Wish(8)];
+    const ALL: [Item; 25] = [Item::Day(6), Item::WorkFrom, Item::WorkTo, Item::EyeBreaks, Item::LongBreaks, Item::BreakEvery, Item::Report, Item::ReportAt, Item::Remind, Item::RemindAt, Item::PowerOff, Item::PowerOffAt, Item::Call, Item::Volume, Item::Size, Item::Written, Item::Talk, Item::Voice, Item::Strikes, Item::Session, Item::Think, Item::Hidden, Item::Wish(3), Item::WishUntil(3), Item::Wish(GROUPS.len())];
 
     #[test]
     fn without_a_file_everything_is_as_agreed() {
@@ -609,8 +643,19 @@ mod tests {
     }
 
     #[test]
+    fn talking_was_a_switch_before() {
+        let talk = |file: &str| Settings::read(file).talk;
+        assert_eq!((talk("talk = off"), talk("talk = on"), talk(""), talk("talk = 20"), talk("talk = 7")), (0, 60, 60, 20, 60));
+        let mut s = Settings::default();
+        (0..9).for_each(|_| s = s.change(Item::Talk, false).change(Item::Voice, false));
+        assert_eq!((s.shown(Item::Talk), s.shown(Item::Voice)), ("never".into(), "deep".into()));
+        (0..9).for_each(|_| s = s.change(Item::Talk, true).change(Item::Voice, true));
+        assert_eq!((s.shown(Item::Talk), s.shown(Item::Voice)), ("often".into(), "light".into()));
+    }
+
+    #[test]
     fn every_item_shows_something() {
-        for item in ALL.into_iter().filter(|i| *i != Item::Wish(8)) {
+        for item in ALL.into_iter().filter(|i| *i != Item::Wish(GROUPS.len())) {
             assert_ne!(Settings::default().is_on(item).is_some(), !Settings::default().shown(item).is_empty(), "{item:?}");
         }
     }

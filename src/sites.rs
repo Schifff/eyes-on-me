@@ -28,12 +28,28 @@ pub fn is_serious(host: &str, title: &str) -> bool {
 
 /// Entertainment that needs no closer look. What you allowed yourself still counts more.
 pub fn is_known_fun(host: &str) -> bool {
-    ["twitch.tv", "netflix.com", "tiktok.com", "disneyplus.com", "primevideo.com", "crunchyroll.com", "roblox.com", "9gag.com", "kick.com", "hulu.com"].iter().any(|s| is(host, s))
+    ["twitch.tv", "netflix.com", "tiktok.com", "disneyplus.com", "primevideo.com", "crunchyroll.com", "roblox.com", "9gag.com", "kick.com", "hulu.com", "hbomax.com", "megogo.net", "sweet.tv", "joyn.de", "webtoons.com"].iter().any(|s| is(host, s))
+}
+
+/// Music goes on in the background while you work, so it is a matter of its own.
+pub fn is_music(host: &str) -> bool {
+    ["soundcloud.com", "spotify.com", "music.youtube.com", "music.apple.com", "music.amazon.com", "music.amazon.de", "deezer.com", "tidal.com", "bandcamp.com", "mixcloud.com", "last.fm"].iter().any(|s| is(host, s))
+}
+
+/// The same for programs, by their name without the ending. Its name is also the title if it is a Store app.
+pub fn is_music_player(exe: &str) -> bool {
+    ["spotify", "soundcloud", "deezer", "tidal", "applemusic", "apple music", "itunes", "amazon music", "youtube music", "foobar2000", "winamp", "aimp", "musicbee"].contains(&exe)
+}
+
+/// Store apps are all shown by one program, so only the title says what they are.
+pub fn is_fun_app(title: &str) -> bool {
+    let name = title.rsplit(" - ").next().unwrap_or_default().trim().to_lowercase();
+    ["netflix", "disney+", "tiktok", "prime video", "prime video for windows", "xbox", "solitaire & casual games", "microsoft solitaire collection", "candy crush saga", "minecraft"].contains(&name.as_str())
 }
 
 /// It is clear what this is without asking the site.
 pub fn is_decided(host: &str) -> bool {
-    is_institution(host) || is_known_shop(host) || is_known_fun(host)
+    is_institution(host) || is_known_shop(host) || is_known_fun(host) || is_music(host)
 }
 
 /// Shops that do not answer programs, so they cannot be asked what they are.
@@ -74,6 +90,12 @@ mod tests {
     fn knows_entertainment() {
         assert!(["twitch.tv", "m.twitch.tv", "vm.tiktok.com", "netflix.com"].into_iter().all(is_known_fun));
         assert!(!["nottwitch.tv", "netflix.com.example.org", "github.com", "reddit.com", ""].into_iter().any(is_known_fun));
+    }
+
+    #[test]
+    fn knows_store_apps_by_their_name() {
+        assert!(["Netflix", "Solitaire & Casual Games", "Some film - Netflix"].into_iter().all(is_fun_app));
+        assert!(!["", "Calculator", "Netflix notes - Sticky Notes", "SoundCloud", "Mail - Inbox"].into_iter().any(is_fun_app));
     }
 
     #[test]
