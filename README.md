@@ -32,6 +32,9 @@ She flirts, she commands, she never undresses. No explicit content.
 - **Learns you:** at which hour you get weak, how long you last, and what tempts you. She steps in shortly before.
 - **Knows when to be quiet.** At most one tease or word of praise an hour. Rarely, often or never, if you prefer. Her voice can
   be deep, warm or light.
+- **Gives you a way back** instead of a reason to quit: only five minutes with her, or 15 free minutes twice a day.
+- **Takes your promise:** one thing for today. She asks about it in the evening.
+- **Shows where your day went,** by program and site.
 - **Three slips** in ten minutes, and you work ten minutes together with her.
 - **Writes you a letter every evening** with what you really did. Praise has to be earned.
 - **Sends you to bed**, and turns the PC off if you ask her to.

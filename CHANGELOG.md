@@ -1,5 +1,25 @@
 # What is new
 
+## 1.2.0
+
+**Reasons to keep her, not only rules**
+- *Only 5 minutes, with you:* beginning is the hardest part. After five minutes of work you may go on, or quit at once
+  without the usual waiting.
+- *15 free minutes*, twice on a working day. No rules count meanwhile. She says when one minute is left, and then she wants
+  you back.
+- *My one thing for today:* you promise her one thing. Tick it in her menu when it is done. She asks about it in her
+  evening letter.
+- After a day without much work she only asks for five minutes the next morning.
+
+**Where did my day go?**
+- A list of the programs and sites you used in working hours, the longest first. It is only about today and never leaves
+  the PC. Private windows have no names there.
+
+**She needs less**
+- Hidden, in a call, or after a minute with the screen locked or off, she takes 11 MB instead of 90 and leaves the graphics
+  card alone. She is back in half a second.
+- Eight megabytes less while you see her.
+
 ## 1.1.0
 
 The first person who lived with Vexie for a while had three complaints. She listened.

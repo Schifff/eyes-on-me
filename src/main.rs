@@ -12,6 +12,7 @@ mod exercise;
 mod gpu;
 mod install;
 mod journal;
+mod hours;
 mod letter;
 mod keeper;
 mod media;
@@ -75,6 +76,7 @@ const TICK_MS: u32 = 30;
 const HIDDEN_MS: u32 = GUARD_MS as u32;
 /// Nobody can see her: she only looks now and then whether you are back.
 const UNSEEN_MS: u32 = 250;
+const UNSEEN_LONG_MS: u64 = 60_000;
 /// While she moves, a new picture comes with every picture of the screen, but not more often than this.
 const SMOOTH_MS: f32 = 11.0;
 /// Even standing still she is painted this often, for example because the bar at her feet grows.
@@ -169,6 +171,10 @@ const MENU_DIARY: usize = 7;
 const MENU_LATER: usize = 8;
 const MENU_REPORT: usize = 9;
 const MENU_SETTINGS: usize = 10;
+const MENU_FIVE: usize = 11;
+const MENU_FREE: usize = 12;
+const MENU_PROMISE: usize = 13;
+const MENU_HOURS: usize = 14;
 const MENU_DANCE: usize = 100;
 const MENU_GIFT: usize = 200;
 const MENU_TREAT: usize = 300;
@@ -212,22 +218,30 @@ pub fn named(name: &str, work: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// What to show, where, how large, with which words, and whether the next one follows at once
+type Picture = (Pixmap, (i32, i32), f32, Option<String>, bool);
+
+/// So little that it does not count
+fn no_picture() -> Pixmap {
+    Pixmap::new(1, 1).expect("one point")
+}
+
 struct Screen {
-    pictures: mpsc::SyncSender<(Pixmap, (i32, i32), f32, Option<String>)>,
+    pictures: mpsc::SyncSender<Picture>,
     /// Pictures that were shown, to paint on them again.
     used: mpsc::Receiver<Pixmap>,
 }
 
 impl Screen {
     fn new(window: HWND) -> Screen {
-        let ((pictures, to_show), (done, used)) = (mpsc::sync_channel::<(Pixmap, (i32, i32), f32, Option<String>)>(1), mpsc::channel());
+        let ((pictures, to_show), (done, used)) = (mpsc::sync_channel::<Picture>(1), mpsc::channel());
         let window = window as isize;
         named("screen", move || {
             let mut sheet: Option<Sheet> = None;
-            for (map, pos, scale, text) in to_show {
+            for (map, pos, scale, text, keep) in to_show {
                 let size = (map.width(), map.height());
                 // With words beside her it is a rare picture, and those take the long way.
-                if text.is_none() {
+                if text.is_none() && keep {
                     sheet = sheet.filter(|s| s.size == size).or_else(|| unsafe { Sheet::new(size) });
                     if let Some(sheet) = &mut sheet {
                         let part = journal::cost("filled", || filled(&map));
@@ -238,21 +252,26 @@ impl Screen {
                     }
                 }
                 let words = text.as_ref().map(|text| Label { text, area: draw::TEXT_BOX, size: 14.0, rgb: 0x3a2a4d, font: Font::Bold, align: Align::Middle, turn: 0.0 });
+                sheet = None;
                 unsafe { show(window as HWND, &map, pos, scale, words.as_slice()) };
-                let _ = done.send(map);
+                if keep {
+                    let _ = done.send(map);
+                }
             }
         });
         Screen { pictures, used }
     }
 
-    /// Takes the picture and leaves an empty one. It never waits: Windows may be asking this thread something
+    /// Takes the picture and leaves an empty one, or none at all if it need not `keep` them for the next.
+    /// It never waits: Windows may be asking this thread something
     /// meanwhile, and then both would wait forever.
     /// False if it is still busy with the one before.
-    fn show(&self, map: &mut Pixmap, pos: (i32, i32), scale: f32, text: Option<String>) -> bool {
+    fn show(&self, map: &mut Pixmap, pos: (i32, i32), scale: f32, text: Option<String>, keep: bool) -> bool {
         let (w, h) = (map.width(), map.height());
-        let next = self.used.try_iter().find(|m| (m.width(), m.height()) == (w, h)).or_else(|| Pixmap::new(w, h));
+        let used = self.used.try_iter().find(|m| (m.width(), m.height()) == (w, h));
+        let next = if keep { used.or_else(|| Pixmap::new(w, h)) } else { Some(no_picture()) };
         let Some(next) = next else { return false };
-        if let Err(mpsc::TrySendError::Full(late) | mpsc::TrySendError::Disconnected(late)) = self.pictures.try_send((std::mem::replace(map, next), pos, scale, text)) {
+        if let Err(mpsc::TrySendError::Full(late) | mpsc::TrySendError::Disconnected(late)) = self.pictures.try_send((std::mem::replace(map, next), pos, scale, text, keep)) {
             *map = late.0;
             return false;
         }
@@ -326,6 +345,14 @@ struct Extras {
 
 /// The PC is locked, so nobody sees her.
 static LOCKED: AtomicBool = AtomicBool::new(false);
+/// The screen itself is switched off, as Windows does after some minutes without you.
+/// You have free time, so for now no rules count.
+static FREE: AtomicBool = AtomicBool::new(false);
+/// How long that is, and how often on a day. Whoever may take a pause need not send her away.
+const FREE_MS: u64 = 15 * 60_000;
+const FREE_SOON_MS: u64 = 60_000;
+const FREE_TIMES: u32 = 2;
+
 /// The screen itself is switched off, as Windows does after some minutes without you.
 static DARK: AtomicBool = AtomicBool::new(false);
 
@@ -556,6 +583,10 @@ struct App {
     next_tease: u64,
     /// When she may speak again without a need, and when she may tell you off again.
     next_chat: u64,
+    hours: hours::Hours,
+    /// When your free time ends, and whether she has said that it ends soon.
+    free_until: u64,
+    free_ends: bool,
     next_scolding: u64,
     hidden_until: u64,
     in_call: bool,
@@ -662,7 +693,7 @@ fn run() {
         #[cfg(not(debug_assertions))]
         let breaks = Breaks::default();
         let rules = Rules::load(&rules_path());
-        let hello = if !private { mood::NOT_PRIVATE } else if companion.worked == 0 { mood::INTRODUCTION } else { mood::HELLO };
+        let hello = if !private { mood::NOT_PRIVATE } else if companion.worked == 0 { mood::INTRODUCTION } else if had_a_hard_day() { mood::SMALL_DAY } else { mood::HELLO };
         let thread = GetCurrentThreadId();
         let wake = move || {
             PostThreadMessageW(thread, LOOK_MESSAGE, 0, 0);
@@ -715,7 +746,7 @@ fn run() {
             escape_since: None,
             anger_until: 0,
             scale,
-            map: Pixmap::new((draw::WIDTH * scale) as u32, (draw::HEIGHT * scale) as u32).expect("window size"),
+            map: no_picture(),
             body,
             gpu: None,
             next_gpu: 0,
@@ -766,13 +797,16 @@ fn run() {
             next_tease: 0,
             next_chat: now + settings::get().talk as u64 * 60_000,
             next_scolding: 0,
+            hours: hours::Hours::default(),
+            free_until: 0,
+            free_ends: false,
             hidden_until: 0,
             in_call: false,
             show_in_call: false,
             visible: true,
         };
         let mut app = app;
-        if hello != mood::HELLO || settings::get().talk > 0 {
+        if ![mood::HELLO, mood::SMALL_DAY].contains(&hello) || settings::get().talk > 0 {
             app.say(hello);
         }
         body::forget_tiny_numbers();
@@ -955,6 +989,11 @@ fn history_path() -> PathBuf {
     journal::file("history")
 }
 
+/// The last day with her had less than an hour of work.
+fn had_a_hard_day() -> bool {
+    fs::read_to_string(history_path()).ok().and_then(|days| days.lines().rev().find_map(Day::read)).is_some_and(|d| d.worked < 3_600)
+}
+
 fn stamina_path() -> PathBuf {
     journal::file("stamina")
 }
@@ -971,6 +1010,29 @@ fn break_plan() -> breaks::Plan {
 
 fn day_path() -> PathBuf {
     journal::file("day")
+}
+
+/// The one thing for today: the day, 1 if it is done, and what it is
+fn promise_path() -> PathBuf {
+    journal::file("promise")
+}
+
+fn read_promise(text: &str, today: u32) -> Option<(String, bool)> {
+    let (date, rest) = text.trim().split_once(' ')?;
+    let (done, what) = rest.split_once(' ')?;
+    (date.parse() == Ok(today)).then(|| (what.to_string(), done == "1"))
+}
+
+/// Called by the window that asks for it.
+pub fn promise(what: &str) {
+    with_her(|app| {
+        app.promise(what.to_string(), false);
+        app.say(mood::PROMISED);
+    });
+}
+
+fn hours_path() -> PathBuf {
+    journal::file("time")
 }
 
 fn rules_path() -> PathBuf {
@@ -1047,8 +1109,8 @@ unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) {
 
 unsafe fn tray_menu(hwnd: HWND) {
     let mut now = None;
-    with_her(|a| now = Some((a.companion.clone(), a.visible, a.guessed.clone(), a.leaving.waiting(a.now, think_ms()), a.night.may_ask())));
-    let Some((her, visible, guessed, waiting, may_ask)) = now else { return };
+    with_her(|a| now = Some((a.companion.clone(), a.visible, a.guessed.clone(), a.leaving.waiting(a.now, think_ms()), a.night.may_ask(), (a.day.promise.clone(), a.day.free, a.coach.progress().is_some(), a.free_until.saturating_sub(a.now)))));
+    let Some((her, visible, guessed, waiting, may_ask, (promise, free, together, free_left))) = now else { return };
     let add = |menu, flags, id, text: String| {
         let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
         AppendMenuW(menu, flags, id, wide.as_ptr());
@@ -1057,6 +1119,20 @@ unsafe fn tray_menu(hwnd: HWND) {
     let minutes = her.worked / 60;
     let coins = if mood::COINS { format!("{} coins, ", her.coins) } else { String::new() };
     add(menu, MF_GRAYED, 0, format!("{}: {coins}{}h {}m worked", her.rank(), minutes / 60, minutes % 60));
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    match promise {
+        Some((what, done)) => add(menu, if done { MF_CHECKED } else { MF_STRING }, MENU_PROMISE, format!("Today: {}", what.replace('&', "&&"))),
+        None => add(menu, MF_STRING, MENU_PROMISE, "My one thing for today...".into()),
+    }
+    if FREE.load(Relaxed) {
+        add(menu, MF_STRING, MENU_FREE, format!("Back to work ({} min left)", free_left.div_ceil(60_000)));
+    } else if mood::is_working_hour(this_hour()) {
+        if !together {
+            AppendMenuW(menu, MF_STRING, MENU_FIVE, w!("Only 5 minutes, with you"));
+        }
+        let left = FREE_TIMES.saturating_sub(free);
+        add(menu, if left > 0 { MF_STRING } else { MF_GRAYED }, MENU_FREE, format!("15 free minutes ({left} left today)"));
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     for (i, (name, price)) in DANCES.iter().enumerate() {
         let id = MENU_DANCE + i;
@@ -1093,6 +1169,7 @@ unsafe fn tray_menu(hwnd: HWND) {
     }
     AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings..."));
     AppendMenuW(menu, MF_STRING, MENU_REPORT, w!("How was I today?"));
+    AppendMenuW(menu, MF_STRING, MENU_HOURS, w!("Where did my day go?"));
     AppendMenuW(menu, if keeper::starts_with_windows() { MF_CHECKED } else { MF_STRING }, MENU_START, w!("Start with Windows"));
     AppendMenuW(menu, MF_STRING, MENU_DIARY, w!("Open Vexie's diary"));
     let quit = match waiting {
@@ -1122,11 +1199,18 @@ unsafe fn pick(hwnd: HWND, item: usize) {
             }
         }
         MENU_SETTINGS => settings_window::open(),
+        MENU_PROMISE if { let mut none = false; with_her(|app| none = app.day.promise.is_none()); none } => settings_window::ask_promise(),
         MENU_DIARY => {
             if !journal::path().exists() {
                 journal::note("my diary about you begins here, and it is still empty"); // on the first day there is no file yet
             }
             open_file(journal::path());
+        }
+        MENU_HOURS => {
+            with_her(|app| {
+                let _ = fs::write(hours_path(), app.hours.write());
+            });
+            open_file(hours_path());
         }
         _ => {
             with_her(|app| app.picked(item));
@@ -1184,7 +1268,8 @@ unsafe fn in_call() -> bool {
 /// The hour and the day of the week, as the settings count them.
 fn this_hour() -> settings::When {
     let now = unsafe { local_time() };
-    settings::When { hour: now.wHour, day: (now.wDayOfWeek as usize + 6) % 7 }
+    // No working day reaches the hour 24.
+    settings::When { hour: if FREE.load(Relaxed) { 24 } else { now.wHour }, day: (now.wDayOfWeek as usize + 6) % 7 }
 }
 
 unsafe fn local_time() -> SYSTEMTIME {
@@ -1415,6 +1500,7 @@ impl App {
             ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
             if !visible {
                 ShowWindow(self.stage, SW_HIDE); // it comes back with her first picture
+                self.let_go_of_the_card();
             }
         }
         if !visible {
@@ -1651,12 +1737,6 @@ impl App {
         }
         journal::cost(" body", || self.body.update(&act, dt));
 
-        if (self.map.width(), self.map.height()) != size {
-            match Pixmap::new(size.0, size.1) {
-                Some(map) => self.map = map,
-                None => return,
-            }
-        }
         let bubble = (self.now < self.quiet_at || exercise.is_some()) && (self.silent || settings::get().written);
         // A picture in which nothing has moved by half a point looks the same as the last one.
         let painted_on = (bubble, joyful, self.full, size, pos);
@@ -1680,6 +1760,9 @@ impl App {
             }
             // Most of the time nothing of this changes for many seconds.
             if self.extras.as_ref() != Some(&extras) {
+                if !self.fit_map(size) {
+                    return;
+                }
                 self.map.fill(tiny_skia::Color::TRANSPARENT);
                 if joyful {
                     draw::hearts(&mut self.map, self.scale, (JOY_MS - (self.joy_until - self.now)) as f32 / 1000.0);
@@ -1692,7 +1775,8 @@ impl App {
                     draw::bubble(&mut self.map, self.scale);
                 }
                 // If the one before is still being shown, this one has to wait for the next picture.
-                if self.screen.show(&mut self.map, pos, self.scale, extras.bubble.clone()) {
+                // Only hearts move. Otherwise the next change is seconds away, and until then pictures would only take 8 MB.
+                if self.screen.show(&mut self.map, pos, self.scale, extras.bubble.clone(), joyful) {
                     self.extras = Some(extras);
                 }
             }
@@ -1700,6 +1784,9 @@ impl App {
             self.extras = None;
             if IsWindowVisible(self.stage) != 0 {
                 ShowWindow(self.stage, SW_HIDE);
+            }
+            if !self.fit_map(size) {
+                return;
             }
             // A picture from a moment ago belongs where she was a moment ago.
             let was = std::mem::replace(&mut self.pos, pos);
@@ -1723,7 +1810,7 @@ impl App {
             if bubble {
                 draw::bubble(&mut self.map, self.scale);
             }
-            journal::cost(" hand over", || self.screen.show(&mut self.map, pos, self.scale, bubble.then(|| self.text.clone())));
+            journal::cost(" hand over", || self.screen.show(&mut self.map, pos, self.scale, bubble.then(|| self.text.clone()), true));
         }
         self.draw_light(&area);
         self.draw_letter(&area);
@@ -1734,6 +1821,17 @@ impl App {
             let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;
             self.pace.push((ms(at), ms(checked), ms(painted - checked), self.walked, self.full, ms(began.elapsed() - painted)));
         }
+    }
+
+    /// Makes the picture for what is painted by hand as large as it has to be.
+    fn fit_map(&mut self, size: (u32, u32)) -> bool {
+        if (self.map.width(), self.map.height()) != size {
+            match Pixmap::new(size.0, size.1) {
+                Some(map) => self.map = map,
+                None => return false,
+            }
+        }
+        true
     }
 
     /// The light is a small window of its own, so that moving it costs almost nothing.
@@ -1862,9 +1960,22 @@ impl App {
         ShowWindow(self.card, SW_HIDE);
     }
 
+    /// While nobody sees her she needs neither the graphics card nor pictures. She comes back in a fifth of a second.
+    fn let_go_of_the_card(&mut self) {
+        if let Some(gpu) = self.gpu.take() {
+            gpu.leave();
+            self.next_gpu = 0;
+        }
+        (self.map, self.extras) = (no_picture(), None);
+        self.screen = Screen::new(self.window);
+    }
+
     /// Nobody is there: she paints nothing, says nothing and begins nothing. An eye break goes on afterwards.
     unsafe fn wait_until_unlocked(&mut self) {
-        self.locked_since.get_or_insert(self.now);
+        // Many lock their screen only for a moment.
+        if self.now - *self.locked_since.get_or_insert(self.now) >= UNSEEN_LONG_MS {
+            self.let_go_of_the_card();
+        }
         self.lively = false;
         self.next_watch = self.now + 1000;
         self.last_tick = self.now;
@@ -1889,9 +2000,12 @@ impl App {
                 let _ = fs::OpenOptions::new().create(true).append(true).open(history_path()).and_then(|mut f| f.write_all((before.write() + "\n").as_bytes()));
             }
             self.weak_hours_of = self.day.date;
+            self.hours = hours::Hours::read(&fs::read_to_string(hours_path()).unwrap_or_default(), self.day.date);
+            self.day.promise = read_promise(&fs::read_to_string(promise_path()).unwrap_or_default(), self.day.date);
             let today = format!("{:04}-{:02}-{:02}", now.wYear, now.wMonth, now.wDay);
             self.weak_hours = memory::weak_hours(&String::from_utf8_lossy(&fs::read(journal::path()).unwrap_or_default()), &today);
         }
+        self.watch_free_time();
         // She waits until you are there to hear it.
         let chosen = settings::get();
         let report = chosen.report && chosen.days[this_hour().day] && self.day.is_due(now.wHour, chosen.report_at);
@@ -1916,6 +2030,25 @@ impl App {
             }
             None => {}
         }
+    }
+
+    fn watch_free_time(&mut self) {
+        if !FREE.load(Relaxed) {
+            return;
+        }
+        if self.now >= self.free_until {
+            FREE.store(false, Relaxed);
+            journal::note("free time is over");
+            self.say(mood::FREE_OVER);
+        } else if !self.free_ends && self.now + FREE_SOON_MS >= self.free_until {
+            self.free_ends = true;
+            self.say(mood::FREE_SOON);
+        }
+    }
+
+    fn promise(&mut self, what: String, done: bool) {
+        let _ = fs::write(promise_path(), format!("{} {} {what}", self.day.date, done as u32));
+        self.day.promise = Some((what, done));
     }
 
     fn give_report(&mut self) {
@@ -2060,12 +2193,24 @@ impl App {
         if working && !front.is("explorer.exe") {
             self.last_work = front.window;
         }
+        if working_hour && idle < memory::AWAY_SECS && !front.is("eyes-on-me.exe") && !front.path.is_empty() {
+            let name = self.name_of(&front);
+            if let Some(text) = self.hours.tick(&name, self.day.date) {
+                let _ = fs::write(hours_path(), text);
+            }
+        }
         self.feed.tick(working_hour && activity == Activity::YouTube && mood::video_title(&front.title).is_none());
         if !working_hour {
             self.coach.stop();
         }
         match self.coach.tick(self.now / 1000, working) {
             Some(News::Halfway) => self.chat(sprint::HALFWAY),
+            Some(News::FiveDone) => {
+                journal::note("five minutes done");
+                self.leaving.earned(self.now, think_ms());
+                self.say(sprint::FIVE_DONE);
+                self.gesture = Some((Gesture::Wink, self.now));
+            }
             Some(News::Finished) => {
                 journal::note("sprint finished");
                 self.day.sprints += 1;
@@ -2139,6 +2284,22 @@ impl App {
             journal::note("drifting");
             self.chat(memory::DRIFTING[self.said_count % memory::DRIFTING.len()]);
             self.gesture = Some((Gesture::Lean, self.now));
+        }
+    }
+
+    /// What you are using, as you would call it: a site or a program. What is private stays private.
+    fn name_of(&self, front: &Front) -> String {
+        if !front.is_browser() {
+            return front.exe().trim_end_matches(".exe").to_string();
+        }
+        if mood::title_for_diary(&front.title) != front.title {
+            return "a private window".into();
+        }
+        match self.seen.get(&(front.window as isize)).map(|s| &s.answer.page) {
+            Some(Page::Site(site, _)) => site.clone(),
+            Some(Page::Video(_)) => "youtube.com".into(),
+            Some(Page::Local) => "your own pages".into(),
+            _ => front.exe().trim_end_matches(".exe").to_string(),
         }
     }
 
@@ -2654,6 +2815,34 @@ impl App {
                     self.say(night::GRANTED);
                 }
             }
+            MENU_FIVE => {
+                journal::note("only five minutes");
+                self.coach.five(self.now / 1000);
+                self.say(sprint::FIVE_START);
+                self.gesture = Some((Gesture::Beckon, self.now));
+            }
+            MENU_FREE if FREE.load(Relaxed) => self.free_until = self.now, // you want to go on with your work
+            MENU_FREE if self.day.free < FREE_TIMES => {
+                journal::note("free time");
+                self.day.free += 1;
+                let _ = fs::write(day_path(), self.day.write());
+                FREE.store(true, Relaxed);
+                (self.free_until, self.free_ends) = (self.now + FREE_MS, false);
+                self.coach.stop();
+                self.say(mood::FREE);
+                self.gesture = Some((Gesture::Wink, self.now));
+            }
+            MENU_FREE => {}
+            MENU_PROMISE => {
+                if let Some((what, done)) = self.day.promise.clone() {
+                    self.promise(what, !done);
+                    if !done {
+                        journal::note("a promise is kept");
+                        self.say(mood::KEPT);
+                        self.gesture = Some((Gesture::Kiss, self.now));
+                    }
+                }
+            }
             MENU_REPORT => self.give_report(),
             MENU_START => keeper::start_with_windows(!keeper::starts_with_windows()),
             MENU_HIDE => self.hidden_until = self.now + HIDE_MS,
@@ -2990,7 +3179,7 @@ mod tests {
         let mut sheet = Pixmap::new(w * 4, h).unwrap();
         let mut all_fit = true;
         for (i, (worked, caught)) in [(24_000, 0), (13_000, 3), (4_500, 9), (0, 0), (18_000, 1), (7_300, 12), (86_400, 10_000)].into_iter().enumerate() {
-            let day = Day { date: 20260929 + i as u32 % 2, worked, caught, breaks: 5, perfect: 4, skipped: caught, sprints: caught / 3, reported: false, trend: if caught > 2 { memory::Trend::Worse } else { memory::Trend::Better } };
+            let day = Day { date: 20260929 + i as u32 % 2, worked, caught, breaks: 5, perfect: 4, skipped: caught, sprints: caught / 3, promise: (i > 2).then(|| ("WWWW a very long promise that never ends".into(), i == 4)), ..Day::default() }; let day = Day { trend: if caught > 2 { memory::Trend::Worse } else { memory::Trend::Better }, ..day };
             let letter = Letter::new(&day, [settings::Call::Boy, settings::Call::Girl, settings::Call::Darling][i % 3]);
             let step = Step::at(letter.row_count(), Part::Closing, 99_250);
             let mut map = letter::paper(scale).unwrap();
@@ -3198,7 +3387,7 @@ mod tests {
             if i == 1_000 {
                 map = Pixmap::new(300, 300).unwrap();
             }
-            screen.show(&mut map, (0, 0), 1.0, (i % 2 == 0).then(|| "Hello".to_string()));
+            screen.show(&mut map, (0, 0), 1.0, (i % 2 == 0).then(|| "Hello".to_string()), true);
             assert_eq!((map.width(), map.height()), (300, if i < 1_000 { 600 } else { 300 }));
         }
         assert!(began.elapsed().as_secs() < 5);

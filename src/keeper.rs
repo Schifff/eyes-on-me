@@ -116,6 +116,11 @@ impl Leaving {
         }
     }
 
+    /// You have done something for it, so for the next hour you may go at once.
+    pub fn earned(&mut self, now: u64, think: u64) {
+        self.asked = Some(now.saturating_sub(think));
+    }
+
     /// Milliseconds left to wait. None if you have not asked, or changed your mind long ago.
     pub fn waiting(&self, now: u64, think: u64) -> Option<u64> {
         let passed = now - self.asked?;
@@ -146,6 +151,9 @@ mod tests {
         assert_eq!(l.ask(1_000, true, THINK_MS), Reply::Wait(THINK_MS));
         assert_eq!(l.ask(61_000, true, THINK_MS), Reply::Wait(THINK_MS - 60_000));
         assert_eq!(l.ask(1_000 + THINK_MS, true, THINK_MS), Reply::Go);
+        let mut worked = Leaving::default();
+        worked.earned(2 * THINK_MS, THINK_MS);
+        assert_eq!(worked.ask(2 * THINK_MS + 1, true, THINK_MS), Reply::Go);
         // Much later it is a new request.
         assert_eq!(l.ask(1_000 + VALID_MS + 1, true, THINK_MS), Reply::Wait(THINK_MS));
         assert_eq!(l.ask(1_000 + VALID_MS + 2, false, THINK_MS), Reply::Go, "evenings are free");

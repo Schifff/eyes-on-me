@@ -251,11 +251,18 @@ pub const CLOSED: [&str; 4] = [
 pub const ENOUGH_FEED: [&str; 1] = ["Enough scrolling. If you need something to look at, look up."];
 pub const CANNOT_CLOSE: &str = "I can't close this one. So you will. Be a good boy.";
 pub const RULE_LEARNED: &str = "Fine. I allow this one. Don't get used to it.";
-pub const THINK_ABOUT_IT: &str = "Leaving me? Cute. Think about it first, then ask nicely.";
+pub const THINK_ABOUT_IT: &str = "Leaving me? Give me five minutes of work first. Then you may go.";
 pub const NOT_PRIVATE: &str = "Careful. Screen shares can see me on this computer!";
 /// The very first time, before you have worked a single second for her
 pub const INTRODUCTION: &str = "I'm Vexie. From now on, your eyes belong on me.";
 pub const HELLO: &str = "There you are. I was getting bored without you. Let's work.";
+/// After a day without much work she asks for little. Shame keeps people away, a small step brings them back.
+pub const SMALL_DAY: &str = "Yesterday was hard? Then today I only want five minutes. Come.";
+pub const FREE: &str = "Fifteen minutes, all yours. Enjoy them. Then I want you back.";
+pub const FREE_SOON: &str = "One more minute. Say goodbye to it.";
+pub const FREE_OVER: &str = "Time's up, darling. Eyes on me again.";
+pub const PROMISED: &str = "One thing, and you promised it to me. I'll ask about it tonight.";
+pub const KEPT: &str = "You kept your promise. Do you know what that does to me?";
 pub const NEW_DANCE: &str = "A new dance? Watch closely. And close your mouth, darling.";
 pub const BREAK_ESCAPED: &str = "Running away from me? You have 5 minutes. I'll find you.";
 /// Upper limit of luck out of 100, praise, and the bonus coins.
@@ -466,6 +473,12 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
         (RULE_LEARNED, Tone::Calm),
         (INTRODUCTION, Tone::Proud),
         (HELLO, Tone::Calm),
+        (SMALL_DAY, Tone::Calm),
+        (FREE, Tone::Happy),
+        (FREE_SOON, Tone::Calm),
+        (FREE_OVER, Tone::Calm),
+        (PROMISED, Tone::Proud),
+        (KEPT, Tone::Proud),
         (THINK_ABOUT_IT, Tone::Disappointed),
         (NOT_PRIVATE, Tone::Calm),
         (NEW_DANCE, Tone::Happy),
@@ -475,7 +488,7 @@ pub fn all_lines() -> Vec<(&'static str, Tone)> {
     all.extend(crate::exercise::lines().into_iter().map(|(l, annoyed)| (l, if annoyed { Tone::Annoyed } else if ends.contains(&l) { Tone::Proud } else { Tone::Calm })));
     use crate::{night, sprint};
     all.extend(night::LINES.map(|l| (l, Tone::Calm)));
-    all.extend([(sprint::START, Tone::Angry), (sprint::HALFWAY, Tone::Proud), (sprint::FINISHED, Tone::Proud)]);
+    all.extend([(sprint::START, Tone::Angry), (sprint::HALFWAY, Tone::Proud), (sprint::FINISHED, Tone::Proud), (sprint::FIVE_START, Tone::Calm), (sprint::FIVE_DONE, Tone::Proud)]);
     all.extend(crate::day::lines());
     all.extend(ENOUGH_FEED.map(|l| (l, Tone::Annoyed)));
     let others: Vec<_> = all.iter().filter_map(|(line, tone)| FOR_HER_AND_ANYBODY.iter().find(|l| l.0 == *line).map(|l| [(l.1, *tone), (l.2, *tone)])).flatten().collect();

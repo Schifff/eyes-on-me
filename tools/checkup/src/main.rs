@@ -23,6 +23,7 @@ const NOON: (&str, &str) = ("TEST_HOUR", "12");
 const MOST_MEMORY: f64 = 200.0;
 const MOST_GRAPHICS_MEMORY: f64 = 150.0;
 const MOST_GRAPHICS: f64 = 25.0;
+const MOST_HIDDEN: f64 = 25.0;
 /// So many points of a picture may differ a little from the one that was approved. The packed skin and hair alone make
 /// about 430 of 265 000, on average by half a step of 255, which nobody sees.
 const MOST_DIFFERENT: usize = 600;
@@ -165,6 +166,8 @@ fn code(report: &mut Report, root: &Path) {
 fn pictures(report: &mut Report, root: &Path) {
     let (ok, out) = run_cargo(root, &["test", "--", "--ignored", "--nocapture", "--test-threads", "1", "drawing_cost", "where_the_time_goes"]);
     report.check("pictures", "she can be drawn", ok, "");
+    let (ok, left) = run_cargo(root, &["test", "--", "--ignored", "--nocapture", "leaves_the_card"]);
+    report.check("pictures", "she leaves the graphics card without a trace", ok, left.lines().filter(|l| l.contains("MB before")).last().unwrap_or(""));
     for (name, new, approved) in [("in her corner", "cost-857.png", "corner.png"), ("at full height", "cost-1528.png", "full.png")] {
         let load = |p: PathBuf| tiny_skia::Pixmap::load_png(&p).map_err(|e| format!("{}: {e}", p.display()));
         let result = load(root.join("target").join(new)).and_then(|new| Ok((new, load(root.join("tools/checkup/pictures").join(approved))?))).and_then(|(a, b)| different(&a, &b));
@@ -330,7 +333,7 @@ fn setup(report: &mut Report, root: &Path) {
 /// Everything in her menu, one after the other. None of it may make her fall over.
 fn menu(report: &mut Report, root: &Path) {
     const DIARY: usize = 7;
-    let items = [("hide her", 2), ("show her", 3), ("is for work", 4), ("distracts me", 5), ("more minutes", 8), ("how was I today", 9), ("the first dance", 100), ("another dance", 101)];
+    let items = [("hide her", 2), ("show her", 3), ("is for work", 4), ("distracts me", 5), ("more minutes", 8), ("how was I today", 9), ("the first dance", 100), ("another dance", 101), ("only five minutes", 11), ("free time", 12), ("free time is over", 12), ("one thing for today", 13)];
     with_her(report, "menu", root, "21000 0 6 5 0 0 1", &[NOON, CALM], |report, her| {
         // The diary is a file, and Windows opens it with whatever program you have for that. On the first day it does not
         // even exist, so that is what is tried here. The program may use a window that is open already.
@@ -350,6 +353,15 @@ fn menu(report: &mut Report, root: &Path) {
             std::thread::sleep(Duration::from_millis(700));
             report.check("menu", format!("she stays after: {name}"), her.is_alive() && !her.wrote("crashed"), "");
         }
+        let asks = || pc::windows("EyesOnMeSettings").first().copied();
+        if let Some(window) = asks() {
+            pc::type_text(window, "Finish chapter three");
+            pc::key(window, RETURN);
+        }
+        let promised = pc::wait(Duration::from_secs(2), || her.promise().ends_with(" 0 Finish chapter three") && asks().is_none());
+        report.check("menu", "she remembers what you promise", promised.is_some(), her.promise());
+        pc::pick(her.window, 13);
+        report.check("menu", "a promise can be kept", pc::wait(Duration::from_secs(2), || her.promise().ends_with(" 1 Finish chapter three")).is_some(), her.promise());
         pc::pick(her.window, 1);
         std::thread::sleep(Duration::from_millis(800));
         report.check("menu", "quitting in working hours needs a second thought", her.is_alive() && her.wrote("you asked to quit"), "");
@@ -666,6 +678,19 @@ fn settings(report: &mut Report, root: &Path) {
 
 fn sprint(report: &mut Report, root: &Path) {
     let plain = root.join("target/checkup/apps");
+    with_her(report, "sprint", root, "", &[NOON, CALM], |report, her| {
+        pc::pick(her.window, 12);
+        std::thread::sleep(Duration::from_millis(500));
+        check_app(report, "sprint", &plain, "Discord.exe", false, " in your free time");
+        pc::pick(her.window, 12);
+        report.check("sprint", "free time can end early", pc::wait(Duration::from_secs(3), || her.wrote("free time is over")).is_some(), "");
+        check_app(report, "sprint", &plain, "Discord.exe", true, " after your free time");
+        for _ in 0..3 {
+            pc::pick(her.window, 12);
+            std::thread::sleep(Duration::from_millis(1_300));
+        }
+        report.check("sprint", "only twice a day", her.diary().iter().filter(|l| l.as_str() == "free time").count() == 2 && her.day().trim_end().ends_with(" 2"), her.day());
+    });
     with_her(report, "sprint", root, "", &[NOON], |report, her| {
         for exe in ["Discord.exe", "LucasR.exe", "DiscordPTB.exe"] {
             if try_app(&plain, exe, true).is_none() {
@@ -700,7 +725,7 @@ fn evening_report(report: &mut Report, root: &Path) {
             if good {
                 let away = pc::wait(Duration::from_secs(60), || !her.shows("EyesOnMeLight", "Report"));
                 report.check("report", "she puts the letter away herself", away.is_some(), away.map_or("still there after 60 s".into(), |t| format!("after {:.0} s", t.as_secs_f32())));
-                report.check("report", "she remembers that it was read", her.day().trim_end().ends_with(" 1"), "");
+                report.check("report", "she remembers that it was read", her.day().trim_end().ends_with(" 1 0"), "");
             }
         });
     }
@@ -783,6 +808,20 @@ fn load(report: &mut Report, root: &Path) {
         }
         report.check("load", "Windows tells her whether the screen is on", her.traced("the screen is on"), "");
         report.check("load", "still running well", her.is_alive(), "");
+    });
+    with_her(report, "load", root, "", &[NOON, CALM], |report, her| {
+        std::thread::sleep(Duration::from_secs(4));
+        pc::pick(her.window, 2);
+        std::thread::sleep(Duration::from_secs(3));
+        let (hidden, before) = (pc::usage(her.pid()), Instant::now());
+        report.check("load", "she takes almost nothing while she is hidden", hidden.0 < MOST_HIDDEN, format!("{:.0} MB of at most {MOST_HIDDEN}", hidden.0));
+        std::thread::sleep(Duration::from_secs(8));
+        let cycles = (pc::usage(her.pid()).1 - hidden.1) / before.elapsed().as_secs_f64();
+        report.add("load", "processor while she is hidden", Outcome::Info, format!("{cycles:.1} million cycles a second"));
+        let without = pc::red_hair(false);
+        pc::pick(her.window, 3);
+        let back = pc::wait(Duration::from_secs(4), || pc::red_hair(false) > without + 3_000);
+        report.check("load", "she comes back when you want her", back.is_some(), back.map_or("not within 4 s".into(), |t| format!("after {} ms", t.as_millis())));
     });
     with_her(report, "load", root, "21000 0 6 5 0 0 0", &[("TEST_HOUR", "20"), ("TEST_TRACE", "1")], |report, her| {
         pc::wait(Duration::from_secs(20), || { pc::nudge(); std::thread::sleep(Duration::from_millis(200)); her.shows("EyesOnMeLight", "Report") });

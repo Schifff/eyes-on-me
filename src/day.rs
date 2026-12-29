@@ -20,6 +20,10 @@ pub struct Day {
     pub skipped: u32,
     pub sprints: u32,
     pub reported: bool,
+    /// How often you took free time
+    pub free: u32,
+    /// The one thing you wanted to do today, and whether it is done. It has a file of its own.
+    pub promise: Option<(String, bool)>,
     /// Compared with the days before. Only known when she gives her report, and not saved.
     pub trend: Trend,
 }
@@ -65,6 +69,8 @@ pub fn lines() -> Vec<(&'static str, crate::mood::Tone)> {
             all.extend(rows.into_iter().map(|(_, remark, good)| (remark, if good { Tone::Proud } else { Tone::Annoyed })));
         }
     }
+    let promised = |kept| Day { promise: Some((String::new(), kept)), ..Day::default() }.rows().into_iter().map(|r| r.1).find(|l| l.contains("promise"));
+    all.extend(promised(true).map(|l| (l, Tone::Proud)).into_iter().chain(promised(false).map(|l| (l, Tone::Annoyed))));
     all
 }
 
@@ -183,6 +189,10 @@ impl Day {
         if self.sprints > 0 {
             rows.push((format!("You made it up to me {}", times(self.sprints)), "Good. You know how to say sorry.", true));
         }
+        if let Some((what, kept)) = &self.promise {
+            let short: String = if what.chars().count() > 30 { what.chars().take(29).chain(['\u{2026}']).collect() } else { what.clone() };
+            rows.push((format!("\u{201c}{short}\u{201d}"), if *kept { "And you kept your promise. Good. I like that." } else { "You promised me this one. Tomorrow you start with it." }, *kept));
+        }
         match self.trend {
             Trend::Better => rows.push(("More than on your usual day".to_string(), "Better than usual. I noticed. I always notice.", true)),
             Trend::Worse => rows.push(("Less than on your usual day".to_string(), "You've done much better for me before. I remember it.", false)),
@@ -204,14 +214,20 @@ impl Day {
     }
 
     pub fn write(&self) -> String {
-        format!("{} {} {} {} {} {} {} {}", self.date, self.worked, self.caught, self.breaks, self.perfect, self.skipped, self.sprints, self.reported as u32)
+        format!("{} {} {} {} {} {} {} {} {}", self.date, self.worked, self.caught, self.breaks, self.perfect, self.skipped, self.sprints, self.reported as u32, self.free)
     }
 
     pub fn read(text: &str) -> Option<Day> {
         let n: Vec<u32> = text.split_whitespace().map(|p| p.parse().ok()).collect::<Option<_>>()?;
-        let &[date, worked, caught, breaks, perfect, skipped, sprints, reported] = n.as_slice() else { return None };
+        let (&[date, worked, caught, breaks, perfect, skipped, sprints, reported], rest) = n.split_first_chunk::<8>()?;
+        // Days from before there was free time have one number less.
+        let free = match rest {
+            [] => 0,
+            [free] => *free,
+            _ => return None,
+        };
         // No day has more than 86400 seconds, and nobody takes thousands of breaks.
-        (worked <= 86_400 && [caught, breaks, perfect, skipped, sprints].iter().all(|&n| n <= 10_000)).then_some(Day { date, worked, caught, breaks, perfect, skipped, sprints, reported: reported != 0, trend: Trend::Usual })
+        (worked <= 86_400 && [caught, breaks, perfect, skipped, sprints, free].iter().all(|&n| n <= 10_000)).then_some(Day { date, worked, caught, breaks, perfect, skipped, sprints, reported: reported != 0, free, promise: None, trend: Trend::Usual })
     }
 }
 
@@ -220,7 +236,7 @@ mod tests {
     use super::*;
 
     fn day(hours: f32, caught: u32, breaks: u32, perfect: u32, skipped: u32, sprints: u32) -> Day {
-        Day { date: 20261228, worked: (hours * 3600.0) as u32, caught, breaks, perfect, skipped, sprints, reported: false, trend: Trend::Usual }
+        Day { date: 20261228, worked: (hours * 3600.0) as u32, caught, breaks, perfect, skipped, sprints, ..Day::default() }
     }
 
     #[test]
@@ -261,6 +277,19 @@ mod tests {
     }
 
     #[test]
+    fn a_promise_is_in_the_letter() {
+        assert_eq!(day(3.0, 0, 0, 0, 0, 0).rows().len(), 3);
+        for kept in [true, false] {
+            let d = Day { promise: Some(("Finish the third chapter of the long book".into(), kept)), ..day(3.0, 0, 0, 0, 0, 0) };
+            let rows = d.rows();
+            assert!(rows.len() == 4 && rows[3].2 == kept && rows[3].0.chars().count() <= 32, "{rows:?}");
+            assert!(d.speech().iter().all(|(_, l)| lines().iter().any(|(known, _)| known == l)));
+        }
+        assert_eq!(Day::read("20261228 60 1 1 1 1 1 0").map(|d| (d.worked, d.free)), Some((60, 0)), "from before");
+        assert_eq!(Day::read("20261228 60 1 1 1 1 1 0 2").map(|d| d.free), Some(2));
+    }
+
+    #[test]
     fn comes_once_in_the_evening() {
         let mut d = day(5.0, 0, 0, 0, 0, 0);
         assert!(!d.is_due(19, 20) && d.is_due(20, 20) && d.is_due(22, 20) && !d.is_due(23, 20) && !d.is_due(3, 20));
@@ -271,7 +300,7 @@ mod tests {
         assert!(d.reported && d.worked > 0);
         d.turn_page(20261229);
         assert_eq!(d, Day { date: 20261229, ..Day::default() });
-        for broken in ["", "1 2 3", "x 1 1 1 1 1 1 1", "1 99999999 1 1 1 1 1 0", "1 1 1 1 1 1 1 1 1", "-1 1 1 1 1 1 1 1"] {
+        for broken in ["", "1 2 3", "x 1 1 1 1 1 1 1", "1 99999999 1 1 1 1 1 0", "1 1 1 1 1 1 1 1 1 1", "-1 1 1 1 1 1 1 1"] {
             assert_eq!(Day::read(broken), None, "{broken}");
         }
     }

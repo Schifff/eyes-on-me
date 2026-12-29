@@ -79,6 +79,10 @@ impl Her {
         fs::read_to_string(self.home.join(".eyes-on-me/settings.txt")).unwrap_or_default()
     }
 
+    pub fn promise(&self) -> String {
+        fs::read_to_string(self.home.join(".eyes-on-me/promise.txt")).unwrap_or_default()
+    }
+
     pub fn day(&self) -> String {
         fs::read_to_string(self.home.join(".eyes-on-me/day.txt")).unwrap_or_default()
     }

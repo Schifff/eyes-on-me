@@ -574,6 +574,25 @@ fn furthest(a: &[glam::Vec2], b: &[glam::Vec2]) -> f32 {
     a.iter().zip(b).map(|(a, b)| a.distance_squared(*b)).fold(0.0, f32::max).sqrt()
 }
 
+/// Takes everything out of the card's hands, and waits until it is done, at most so many milliseconds.
+unsafe fn finish(device: &ID3D11Device, context: &ID3D11DeviceContext, most: u128) {
+    context.ClearState();
+    let mut done = None;
+    if device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut done)).is_err() {
+        return;
+    }
+    let Some(done) = done else { return };
+    context.End(&done);
+    context.Flush();
+    let began = Instant::now();
+    // S_FALSE means "not yet", and looks like success. Then nothing has been written.
+    let mut ready = 0i32;
+    while ready == 0 && began.elapsed().as_millis() < most {
+        let _ = context.GetData(&done, Some(&mut ready as *mut _ as *mut c_void), 4, 0);
+        std::thread::yield_now();
+    }
+}
+
 /// True if this is something new.
 fn is_news<T: PartialEq + Copy>(told: &std::cell::Cell<Option<T>>, now: T) -> bool {
     told.replace(Some(now)) != Some(now)
@@ -839,21 +858,31 @@ impl Gpu {
 
     /// The old canvas is only free once the card has finished with it. Otherwise there would be two for a moment.
     fn let_go(&self) {
-        unsafe {
-            self.context.ClearState();
-            let mut done = None;
-            if self.device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut done)).is_err() {
-                return;
+        unsafe { finish(&self.device, &self.context, 20) };
+    }
+
+    /// Gives everything back. Only dropping it would leave 80 MB with the driver: it destroys things later, when there is
+    /// more to do, and here there is nothing more.
+    pub fn leave(self) {
+        // Windows shows the last picture, and keeps it with the whole card, until it is told that there is none.
+        if let Some(stage) = &self.stage {
+            unsafe {
+                let _ = stage.her.SetContent(None);
+                let _ = stage.shadow.SetContent(None);
+                let _ = stage._target.SetRoot(None);
+                let _ = stage.comp.Commit();
+                let _ = stage.comp.WaitForCommitCompletion();
             }
-            let Some(done) = done else { return };
-            self.context.End(&done);
-            self.context.Flush();
-            let began = std::time::Instant::now();
-            // S_FALSE means "not yet", and looks like success. Then nothing has been written.
-            let mut ready = 0i32;
-            while ready == 0 && began.elapsed().as_millis() < 20 {
-                let _ = self.context.GetData(&done, Some(&mut ready as *mut _ as *mut c_void), 4, 0);
-                std::thread::yield_now();
+        }
+        let (device, context) = (self.device.clone(), self.context.clone());
+        drop(self);
+        unsafe {
+            finish(&device, &context, 200);
+            // The driver frees things on a thread of its own. Asked too early it keeps 40 to 80 MB for good. She is not
+            // seen at this moment, so nobody notices the wait.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if let Ok(device) = device.cast::<IDXGIDevice3>() {
+                device.Trim();
             }
         }
     }
@@ -1241,6 +1270,30 @@ mod tests {
                 gpu.draw(&body.model, crate::draw::camera(745.0, 1528.0, 0.0), crate::draw::LIGHT, body.cheek(), &body.bones, &mut map, 1528.0).unwrap();
             }
             step(name);
+        }
+    }
+
+    /// Only dropping her would leave 80 MB with the driver.
+    #[test]
+    #[ignore = "measured alone: cargo test leaves_the_card -- --ignored"]
+    fn leaves_the_card_without_a_trace() {
+        use windows_sys::Win32::System::{ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX}, Threading::GetCurrentProcess};
+        let used = || unsafe {
+            let mut m: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+            K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
+            m.PrivateUsage as f64 / 1e6
+        };
+        let file = include_bytes!("../model/companion.vrm");
+        let body = crate::body::Body::new(crate::vrm::load(file).unwrap()).unwrap();
+        let before = used();
+        for _ in 0..3 {
+            let mut gpu = Gpu::new(&body.model, file, 1528.0).unwrap();
+            let mut map = Pixmap::new(745, 857).unwrap();
+            (0..30).for_each(|_| { gpu.draw(&body.model, crate::draw::camera(745.0, 1528.0, 0.0), crate::draw::LIGHT, body.cheek(), &body.bones, &mut map, 1528.0).unwrap(); });
+            let most = used();
+            gpu.leave();
+            println!("{before:.0} MB before, {most:.0} with her, {:.0} after", used());
+            assert!(most > before + 40.0 && used() < before + 20.0);
         }
     }
 

@@ -40,6 +40,8 @@ enum Action {
     /// The list of your own ones, up or down
     Scroll(bool),
     Add,
+    /// Your one thing for today
+    Promise,
     /// Whether she starts with Windows. That is not in her settings but in those of Windows.
     Startup,
     /// Only in the setup: one page back or on. After the last one she moves in.
@@ -95,6 +97,8 @@ struct View {
     /// The setup copies her to your programs, and does not only ask.
     installs: bool,
     startup: bool,
+    /// Not the settings at all: she only asks for your one thing for today.
+    asks: bool,
     /// What she says about your last change
     said: &'static str,
 }
@@ -145,12 +149,16 @@ impl Page {
 }
 
 fn height(view: &View) -> f32 {
-    if view.setup.is_some() { 702.0 } else { 660.0 }
+    if view.asks { 214.0 } else if view.setup.is_some() { 702.0 } else { 660.0 }
 }
 
 /// Where everything is and what it says.
 fn page(s: &Settings, view: &View) -> Page {
     let mut p = Page::default();
+    if view.asks {
+        one_thing(&mut p, view);
+        return p;
+    }
     match view.setup {
         None => {
             for (i, words) in PAGES.into_iter().enumerate() {
@@ -189,6 +197,21 @@ fn page(s: &Settings, view: &View) -> Page {
         p.text(if step < STEPS - 1 { "Next" } else { "Let me in" }, WIDTH - 176.0, 659.0, 160.0, 14.0, TEXT, Align::Middle);
     }
     p
+}
+
+/// More would not fit into her letter.
+const LONGEST_PROMISE: usize = 60;
+
+fn one_thing(p: &mut Page, view: &View) {
+    p.pen("One thing. Which one do you finish today?", [24.0, 16.0, 460.0, 52.0], 17.0, ROSE);
+    p.text("Small enough for today. When it is done, tick it in my menu.", 24.0, 56.0, 440.0, 13.5, SOFT, Align::Left);
+    p.panels.push([16.0, 92.0, WIDTH - 16.0, 140.0]);
+    p.field = Some([32.0, 100.0, WIDTH - 32.0, 132.0]);
+    let end: String = { let n = view.typed.chars().count(); view.typed.chars().skip(n.saturating_sub(46)).collect() };
+    let (words, rgb) = if view.typed.is_empty() { ("Finish chapter three".to_string(), SOFT) } else { (format!("{end}|"), TEXT) };
+    p.text(&words, 42.0, 106.0, 390.0, 14.0, rgb, Align::Left);
+    p.button(Action::Promise, [WIDTH - 176.0, 158.0, WIDTH - 16.0, 192.0]);
+    p.text("I promise", WIDTH - 176.0, 160.0, 160.0, 14.0, TEXT, Align::Middle);
 }
 
 /// What she says before you have touched anything.
@@ -437,7 +460,7 @@ fn paint(s: &Settings, view: &View, scale: f32) -> Option<(Pixmap, Page)> {
             Action::Page(i) => fill(b.area, 10.0, if i == view.page { RED } else { PANEL }),
             Action::Step(on) => fill(b.area, 10.0, if on { RED } else { QUIET }),
             Action::Change(Item::Call, _) => fill(b.area, 10.0, RED),
-            Action::Add => fill(b.area, 10.0, if view.typed.is_empty() { QUIET } else { RED }),
+            Action::Add | Action::Promise => fill(b.area, 10.0, if view.typed.is_empty() { QUIET } else { RED }),
             Action::Change(Item::Day(day), _) => fill(b.area, 10.0, if s.days[day] { RED } else { QUIET }),
             Action::Change(Item::Wish(which), _) => fill(b.area, 10.0, match s.wish(which) {
                 Some(Wish::Banned) => RED,
@@ -515,6 +538,7 @@ fn press(s: &Settings, view: &mut View, which: usize, up: Option<bool>) -> Optio
             (view.page, view.above, view.said) = (page, 0, "");
             None
         }
+        Action::Promise => None, // see `act`
         Action::Startup => {
             view.startup = !view.startup;
             view.said = if view.startup { "I'll be there before your coffee." } else { "Then you'll have to call me yourself." };
@@ -567,6 +591,14 @@ unsafe fn act(window: HWND, which: usize, up: Option<bool>) {
         DestroyWindow(window);
         return;
     }
+    if action == Some(Action::Promise) {
+        let what = VIEW.with_borrow(|v| v.typed.trim().to_string());
+        if !what.is_empty() {
+            DestroyWindow(window);
+            crate::promise(&what);
+        }
+        return;
+    }
     if action == Some(Action::Startup) && setup.is_none() {
         crate::keeper::start_with_windows(startup);
     }
@@ -602,6 +634,14 @@ unsafe fn pasted() -> String {
 /// Shows the window, or brings it to the front if it is open already.
 pub unsafe fn open() {
     show(View { startup: crate::keeper::starts_with_windows(), ..View::default() });
+}
+
+/// Asks for the one thing you want to finish today.
+pub unsafe fn ask_promise() {
+    if !WINDOW.get().is_null() {
+        DestroyWindow(WINDOW.get());
+    }
+    show(View { asks: true, ..View::default() });
 }
 
 /// The first time: asks everything, one page after the other. Gives whether she starts with Windows, or None if you
@@ -641,7 +681,7 @@ unsafe fn show(view: View) {
     AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi);
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     let (x, y) = ((screen.left + screen.right - w) / 2, ((screen.top + screen.bottom - h) / 2).max(screen.top));
-    let title = if view.setup.is_some() { w!("Eyes on Me") } else { w!("Vexie wants to know - Eyes on Me") };
+    let title = if view.setup.is_some() { w!("Eyes on Me") } else if view.asks { w!("One thing - Eyes on Me") } else { w!("Vexie wants to know - Eyes on Me") };
     VIEW.set(view);
     let window = CreateWindowExW(0, class.lpszClassName, title, style, x, y, w, h, null_mut(), null_mut(), instance, null());
     WINDOW.set(window);
@@ -686,13 +726,13 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_CHAR => {
             let typed = VIEW.with_borrow_mut(|v| {
                 let before = v.typed.clone();
-                match (v.page, char::from_u32(wp as u32)) {
+                match (if v.asks { 1 } else { v.page }, char::from_u32(wp as u32)) {
                     (1, Some('\u{8}')) => { v.typed.pop(); }
                     (1, Some('\u{16}')) => v.typed.extend(pasted().chars().filter(|c| !c.is_control())),
                     (1, Some(c)) if !c.is_control() && !(c == ' ' && before.is_empty()) => v.typed.push(c),
                     _ => {}
                 }
-                if v.typed.chars().count() > 300 {
+                if v.typed.chars().count() > if v.asks { LONGEST_PROMISE } else { 300 } {
                     v.typed = before.clone();
                 }
                 if v.typed != before {
@@ -715,7 +755,7 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPA
                     return 0;
                 }
                 VK_RETURN if typing => {
-                    if let Some(add) = page.buttons.iter().position(|b| b.action == Action::Add) {
+                    if let Some(add) = page.buttons.iter().position(|b| [Action::Add, Action::Promise].contains(&b.action)) {
                         act(window, add, None);
                     }
                 }
@@ -758,7 +798,7 @@ mod tests {
     #[test]
     fn everything_fits_and_can_be_pressed() {
         let s = example();
-        let views = [View::default(), View { page: 2, ..View::default() }, View { page: 1, above: 2, typed: "https://www.instagram.com/some/very/long/address/that/nobody/types".into(), refused: Some(Refused::Nonsense), focus: 9, ..View::default() }, View { page: 1, ..View::default() }, View { setup: Some(0), installs: true, ..View::default() }, View { setup: Some(2), page: 1, ..View::default() }, View { setup: Some(STEPS - 1), page: 2, installs: true, startup: true, ..View::default() }];
+        let views = [View::default(), View { page: 2, ..View::default() }, View { page: 1, above: 2, typed: "https://www.instagram.com/some/very/long/address/that/nobody/types".into(), refused: Some(Refused::Nonsense), focus: 9, ..View::default() }, View { page: 1, ..View::default() }, View { setup: Some(0), installs: true, ..View::default() }, View { setup: Some(2), page: 1, ..View::default() }, View { setup: Some(STEPS - 1), page: 2, installs: true, startup: true, ..View::default() }, View { asks: true, ..View::default() }, View { asks: true, typed: "Read chapter three and write a summary of it for Monday now".into(), ..View::default() }];
         for (n, view) in views.iter().enumerate() {
             for scale in [1.0, 1.5, 1.86, 2.5] {
                 let (map, page) = paint(&s, view, scale).unwrap();
@@ -784,7 +824,7 @@ mod tests {
                     let before = (v.page, v.above, v.refused, v.typed.clone(), v.setup, v.startup);
                     press(&s, &mut v, i, Some(up)).is_some() || (v.page, v.above, v.refused, v.typed, v.setup, v.startup) != before
                 });
-                assert!(changes || b.action == Action::Page(view.page) || b.action == Action::Scroll(false) && view.above == 0 || b.action == Action::Step(true) && view.setup == Some(STEPS - 1), "{b:?}");
+                assert!(changes || b.action == Action::Promise || b.action == Action::Page(view.page) || b.action == Action::Scroll(false) && view.above == 0 || b.action == Action::Step(true) && view.setup == Some(STEPS - 1), "{b:?}");
             }
             assert_eq!(button_at(&page, 2.0, 2.0), None);
         }

@@ -13,18 +13,26 @@ const EXPIRES: u64 = 60 * 60;
 
 pub const START: &str = "Again and again? You're testing me. 10 minutes of work, with me.";
 pub const HALFWAY: &str = "Halfway. See? You're so much cuter when you obey.";
+/// Five minutes that you asked for yourself. Beginning is the hardest part, and most people go on afterwards.
+const FIVE: u32 = 5 * 60;
+pub const FIVE_START: &str = "Five minutes. That's all I want. You can do that for me.";
+pub const FIVE_DONE: &str = "Five minutes, done. You may stop now. Or stay. I'd like that.";
 pub const FINISHED: &str = "There he is. Good boy. I knew who's in charge here.";
 
 #[derive(PartialEq, Debug)]
 pub enum News {
     Halfway,
     Finished,
+    /// The five minutes you wanted yourself
+    FiveDone,
 }
 
 struct Sprint {
     since: u64,
     worked: u32,
     length: u32,
+    /// You asked for it, she did not make you.
+    wanted: bool,
 }
 
 /// Times are in seconds.
@@ -47,8 +55,13 @@ impl Coach {
             return false;
         }
         self.strikes.clear();
-        self.sprint = Some(Sprint { since: now, worked: 0, length: LENGTH });
+        self.sprint = Some(Sprint { since: now, worked: 0, length: LENGTH, wanted: false });
         true
+    }
+
+    /// Only five minutes, because you want to.
+    pub fn five(&mut self, now: u64) {
+        self.sprint = Some(Sprint { since: now, worked: 0, length: FIVE, wanted: true });
     }
 
     /// You were not there, so this work does not count.
@@ -72,10 +85,11 @@ impl Coach {
         }
         s.worked += working as u32;
         if s.worked >= s.length {
+            let wanted = s.wanted;
             self.sprint = None;
-            return Some(News::Finished);
+            return Some(if wanted { News::FiveDone } else { News::Finished });
         }
-        (working && s.worked == s.length / 2).then_some(News::Halfway)
+        (working && !s.wanted && s.worked == s.length / 2).then_some(News::Halfway)
     }
 
     /// How much of the sprint is done, 0 to 1. None without a sprint.
@@ -141,6 +155,15 @@ mod tests {
         // Spread out over the day nothing happens.
         let mut c = Coach::default();
         assert!((0..50).all(|i| !c.strike(i * 301, 3)));
+    }
+
+    #[test]
+    fn five_minutes_are_five_minutes_of_work() {
+        let mut c = Coach::default();
+        c.five(0);
+        assert!((1..200).all(|t| c.tick(t, false).is_none()));
+        assert_eq!((200..).find_map(|t| Some((t, c.tick(t, true)?))), Some((499, News::FiveDone)));
+        assert!(c.progress().is_none());
     }
 
     #[test]
